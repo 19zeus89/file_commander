@@ -1,0 +1,1322 @@
+# Russian. A key that ends with # is the short form for the function keys
+# of the console version.
+msgid ""
+msgstr "Language: ru\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+
+msgid "Unsupported archive format"
+msgstr "Формат архива не поддерживается"
+
+msgid "The archive is encrypted: a password is required"
+msgstr "Архив зашифрован: нужен пароль"
+
+msgid "Unsafe path skipped"
+msgstr "Пропущен небезопасный путь"
+
+msgid "Symbolic link skipped"
+msgstr "Пропущена символическая ссылка"
+
+msgid "Only zip archives can be modified; choose another name"
+msgstr "Изменять можно только архивы zip; выберите другое имя"
+
+msgid "Only zip archives can be modified"
+msgstr "Изменять можно только архивы zip"
+
+msgid "This format holds a single file; use tar, zip or 7z"
+msgstr "Этот формат хранит только один файл; возьмите tar, zip или 7z"
+
+msgid "Unknown checksum format"
+msgstr "Неизвестный формат контрольных сумм"
+
+msgid "MISMATCH"
+msgstr "НЕ СОВПАДАЕТ"
+
+msgid "Correct"
+msgstr "Верно"
+
+msgid "Failed"
+msgstr "С ошибкой"
+
+msgid "The file already exists"
+msgstr "Файл уже существует"
+
+msgid "Error"
+msgstr "Ошибка"
+
+msgid "Not enough free space"
+msgstr "Недостаточно свободного места"
+
+msgid "Password required"
+msgstr "Требуется пароль"
+
+msgid "bytes"
+msgstr "байт"
+
+msgid "Replace with:"
+msgstr "Заменить на:"
+
+msgid "Required"
+msgstr "Нужно"
+
+msgid "Available"
+msgstr "Доступно"
+
+msgid "Overwrite"
+msgstr "Заменить"
+
+msgid "Skip"
+msgstr "Пропустить"
+
+msgid "Append"
+msgstr "Дописать"
+
+msgid "Overwrite all"
+msgstr "Заменить все"
+
+msgid "Skip all"
+msgstr "Пропустить все"
+
+msgid "Rename all"
+msgstr "Переименовать все"
+
+msgid "Overwrite all older"
+msgstr "Заменить все старые"
+
+msgid "Overwrite all smaller"
+msgstr "Заменить все меньшие"
+
+msgid "Overwrite all larger"
+msgstr "Заменить все большие"
+
+msgid "Cancel"
+msgstr "Отмена"
+
+msgid "Retry"
+msgstr "Повторить"
+
+msgid "Continue anyway"
+msgstr "Всё равно продолжить"
+
+msgid "OK"
+msgstr "ОК"
+
+msgid "Internal error, the operation was stopped"
+msgstr "Внутренняя ошибка, операция остановлена"
+
+msgid "A directory with this name already exists"
+msgstr "Папка с таким именем уже существует"
+
+msgid "No errors found"
+msgstr "Ошибок не найдено"
+
+msgid "The source and the target are the same file"
+msgstr "Источник и цель — один и тот же файл"
+
+msgid "The part size must be greater than zero"
+msgstr "Размер части должен быть больше нуля"
+
+msgid "Select the first part (.001)"
+msgstr "Выберите первую часть (.001)"
+
+msgid "The checksum does not match, the parts are damaged"
+msgstr "Контрольная сумма не совпадает, части повреждены"
+
+msgid "Moving"
+msgstr "Перемещение"
+
+msgid "Copying"
+msgstr "Копирование"
+
+msgid "Wiping"
+msgstr "Уничтожение"
+
+msgid "Deleting"
+msgstr "Удаление"
+
+msgid "Extracting"
+msgstr "Распаковка"
+
+msgid "Packing"
+msgstr "Упаковка"
+
+msgid "Testing archives"
+msgstr "Проверка архивов"
+
+msgid "Calculating sizes"
+msgstr "Подсчёт размеров"
+
+msgid "Calculating checksums"
+msgstr "Расчёт контрольных сумм"
+
+msgid "Verifying checksums"
+msgstr "Проверка контрольных сумм"
+
+msgid "Splitting"
+msgstr "Разрезание"
+
+msgid "Combining"
+msgstr "Сборка"
+
+msgid "Synchronizing"
+msgstr "Синхронизация"
+
+msgid "Changing attributes"
+msgstr "Изменение атрибутов"
+
+msgid "Duplicate name"
+msgstr "Повторяющееся имя"
+
+msgid "The name is empty"
+msgstr "Пустое имя"
+
+msgid "Invalid characters in the name"
+msgstr "Недопустимые символы в имени"
+
+msgid "The name cannot end with a dot or a space"
+msgstr "Имя не может заканчиваться точкой или пробелом"
+
+msgid "The file is too large for the built-in editor"
+msgstr "Файл слишком велик для встроенного редактора"
+
+msgid "Some characters do not exist in this encoding; choose UTF-8"
+msgstr "Некоторых символов нет в этой кодировке; выберите UTF-8"
+
+msgid "Folders"
+msgstr "Папки"
+
+msgid "Files"
+msgstr "Файлы"
+
+msgid "No files are selected"
+msgstr "Файлы не выбраны"
+
+msgid "Selected"
+msgstr "Выделено"
+
+msgid "Nothing matches the filter"
+msgstr "Ничто не подходит под фильтр"
+
+msgid "All files here are hidden"
+msgstr "Здесь есть только скрытые файлы"
+
+msgid "The folder is empty"
+msgstr "Папка пуста"
+
+msgid "Free:"
+msgstr "Свободно:"
+
+msgid "Password"
+msgstr "Пароль"
+
+msgid "finished with errors"
+msgstr "завершено с ошибками"
+
+msgid "done"
+msgstr "готово"
+
+msgid "The path does not exist"
+msgstr "Такого пути нет"
+
+msgid "Waiting for the other operations"
+msgstr "Ожидание других операций"
+
+msgid "Preparing…"
+msgstr "Подготовка…"
+
+msgid "Paused"
+msgstr "Пауза"
+
+msgid "left"
+msgstr "осталось"
+
+msgid "New name"
+msgstr "Новое имя"
+
+msgid "Drives"
+msgstr "Диски"
+
+msgid "Add the current folder"
+msgstr "Добавить текущую папку"
+
+msgid "Directory hotlist"
+msgstr "Избранные папки"
+
+msgid "Name"
+msgstr "Имя"
+
+msgid "Folder"
+msgstr "Папка"
+
+msgid "Del removes"
+msgstr "Del — удалить"
+
+msgid "Directory history"
+msgstr "История папок"
+
+msgid "The command history is empty"
+msgstr "История команд пуста"
+
+msgid "Command history"
+msgstr "История команд"
+
+msgid "Just start typing the name of the file"
+msgstr "Просто начните вводить имя файла"
+
+msgid "Copied"
+msgstr "Скопировано"
+
+msgid "Version"
+msgstr "Версия"
+
+msgid "A two-panel file manager in Rust, modelled after Double Commander."
+msgstr "Двухпанельный файловый менеджер на Rust по образцу Double Commander."
+
+msgid "Exit"
+msgstr "Выход"
+
+msgid "Operations are still running. Stop them and exit?"
+msgstr "Операции ещё выполняются. Остановить их и выйти?"
+
+msgid "Add"
+msgstr "Добавить"
+
+msgid "Items"
+msgstr "Объектов"
+
+msgid "Not supported"
+msgstr "Не поддерживается"
+
+msgid "This does not work inside an archive."
+msgstr "Внутри архива это не работает."
+
+msgid "Files can be added only to existing zip archives."
+msgstr "Добавлять файлы можно только в существующие архивы zip."
+
+msgid "To"
+msgstr "Куда"
+
+msgid "If the file exists"
+msgstr "Если файл существует"
+
+msgid "Wait for the other operations"
+msgstr "Дождаться других операций"
+
+msgid "Rename"
+msgstr "Переименовать"
+
+msgid "New folder"
+msgstr "Новая папка"
+
+msgid "A file or folder with this name already exists"
+msgstr "Файл или папка с таким именем уже есть"
+
+msgid "Files can be deleted only from zip archives."
+msgstr "Удалять файлы можно только из архивов zip."
+
+msgid "Delete from the archive"
+msgstr "Удалить из архива"
+
+msgid "Move to the recycle bin?"
+msgstr "Переместить в корзину?"
+
+msgid "Delete permanently?"
+msgstr "Удалить безвозвратно?"
+
+msgid "Overwrite and delete permanently?"
+msgstr "Затереть и удалить безвозвратно?"
+
+msgid "Pack files"
+msgstr "Упаковать файлы"
+
+msgid "Archive"
+msgstr "Архив"
+
+msgid "Format"
+msgstr "Формат"
+
+msgid "Compression"
+msgstr "Сжатие"
+
+msgid "Password (zip and 7z)"
+msgstr "Пароль (zip и 7z)"
+
+msgid "Delete the files after packing"
+msgstr "Удалить файлы после упаковки"
+
+msgid "Only zip and 7z archives can have a password"
+msgstr "Пароль поддерживают только архивы zip и 7z"
+
+msgid "Extract files"
+msgstr "Распаковать файлы"
+
+msgid "There are no archives among the selected files."
+msgstr "Среди выбранных файлов нет архивов."
+
+msgid "Archives"
+msgstr "Архивов"
+
+msgid "Each archive to its own folder"
+msgstr "Каждый архив в свою папку"
+
+msgid "Test archives"
+msgstr "Проверить архивы"
+
+msgid "This is not an archive"
+msgstr "Это не архив"
+
+msgid "Calculate checksums"
+msgstr "Посчитать контрольные суммы"
+
+msgid "Save as (the extension is added)"
+msgstr "Сохранить как (расширение добавится)"
+
+msgid "Algorithm"
+msgstr "Алгоритм"
+
+msgid "Verify checksums"
+msgstr "Проверить контрольные суммы"
+
+msgid "Put the cursor on a checksum file: sfv, md5, sha1, sha256 or sha512."
+msgstr "Поставьте курсор на файл контрольных сумм: sfv, md5, sha1, sha256 или sha512."
+
+msgid "Split a file"
+msgstr "Разрезать файл"
+
+msgid "Size of a part, MB"
+msgstr "Размер части, МБ"
+
+msgid "Wrong size of a part"
+msgstr "Неверный размер части"
+
+msgid "Combine files"
+msgstr "Собрать файлы"
+
+msgid "Put the cursor on the first part: name.001."
+msgstr "Поставьте курсор на первую часть: имя.001."
+
+msgid "Size"
+msgstr "Размер"
+
+msgid "Created"
+msgstr "Создан"
+
+msgid "Properties"
+msgstr "Свойства"
+
+msgid "Modified"
+msgstr "Изменён"
+
+msgid "Including the contents of folders"
+msgstr "Включая содержимое папок"
+
+msgid "Wrong date; use YYYY-MM-DD hh:mm:ss"
+msgstr "Неверная дата; нужен вид ГГГГ-ММ-ДД чч:мм:сс"
+
+msgid "Occupied space"
+msgstr "Занимаемое место"
+
+msgid "Masks separated by ; and exceptions after |"
+msgstr "Маски через ; и исключения после |"
+
+msgid "There are no files in the clipboard"
+msgstr "В буфере обмена нет файлов"
+
+msgid "New file"
+msgstr "Новый файл"
+
+msgid "Move to the archive"
+msgstr "Переместить в архив"
+
+msgid "Add to the archive"
+msgstr "Добавить в архив"
+
+msgid "Move"
+msgstr "Переместить"
+
+msgid "Copy"
+msgstr "Копировать"
+
+msgid "Select a group"
+msgstr "Выделить группу"
+
+msgid "Unselect a group"
+msgstr "Снять выделение группы"
+
+msgid "Ready to be moved"
+msgstr "Готово к перемещению"
+
+msgid "Create"
+msgstr "Создать"
+
+msgid "Delete"
+msgstr "Удалить"
+
+msgid "Pack"
+msgstr "Упаковать"
+
+msgid "Extract"
+msgstr "Распаковать"
+
+msgid "Calculate"
+msgstr "Посчитать"
+
+msgid "Split"
+msgstr "Разрезать"
+
+msgid "Combine"
+msgstr "Собрать"
+
+msgid "Apply"
+msgstr "Применить"
+
+msgid "Search results"
+msgstr "Результаты поиска"
+
+msgid "Found"
+msgstr "Найдено"
+
+msgid "checked"
+msgstr "проверено"
+
+msgid "The counter must be a whole number"
+msgstr "Счётчик должен быть целым числом"
+
+msgid "Will be renamed"
+msgstr "Будет переименовано"
+
+msgid "Problems"
+msgstr "Проблемы"
+
+msgid "Done"
+msgstr "Готово"
+
+msgid "There is nothing to do"
+msgstr "Делать нечего"
+
+msgid "Files to copy"
+msgstr "Скопировать файлов"
+
+msgid "Files to delete"
+msgstr "Удалить файлов"
+
+msgid "Synchronize directories"
+msgstr "Синхронизировать папки"
+
+msgid "Both sides show the same folder"
+msgstr "С обеих сторон одна и та же папка"
+
+msgid "Comparing…"
+msgstr "Сравнение…"
+
+msgid "Compare by contents"
+msgstr "Сравнить по содержимому"
+
+msgid "Mark two files, or put the cursor of each panel on a file."
+msgstr "Выделите два файла или поставьте курсор каждой панели на файл."
+
+msgid "The files are identical"
+msgstr "Файлы одинаковы"
+
+msgid "Differences"
+msgstr "Различий"
+
+msgid "Like in the system"
+msgstr "Как в системе"
+
+msgid "The files differ"
+msgstr "Файлы различаются"
+
+msgid "Synchronize"
+msgstr "Синхронизировать"
+
+msgid "View"
+msgstr "Просмотр"
+
+msgid "Lines"
+msgstr "Строк"
+
+msgid "Searching…"
+msgstr "Поиск…"
+
+msgid "Line"
+msgstr "Строка"
+
+msgid "Not found"
+msgstr "Не найдено"
+
+msgid "This is not a text file, or its encoding is wrong. Saving would damage it."
+msgstr "Это не текстовый файл, или неверна кодировка. Сохранение его испортит."
+
+msgid "Edit"
+msgstr "Правка"
+
+msgid "Stop the operation?"
+msgstr "Остановить операцию?"
+
+msgid "exit code"
+msgstr "код завершения"
+
+msgid "Press any key…"
+msgstr "Нажмите любую клавишу…"
+
+msgid "Stop"
+msgstr "Остановить"
+
+msgid "Continue"
+msgstr "Продолжить"
+
+msgid "The window is too small"
+msgstr "Окно слишком мало"
+
+msgid "UP"
+msgstr "ВВЕРХ"
+
+msgid "DIR"
+msgstr "ПАПКА"
+
+msgid "Search"
+msgstr "Поиск"
+
+msgid "Reading…"
+msgstr "Чтение…"
+
+msgid "Filter"
+msgstr "Фильтр"
+
+msgid "Nothing to show"
+msgstr "Показывать нечего"
+
+msgid "In the background"
+msgstr "В фоне"
+
+msgid "Resume"
+msgstr "Продолжить"
+
+msgid "Pause"
+msgstr "Пауза"
+
+msgid "Saving would damage this file"
+msgstr "Сохранение испортит этот файл"
+
+msgid "Saved"
+msgstr "Сохранено"
+
+msgid "The file has unsaved changes."
+msgstr "В файле есть несохранённые изменения."
+
+msgid "Replace"
+msgstr "Замена"
+
+msgid "Find"
+msgstr "Найти"
+
+msgid "Replace with"
+msgstr "Заменить на"
+
+msgid "The block is in the clipboard, Ctrl+V puts it back"
+msgstr "Блок в буфере обмена, Ctrl+V его вставит"
+
+msgid "Text"
+msgstr "Текст"
+
+msgid "Replaced"
+msgstr "Заменено"
+
+msgid "Insert"
+msgstr "Вставка"
+
+msgid "Save"
+msgstr "Сохранить"
+
+msgid "Discard"
+msgstr "Не сохранять"
+
+msgid "Replace all"
+msgstr "Заменить все"
+
+msgid "Quick filter"
+msgstr "Быстрый фильтр"
+
+msgid "Filter: part of a name or masks like *.txt;*.md"
+msgstr "Фильтр: часть имени или маски вида *.txt;*.md"
+
+msgid "The list is empty"
+msgstr "Список пуст"
+
+msgid "Keyboard shortcuts"
+msgstr "Сочетания клавиш"
+
+msgid "Tools"
+msgstr "Сервис"
+
+msgid "Archive (the extension is added)"
+msgstr "Архив (расширение добавится)"
+
+msgid "Settings"
+msgstr "Настройки"
+
+msgid "Language"
+msgstr "Язык"
+
+msgid "Size format"
+msgstr "Вид размеров"
+
+msgid "Short (1.5 M)"
+msgstr "Кратко (1.5 M)"
+
+msgid "Bytes"
+msgstr "Байты"
+
+msgid "Show hidden files"
+msgstr "Показывать скрытые файлы"
+
+msgid "Those with a dot in front of the name too"
+msgstr "В том числе с точкой в начале имени"
+
+msgid "Natural sorting"
+msgstr "Естественная сортировка"
+
+msgid "Case-sensitive sorting"
+msgstr "Сортировать с учётом регистра"
+
+msgid "Delete to the recycle bin"
+msgstr "Удалять в корзину"
+
+msgid "Confirm deletion"
+msgstr "Подтверждать удаление"
+
+msgid "Show all"
+msgstr "Показать все"
+
+msgid "Open"
+msgstr "Открыть"
+
+msgid "Search for files"
+msgstr "Поиск файлов"
+
+msgid "Search in"
+msgstr "Где искать"
+
+msgid "File masks"
+msgstr "Маски файлов"
+
+msgid "Containing text"
+msgstr "С текстом"
+
+msgid "Subdirectories"
+msgstr "Во вложенных папках"
+
+msgid "Hidden files"
+msgstr "Скрытые файлы"
+
+msgid "Match case"
+msgstr "Учитывать регистр"
+
+msgid "Regular expression"
+msgstr "Регулярное выражение"
+
+msgid "Start"
+msgstr "Начать"
+
+msgid "Go to line"
+msgstr "Перейти к строке"
+
+msgid "Number"
+msgstr "Номер"
+
+msgid "Encoding"
+msgstr "Кодировка"
+
+msgid "Multi-rename tool"
+msgstr "Групповое переименование"
+
+msgid "Refresh"
+msgstr "Обновить"
+
+msgid "Swap panels"
+msgstr "Поменять панели местами"
+
+msgid "Flat view"
+msgstr "Файлы всех вложенных папок"
+
+msgid "Quick view"
+msgstr "Быстрый просмотр"
+
+msgid "Columns"
+msgstr "Колонки"
+
+msgid "Brief"
+msgstr "Кратко"
+
+msgid "Terminal"
+msgstr "Терминал"
+
+msgid "Command"
+msgstr "Команда"
+
+msgid "New tab"
+msgstr "Новая вкладка"
+
+msgid "Back"
+msgstr "Назад"
+
+msgid "Forward"
+msgstr "Вперёд"
+
+msgid "Parent directory"
+msgstr "Папка выше"
+
+msgid "Ext"
+msgstr "Тип"
+
+msgid "Date"
+msgstr "Дата"
+
+msgid "Attributes"
+msgstr "Атрибуты"
+
+msgid "Attributes column"
+msgstr "Столбец «Атрибуты»"
+
+msgid "Length of names in the brief view"
+msgstr "Длина имён в кратком виде"
+
+msgid "Longer names are cut"
+msgstr "Более длинные имена обрезаются"
+
+msgid "Threshold for the average, characters"
+msgstr "Порог для средней длины, символов"
+
+msgid "Names up to this length are shown whole, longer ones are cut to the average"
+msgstr "Имена до этой длины видны целиком, более длинные обрезаются до средней"
+
+msgid "By the average in the folder"
+msgstr "По средней длине в папке"
+
+msgid "Up to {} characters"
+msgstr "До {} символов"
+
+msgid "Size from, KB"
+msgstr "Размер от, КБ"
+
+msgid "to"
+msgstr "до"
+
+msgid "Not older than, days"
+msgstr "Не старше, дней"
+
+msgid "Go to file"
+msgstr "Перейти к файлу"
+
+msgid "Show in panel"
+msgstr "Показать в панели"
+
+msgid "Unchanged"
+msgstr "Без изменений"
+
+msgid "UPPERCASE"
+msgstr "ВСЕ ПРОПИСНЫЕ"
+
+msgid "lowercase"
+msgstr "все строчные"
+
+msgid "First letter"
+msgstr "Первая прописная"
+
+msgid "Every Word"
+msgstr "Каждое Слово"
+
+msgid "Name mask"
+msgstr "Маска имени"
+
+msgid "Extension"
+msgstr "Расширение"
+
+msgid "[N] name, [N1:3] characters, [E] extension, [C] counter, [P] parent directory, [YYYY] [MM] [DD] [hh] [nn] [ss] date"
+msgstr "[N] имя, [N1:3] символы имени, [E] расширение, [C] счётчик, [P] папка, [YYYY] [MM] [DD] [hh] [nn] [ss] дата"
+
+msgid "Find and replace"
+msgstr "Поиск и замена"
+
+msgid "Counter"
+msgstr "Счётчик"
+
+msgid "Start at"
+msgstr "Начало"
+
+msgid "Digits"
+msgstr "Цифр"
+
+msgid "Step"
+msgstr "Шаг"
+
+msgid "Old name"
+msgstr "Старое имя"
+
+msgid "Reset"
+msgstr "Сбросить"
+
+msgid "Undo"
+msgstr "Вернуть"
+
+msgid "All files"
+msgstr "Все файлы"
+
+msgid "By contents"
+msgstr "По содержимому"
+
+msgid "Ignore date"
+msgstr "Не учитывать дату"
+
+msgid "Left to right only"
+msgstr "Только слева направо"
+
+msgid "Compare"
+msgstr "Сравнить"
+
+msgid "Show equal files"
+msgstr "Показывать одинаковые"
+
+msgid "Previous difference"
+msgstr "Предыдущее различие"
+
+msgid "Next difference"
+msgstr "Следующее различие"
+
+msgid "Appearance"
+msgstr "Внешний вид"
+
+msgid "Panels"
+msgstr "Панели"
+
+msgid "Operations"
+msgstr "Операции"
+
+msgid "Keyboard"
+msgstr "Клавиатура"
+
+msgid "Theme"
+msgstr "Тема"
+
+msgid "Light"
+msgstr "Светлая"
+
+msgid "Dark"
+msgstr "Тёмная"
+
+msgid "Font size in the panels"
+msgstr "Размер шрифта в панелях"
+
+msgid "Drive bar"
+msgstr "Панель дисков"
+
+msgid "Command line"
+msgstr "Командная строка"
+
+msgid "Function key buttons"
+msgstr "Кнопки функциональных клавиш"
+
+msgid "file2 comes before file10"
+msgstr "file2 стоит перед file10"
+
+msgid "Letters start a quick search"
+msgstr "Буквы начинают быстрый поиск"
+
+msgid "Otherwise they are typed into the command line"
+msgstr "Иначе они вводятся в командную строку"
+
+msgid "Open with a single click"
+msgstr "Открывать одним щелчком"
+
+msgid "Shift+F8 does the opposite"
+msgstr "Shift+F8 делает наоборот"
+
+msgid "Ask for the target before copying and moving"
+msgstr "Спрашивать, куда копировать и перемещать"
+
+msgid "External editor"
+msgstr "Внешний редактор"
+
+msgid "Empty: the built-in one"
+msgstr "Пусто: встроенный"
+
+msgid "External viewer"
+msgstr "Внешняя программа просмотра"
+
+msgid "Settings file"
+msgstr "Файл настроек"
+
+msgid "Hex"
+msgstr "Hex"
+
+msgid "Image"
+msgstr "Картинка"
+
+msgid "Wrap"
+msgstr "Перенос"
+
+msgid "Copy the selection"
+msgstr "Копировать выделенное"
+
+msgid "Copy within the panel"
+msgstr "Копировать в этой же панели"
+
+msgid "Delete bypassing the recycle bin"
+msgstr "Удалить мимо корзины"
+
+msgid "Wipe"
+msgstr "Уничтожить"
+
+msgid "Open as an archive"
+msgstr "Открыть как архив"
+
+msgid "Sizes of all folders"
+msgstr "Размеры всех папок"
+
+msgid "Context menu"
+msgstr "Контекстное меню"
+
+msgid "Invert the selection"
+msgstr "Обратить выделение"
+
+msgid "Select all"
+msgstr "Выделить всё"
+
+msgid "Unselect all"
+msgstr "Снять всё выделение"
+
+msgid "Select files with the same extension"
+msgstr "Выделить файлы с тем же расширением"
+
+msgid "Unselect files with the same extension"
+msgstr "Снять выделение с файлов с тем же расширением"
+
+msgid "Remember the selection"
+msgstr "Запомнить выделение"
+
+msgid "Restore the selection"
+msgstr "Восстановить выделение"
+
+msgid "Mark differences between the panels"
+msgstr "Отметить различия панелей"
+
+msgid "Quick search"
+msgstr "Быстрый поиск"
+
+msgid "Open the folder in the system file manager"
+msgstr "Открыть папку в проводнике системы"
+
+msgid "Show the same folder in the other panel"
+msgstr "Та же папка в другой панели"
+
+msgid "Go to the command line"
+msgstr "Перейти в командную строку"
+
+msgid "Path to the command line"
+msgstr "Путь в командную строку"
+
+msgid "File name to the command line"
+msgstr "Имя файла в командную строку"
+
+msgid "Copy to the clipboard"
+msgstr "Копировать в буфер"
+
+msgid "Cut"
+msgstr "Вырезать"
+
+msgid "Paste"
+msgstr "Вставить"
+
+msgid "Copy names as text"
+msgstr "Копировать имена как текст"
+
+msgid "Copy names with the path as text"
+msgstr "Копировать имена с путём как текст"
+
+msgid "Copy the path"
+msgstr "Копировать путь"
+
+msgid "Root of the drive"
+msgstr "Корень диска"
+
+msgid "Home folder"
+msgstr "Домашняя папка"
+
+msgid "Edit the path"
+msgstr "Изменить путь"
+
+msgid "Drives of the left panel"
+msgstr "Диски левой панели"
+
+msgid "Drives of the right panel"
+msgstr "Диски правой панели"
+
+msgid "Show in the left panel"
+msgstr "Показать в левой панели"
+
+msgid "Show in the right panel"
+msgstr "Показать в правой панели"
+
+msgid "Open the folder in a new tab"
+msgstr "Открыть папку в новой вкладке"
+
+msgid "Close the tab"
+msgstr "Закрыть вкладку"
+
+msgid "Close the other tabs"
+msgstr "Закрыть другие вкладки"
+
+msgid "Lock the tab"
+msgstr "Закрепить вкладку"
+
+msgid "Next tab"
+msgstr "Следующая вкладка"
+
+msgid "Previous tab"
+msgstr "Предыдущая вкладка"
+
+msgid "Sort by name"
+msgstr "По имени"
+
+msgid "Sort by extension"
+msgstr "По расширению"
+
+msgid "Sort by date"
+msgstr "По дате"
+
+msgid "Sort by size"
+msgstr "По размеру"
+
+msgid "Sort by attributes"
+msgstr "По атрибутам"
+
+msgid "Reverse the order"
+msgstr "Обратный порядок"
+
+msgid "Panels one above the other"
+msgstr "Панели друг над другом"
+
+msgid "Full screen"
+msgstr "Во весь экран"
+
+msgid "Options"
+msgstr "Параметры"
+
+msgid "Help"
+msgstr "Справка"
+
+msgid "About"
+msgstr "О программе"
+
+msgid "About the program"
+msgstr "О программе"
+
+msgid "Mark"
+msgstr "Выделение"
+
+msgid "Commands"
+msgstr "Команды"
+
+msgid "Tabs"
+msgstr "Вкладки"
+
+msgid "Show"
+msgstr "Вид"
+
+msgid "Configuration"
+msgstr "Настройка"
+
+msgid "Ask"
+msgstr "Спросить"
+
+msgid "Overwrite older"
+msgstr "Заменить старые"
+
+msgid "Overwrite smaller"
+msgstr "Заменить меньшие"
+
+msgid "Store"
+msgstr "Без сжатия"
+
+msgid "Fast"
+msgstr "Быстрое"
+
+msgid "Normal"
+msgstr "Обычное"
+
+msgid "Best"
+msgstr "Наилучшее"
+
+msgid "Read-only"
+msgstr "Только чтение"
+
+msgid "Hidden"
+msgstr "Скрытый"
+
+msgid "System"
+msgstr "Системный"
+
+msgid "Archive attribute"
+msgstr "Архивный"
+
+msgid "Owner: read"
+msgstr "Владелец: чтение"
+
+msgid "Owner: write"
+msgstr "Владелец: запись"
+
+msgid "Owner: execute"
+msgstr "Владелец: запуск"
+
+msgid "Group: read"
+msgstr "Группа: чтение"
+
+msgid "Group: write"
+msgstr "Группа: запись"
+
+msgid "Group: execute"
+msgstr "Группа: запуск"
+
+msgid "Others: read"
+msgstr "Остальные: чтение"
+
+msgid "Others: write"
+msgstr "Остальные: запись"
+
+msgid "Others: execute"
+msgstr "Остальные: запуск"
+
+msgid "Other panel"
+msgstr "Другая панель"
+
+msgid "Mark a file"
+msgstr "Отметить файл"
+
+msgid "Mark while moving"
+msgstr "Отметить при движении"
+
+msgid "Tab by number"
+msgstr "Вкладка по номеру"
+
+msgid "Drive by number"
+msgstr "Диск по номеру"
+
+msgid "Quit"
+msgstr "Выход"
+
+msgid "Close"
+msgstr "Закрыть"
+
+msgid "Remove"
+msgstr "Убрать"
+
+msgid "To panel"
+msgstr "В панель"
+
+msgid "Open the folder in the other panel"
+msgstr "Открыть папку в другой панели"
+
+msgid "Output of the commands"
+msgstr "Вывод команд"
+
+msgid "Brief or full columns"
+msgstr "Кратко или с колонками"
+
+msgid "Select, unselect, invert (when the command line is empty)"
+msgstr "Выделить, снять, обратить (если командная строка пуста)"
+
+msgid "Parent directory (when the command line is empty)"
+msgstr "Папка выше (если командная строка пуста)"
+
+msgid "Previous and next command"
+msgstr "Предыдущая и следующая команда"
+
+msgid "Clear the command line"
+msgstr "Очистить командную строку"
+
+msgid "File"
+msgstr "Файл"
+
+msgid "Left"
+msgstr "Левая"
+
+msgid "Right"
+msgstr "Правая"
+
+msgid "Unwrap"
+msgstr "Без переноса"
+
+msgid "Menu"
+msgstr "Меню"
+
+msgid "Help#"
+msgstr "Справка"
+
+msgid "Tools#"
+msgstr "Сервис"
+
+msgid "View#"
+msgstr "Смотр"
+
+msgid "Edit#"
+msgstr "Правка"
+
+msgid "Copy#"
+msgstr "Копия"
+
+msgid "Move#"
+msgstr "Перенос"
+
+msgid "Folder#"
+msgstr "Папка"
+
+msgid "Delete#"
+msgstr "Удал."
+
+msgid "Quit#"
+msgstr "Выход"
+
+msgid "Replace#"
+msgstr "Замена"
+
+msgid "Save#"
+msgstr "Сохр."
+
+msgid "Mark#"
+msgstr "Блок"
+
+msgid "Encoding#"
+msgstr "Кодир."
+
+msgid "Unwrap#"
+msgstr "Развер."
+
+msgid "Wrap#"
+msgstr "Сверн."
+
+msgid "Close#"
+msgstr "Закр."
+
+msgid "To panel#"
+msgstr "Панель"
+
+msgid "Stop#"
+msgstr "Стоп"
+
+msgid "Formatted Markdown"
+msgstr "Оформленный Markdown"
+
+msgid "Formatted JSON"
+msgstr "Форматированный JSON"
+
+msgid "Mistake in the JSON, line of the file"
+msgstr "Ошибка в JSON, строка файла"
+
+msgid "The document is too long to be formatted"
+msgstr "Документ слишком длинный, чтобы его форматировать"
+
+msgid "Selected lines"
+msgstr "Выделено строк"
+
+msgid "Too much text is selected to be copied"
+msgstr "Выделено слишком много текста, чтобы его скопировать"

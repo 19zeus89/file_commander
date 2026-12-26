@@ -1,0 +1,161 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Icon } from "widgets.slint";
+
+export struct MenuItemInfo {
+    title: string,
+    detail: string,
+    separator: bool,
+    enabled: bool,
+    checked: bool,
+}
+
+export struct FlyoutState {
+    open: bool,
+    x: length,
+    y: length,
+    width: length,
+    title: string,
+    hint: string,
+    generation: int,
+}
+
+// The menu of the program, of the context menu and all short lists: drives,
+// hotlist, history.
+export component Flyout inherits Rectangle {
+    in property <FlyoutState> state;
+    in property <length> top;
+    in property <[MenuItemInfo]> items;
+    in-out property <int> current: -1;
+    callback picked(int);
+    callback closed;
+    // Delete pressed on an item.
+    callback removed(int);
+    // A letter: the item that begins with it.
+    callback typed(string);
+    // Left/right: the neighbouring menu of the menu bar.
+    callback sideways(int);
+
+    function step(from: int, by: int) -> int {
+        let n = items.length;
+        if (n == 0) { return -1; }
+        // Separators never follow one another, disabled items may.
+        let a = mod(from + by, n);
+        if (!items[a].separator && items[a].enabled) { return a; }
+        let b = mod(a + by, n);
+        if (!items[b].separator && items[b].enabled) { return b; }
+        let c = mod(b + by, n);
+        if (!items[c].separator && items[c].enabled) { return c; }
+        let d = mod(c + by, n);
+        return d;
+    }
+
+    TouchArea {
+        y: root.top;
+        height: root.height - root.top;
+        clicked => { root.closed(); }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) { root.closed(); }
+        }
+        scroll-event => { return accept; }
+    }
+
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (e.text == Key.Escape || e.text == Key.F10) { root.closed(); }
+            else if (e.text == Key.DownArrow) { root.current = root.step(root.current, 1); }
+            else if (e.text == Key.UpArrow) { root.current = root.step(max(root.current, 0), -1); }
+            else if (e.text == Key.Home) { root.current = root.step(-1, 1); }
+            else if (e.text == Key.End) { root.current = root.step(0, -1); }
+            else if (e.text == Key.LeftArrow) { root.sideways(-1); }
+            else if (e.text == Key.RightArrow) { root.sideways(1); }
+            else if (e.text == Key.Delete && root.current >= 0) { root.removed(root.current); }
+            else if (e.text == Key.Return && root.current >= 0) { root.picked(root.current); }
+            else if (!e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta) { root.typed(e.text); }
+            return accept;
+        }
+
+        Rectangle {
+            x: max(8px, min(root.state.x, root.width - self.width - 8px));
+            y: max(8px, min(root.state.y, root.height - self.height - 8px));
+            width: max(root.state.width, min(root.width - 16px, body.preferred-width));
+            height: min(root.height - 16px, body.preferred-height + 2px);
+            border-radius: 8px;
+            background: Theme.flyout;
+            border-width: 1px;
+            border-color: Theme.flyout-border;
+            drop-shadow-blur: 16px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: Theme.shadow;
+            TouchArea { }
+
+            ScrollView {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                content-height: body.preferred-height;
+                body := VerticalLayout {
+                    padding: 4px;
+                    if root.state.title != "": HorizontalLayout {
+                        padding: 8px;
+                        padding-left: 12px;
+                        spacing: 16px;
+                        Text { text: root.state.title; font-weight: 600; color: Theme.text; }
+                        Text {
+                            text: root.state.hint;
+                            font-size: 12px;
+                            color: Theme.text-tertiary;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                    }
+                    for item[i] in root.items: Rectangle {
+                        height: item.separator ? 9px : 32px;
+                        if item.separator: Rectangle { height: 1px; background: Theme.divider; }
+                        if !item.separator: Rectangle {
+                            border-radius: 4px;
+                            background: i == root.current ? Theme.hover : transparent;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 12px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Icon {
+                                        size: 14px;
+                                        source: Icons.check;
+                                        visible: item.checked;
+                                    }
+                                }
+                                Text {
+                                    text: item.title;
+                                    color: item.enabled ? Theme.text : Theme.text-disabled;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: item.detail;
+                                    font-size: 12px;
+                                    color: Theme.text-tertiary;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                            TouchArea {
+                                enabled: item.enabled;
+                                changed has-hover => { if (self.has-hover) { root.current = i; } }
+                                clicked => { root.picked(i); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

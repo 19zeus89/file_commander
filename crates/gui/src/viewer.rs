@@ -1,0 +1,1053 @@
+//! Windows of the viewer and the editor.
+
+use crate::app::{later, App, Child};
+use crate::article::Article;
+use crate::commands::key_name;
+use crate::grid::{Grid, Source};
+use crate::page::{self, Content, Face, Fonts, Marks, Pos, Scene};
+use crate::tabs::Tabs;
+use commander_core::json::{self, is_json, Json};
+use commander_core::lines::{search, Hit, Lines, Needle};
+use commander_core::markdown::{is_markdown, Doc, Target};
+use commander_core::view::{FileView, TextDoc, ENCODINGS};
+use commander_core::{clip, format, fsutil, tr};
+use commander_ui::{EditorWindow, PageBox, PagePicture, PageRun, ViewerWindow};
+use slint::platform::WindowEvent;
+use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Pictures larger than this are not decoded for the quick view.
+const PICTURE_LIMIT: u64 = 64 << 20;
+
+pub fn load_picture(path: &Path, size: u64) -> Option<Image> {
+    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    let known = [
+        "png", "jpg", "jpeg", "gif", "bmp", "webp", "svg", "ico", "tif", "tiff", "tga", "qoi",
+    ];
+    if !known.contains(&ext.as_str()) || size > PICTURE_LIMIT {
+        return None;
+    }
+    Image::load_from_path(path).ok().filter(|i| i.size().width > 0)
+}
+
+fn encodings() -> ModelRc<SharedString> {
+    ModelRc::new(VecModel::from(ENCODINGS.map(SharedString::from).to_vec()))
+}
+
+fn encoding_index(name: &str) -> i32 {
+    ENCODINGS.iter().position(|e| *e == name).map_or(-1, |i| i as i32)
+}
+
+/// Registers the window so that it lives until it is closed.
+fn keep(app: &Rc<App>, child: Rc<dyn Child>) {
+    app.windows.borrow_mut().push(child);
+}
+
+/// Forgets a closed window after its own callback has returned.
+pub fn forget(app: &Rc<App>, child: &Rc<impl Child + 'static>) {
+    let gone = Rc::as_ptr(child) as *const ();
+    child.close();
+    later(app, move |app| {
+        app.windows.borrow_mut().retain(|w| Rc::as_ptr(w) as *const () != gone);
+    });
+}
+
+pub fn view(app: &Rc<App>, path: &Path) {
+    let external = app.cfg.borrow().settings.viewer.trim().to_string();
+    if !external.is_empty() {
+        if let Err(e) = fsutil::run_with_file(&external, path) {
+            app.error(format!("{external}\n{e}"));
+        }
+        return;
+    }
+    match FileView::open(path) {
+        Ok(v) => Viewer::open(app, v),
+        Err(e) => app.io_error(path, &e),
+    }
+}
+
+pub fn edit(app: &Rc<App>, path: &Path) {
+    let external = app.cfg.borrow().settings.editor.trim().to_string();
+    if !external.is_empty() {
+        if let Err(e) = fsutil::run_with_file(&external, path) {
+            app.error(format!("{external}\n{e}"));
+        }
+        return;
+    }
+    match TextDoc::load(path, None) {
+        Ok(doc) => Editor::open(app, path, doc),
+        Err(e) => app.io_error(path, &e),
+    }
+}
+
+// ---------------------------------------------------------------- Viewer
+
+/// Larger documents are shown only as text.
+const MARKDOWN_LIMIT: u64 = 8 << 20;
+/// More than this is not put into the clipboard.
+const COPY_LIMIT: usize = 64 << 20;
+
+/// Measures text by means of the window. Words repeat, so the results are kept.
+struct WindowFonts {
+    win: slint::Weak<ViewerWindow>,
+    widths: RefCell<HashMap<(u32, u8), HashMap<Box<str>, f32>>>,
+    heights: RefCell<HashMap<(u32, u8), (f32, f32)>>,
+}
+
+impl WindowFonts {
+    /// The window rounds sizes up to whole pixels, so letters are measured
+    /// this many times as large.
+    const SCALE: f32 = 16.0;
+
+    fn key(f: Face) -> (u32, u8) {
+        (f.size.to_bits(), f.bold as u8 | (f.italic as u8) << 1 | (f.mono as u8) << 2)
+    }
+
+    fn forget(&self) {
+        self.widths.borrow_mut().clear();
+        self.heights.borrow_mut().clear();
+    }
+}
+
+impl Fonts for WindowFonts {
+    fn width(&self, f: Face, text: &str) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let key = Self::key(f);
+        if let Some(w) = self.widths.borrow().get(&key).and_then(|m| m.get(text)) {
+            return *w;
+        }
+        let Some(win) = self.win.upgrade() else { return 0.0 };
+        let weight = if f.bold { 600 } else { 400 };
+        let size = f.size * Self::SCALE;
+        let w = win.invoke_measure(text.into(), size, weight, f.italic, f.mono) / Self::SCALE;
+        let mut widths = self.widths.borrow_mut();
+        let known = widths.entry(key).or_default();
+        if known.len() > 100_000 {
+            known.clear();
+        }
+        known.insert(text.into(), w);
+        w
+    }
+
+    fn height(&self, f: Face) -> (f32, f32) {
+        let key = Self::key(f);
+        if let Some(h) = self.heights.borrow().get(&key) {
+            return *h;
+        }
+        let Some(win) = self.win.upgrade() else { return (f.size, f.size) };
+        let weight = if f.bold { 600 } else { 400 };
+        let size = f.size * Self::SCALE;
+        let height = win.invoke_line_height(size, weight, f.italic, f.mono) / Self::SCALE;
+        let ascent = win.invoke_line_ascent(size, weight, f.italic, f.mono) / Self::SCALE;
+        self.heights.borrow_mut().insert(key, (height, ascent));
+        (height, ascent)
+    }
+}
+
+/// What a click selects: one press letters, two words, three lines.
+#[derive(Clone, Copy, PartialEq)]
+enum Unit {
+    Letter,
+    Word,
+    Line,
+}
+
+struct Selection {
+    /// What was selected by the press itself; it always stays selected.
+    anchor: (Pos, Pos),
+    head: Pos,
+    unit: Unit,
+    dragging: bool,
+    /// The pointer and the time and the place of the last press.
+    at: (f32, f32),
+    press: Option<(Instant, f32, f32)>,
+}
+
+/// Files that can be shown formatted; see `preview` in viewer.slint.
+const NO_PREVIEW: i32 = 0;
+const MARKDOWN: i32 = 1;
+const JSON: i32 = 2;
+
+enum Preview {
+    Markdown(Article),
+    Json(Grid, Arc<Json>),
+}
+
+struct Viewer {
+    win: ViewerWindow,
+    path: PathBuf,
+    file: Rc<RefCell<FileView>>,
+    grid: RefCell<Grid>,
+    /// The formatted document, made when it is needed for the first time.
+    preview: RefCell<Option<Preview>>,
+    fonts: WindowFonts,
+    selection: RefCell<Selection>,
+    runs: Rc<VecModel<PageRun>>,
+    boxes: Rc<VecModel<PageBox>>,
+    pictures: Rc<VecModel<PagePicture>>,
+    numbers: Rc<VecModel<PageRun>>,
+    needle: RefCell<Option<Arc<Needle>>>,
+    /// The text of the last search.
+    sought: RefCell<String>,
+    searching: RefCell<Arc<AtomicBool>>,
+    font_size: Cell<f32>,
+    /// Shown instead of the usual status until something is selected.
+    message: RefCell<String>,
+    /// The end of the file was wanted before its lines had been counted.
+    to_end: Cell<bool>,
+    timer: Timer,
+    drag: Timer,
+}
+
+impl Child for Viewer {
+    fn close(&self) {
+        self.searching.borrow().store(true, Ordering::Relaxed);
+        self.timer.stop();
+        self.drag.stop();
+        let _ = self.win.hide();
+    }
+
+    fn window(&self) -> &slint::Window {
+        self.win.window()
+    }
+
+    fn restyle(&self, app: &App) {
+        crate::dress!(app, self.win);
+        self.font_size.set(app.cfg.borrow().settings.font_size);
+        self.fonts.forget();
+        self.resize();
+    }
+}
+
+impl Viewer {
+    fn open(app: &Rc<App>, file: FileView) {
+        let win = match ViewerWindow::new() {
+            Ok(w) => w,
+            Err(e) => return app.error(e.to_string()),
+        };
+        let path = file.path.clone();
+        let picture = load_picture(&path, file.size);
+        let settings = app.cfg.borrow().settings.clone();
+        let (preview, formatted) = if file.binary {
+            (NO_PREVIEW, false)
+        } else if is_markdown(&path) && file.size <= MARKDOWN_LIMIT {
+            (MARKDOWN, settings.markdown)
+        } else if is_json(&path) && file.size <= json::LIMIT {
+            (JSON, settings.json)
+        } else {
+            (NO_PREVIEW, false)
+        };
+        win.set_caption(format!("{} — {}", path.display(), tr("View")).into());
+        win.set_encodings(encodings());
+        win.set_encoding(encoding_index(file.encoding()));
+        win.set_has_image(picture.is_some());
+        win.set_preview(preview);
+        win.set_formatted(formatted);
+        let mode = match (&picture, file.binary) {
+            (Some(_), _) => 2,
+            (None, true) => 1,
+            _ => 0,
+        };
+        win.set_picture(picture.unwrap_or_default());
+        win.set_mode(mode);
+        let file = Rc::new(RefCell::new(file));
+        let fonts = WindowFonts {
+            win: win.as_weak(),
+            widths: Default::default(),
+            heights: Default::default(),
+        };
+        let v = Rc::new(Viewer {
+            path,
+            grid: RefCell::new(Grid::new(Source::File(file.clone()), mode == 1, win.get_wrap())),
+            file,
+            preview: Default::default(),
+            fonts,
+            selection: RefCell::new(Selection {
+                anchor: Default::default(),
+                head: Default::default(),
+                unit: Unit::Letter,
+                dragging: false,
+                at: (0.0, 0.0),
+                press: None,
+            }),
+            runs: Default::default(),
+            boxes: Default::default(),
+            pictures: Default::default(),
+            numbers: Default::default(),
+            needle: Default::default(),
+            sought: Default::default(),
+            searching: Default::default(),
+            font_size: Cell::new(settings.font_size),
+            message: Default::default(),
+            to_end: Cell::new(false),
+            timer: Timer::default(),
+            drag: Timer::default(),
+            win,
+        });
+        v.win.set_runs(v.runs.clone().into());
+        v.win.set_boxes(v.boxes.clone().into());
+        v.win.set_pictures(v.pictures.clone().into());
+        v.win.set_numbers(v.numbers.clone().into());
+        v.connect(app);
+        v.watch_index();
+        crate::dress!(app, v.win);
+        let _ = v.win.show();
+        crate::dress!(app, v.win);
+        v.resize();
+        keep(app, v);
+    }
+
+    fn is_formatted(&self) -> bool {
+        self.win.get_mode() == 0 && self.win.get_preview() != NO_PREVIEW && self.win.get_formatted()
+    }
+
+    /// The formatted JSON if it is on the screen.
+    fn json(&self) -> Option<Arc<Json>> {
+        match &*self.preview.borrow() {
+            Some(Preview::Json(_, json)) if self.is_formatted() => Some(json.clone()),
+            _ => None,
+        }
+    }
+
+    /// Works with what is on the screen.
+    fn with<R>(&self, f: impl FnOnce(&mut dyn Content) -> R) -> R {
+        if self.is_formatted() && self.preview.borrow().is_none() {
+            let made = self.make_preview();
+            if made.is_none() {
+                self.win.set_preview(NO_PREVIEW);
+                *self.message.borrow_mut() = tr("The document is too long to be formatted");
+            }
+            *self.preview.borrow_mut() = made;
+        }
+        if !self.is_formatted() {
+            return f(&mut *self.grid.borrow_mut());
+        }
+        match self.preview.borrow_mut().as_mut() {
+            Some(Preview::Markdown(article)) => f(article),
+            Some(Preview::Json(grid, _)) => f(grid),
+            None => f(&mut *self.grid.borrow_mut()),
+        }
+    }
+
+    fn make_preview(&self) -> Option<Preview> {
+        if self.win.get_preview() == JSON {
+            let json = Arc::new(Json::new(&self.file.borrow().text())?);
+            let grid = Grid::new(Source::Json(json.clone()), false, self.win.get_wrap());
+            return Some(Preview::Json(grid, json));
+        }
+        let encoding = self.file.borrow().encoding();
+        let source = TextDoc::load(&self.path, Some(encoding)).map(|d| d.text).unwrap_or_default();
+        let article = Article::new(Doc::parse(&source), |name| match Target::of(name, &self.path) {
+            Some(Target::File(p)) => load_picture(&p, std::fs::metadata(&p).ok()?.len()),
+            // Nothing is downloaded.
+            _ => None,
+        });
+        Some(Preview::Markdown(article))
+    }
+
+    /// What is being looked for: the text in the search bar.
+    fn needle(&self) -> Option<Arc<Needle>> {
+        let text = self.win.get_needle();
+        let mut known = self.needle.borrow_mut();
+        if known.as_ref().is_none_or(|n| n.text != text.as_str()) {
+            *known = Needle::new(&text).map(Arc::new);
+        }
+        known.clone()
+    }
+
+    fn resize(&self) {
+        let (w, h) = (self.win.get_page_width(), self.win.get_page_height());
+        if w > 1.0 && h > 1.0 {
+            self.with(|c| c.resize(w, h, self.font_size.get(), &self.fonts));
+            self.paint();
+        }
+    }
+
+    fn selected(&self) -> (Pos, Pos) {
+        let s = self.selection.borrow();
+        let head = self.unit_at(s.head, s.unit);
+        (s.anchor.0.min(head.0), s.anchor.1.max(head.1))
+    }
+
+    fn unit_at(&self, p: Pos, unit: Unit) -> (Pos, Pos) {
+        if unit == Unit::Letter {
+            return (p, p);
+        }
+        let line = self.with(|c| c.line(p.line));
+        let (a, b) = if unit == Unit::Word { page::word(&line, p.at) } else { (0, line.len()) };
+        (Pos::new(p.line, a), Pos::new(p.line, b))
+    }
+
+    fn select(&self, a: Pos, b: Pos) {
+        let mut s = self.selection.borrow_mut();
+        (s.anchor, s.head, s.unit, s.dragging) = ((a, a), b, Unit::Letter, false);
+    }
+
+    /// Draws the visible part again.
+    fn paint(&self) {
+        let selection = self.selected();
+        // All the places are marked as long as the search bar is open.
+        let needle = if self.win.get_finding() { self.needle() } else { None };
+        let mut scene = Scene::default();
+        let (vertical, horizontal) = self.with(|c| {
+            c.paint(Marks { selection, needle: needle.as_deref() }, &self.fonts, &mut scene);
+            c.bars()
+        });
+        page::update(&self.boxes, scene.boxes);
+        page::update(&self.pictures, scene.pictures);
+        page::update(&self.runs, scene.runs);
+        page::update(&self.numbers, scene.numbers);
+        self.win.set_gutter(scene.gutter);
+        self.win.set_bar_at(vertical.at);
+        self.win.set_bar_size(vertical.size);
+        self.win.set_side_at(horizontal.at);
+        self.win.set_side_size(horizontal.size);
+        self.status();
+    }
+
+    /// The line index of a large file grows in the background.
+    fn watch_index(self: &Rc<Self>) {
+        if self.file.borrow().is_indexed() {
+            return;
+        }
+        let v = Rc::downgrade(self);
+        self.timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
+            let Some(v) = v.upgrade() else { return };
+            let ready = v.file.borrow().is_indexed();
+            if ready {
+                v.timer.stop();
+            }
+            v.grid.borrow_mut().grown();
+            if v.to_end.get() {
+                v.with(|c| c.scroll_to(true, 1.0));
+                v.to_end.set(!ready);
+            }
+            v.paint();
+        });
+    }
+
+    fn status(&self) {
+        let json = self.json();
+        let f = self.file.borrow();
+        let mut parts = vec![format!("{} {}", format::grouped(f.size), tr("bytes"))];
+        if self.win.get_mode() == 2 {
+            let s = self.win.get_picture().size();
+            parts.push(format!("{} × {}", s.width, s.height));
+        } else {
+            let last = |l: &dyn Lines| l.number(l.count().saturating_sub(1));
+            let count = json.as_deref().map_or_else(|| last(&*f), |j| last(j));
+            let mut lines = format!("{}: {}", tr("Lines"), format::grouped(count as u64));
+            if !f.is_indexed() {
+                lines += &format!("… ({} %)", (f.progress() * 100.0) as u32);
+            }
+            parts.push(lines);
+            parts.push(f.encoding().to_string());
+        }
+        drop(f);
+        if let Some(line) = json.as_ref().and_then(|j| j.error) {
+            parts.push(format!("{}: {line}", tr("Mistake in the JSON, line of the file")));
+        }
+        let (a, b) = self.selected();
+        self.win.set_has_selection(a != b);
+        if a != b && self.win.get_mode() != 2 {
+            // A long selection is not read only to be counted.
+            let (what, count) = if b.line - a.line < 300 {
+                let text = self.with(|c| page::text(c, (a, b), COPY_LIMIT));
+                (tr("Selected"), text.chars().count())
+            } else {
+                (tr("Selected lines"), self.with(|c| c.number(b.line) - c.number(a.line) + 1))
+            };
+            parts.push(format!("{what}: {}", format::grouped(count as u64)));
+        }
+        let message = self.message.borrow();
+        if !message.is_empty() {
+            parts.push(message.clone());
+        }
+        self.win.set_status(parts.join("   ").into());
+    }
+
+    fn say(&self, text: impl Into<String>) {
+        *self.message.borrow_mut() = text.into();
+        self.status();
+    }
+
+    fn set_mode(&self, mode: i32) {
+        if mode == 2 && !self.win.get_has_image() {
+            return;
+        }
+        self.win.set_mode(mode);
+        if mode != 2 {
+            self.grid.borrow_mut().set_hex(mode == 1);
+        }
+        self.changed();
+    }
+
+    /// Something else is on the screen now.
+    fn changed(&self) {
+        self.select(Pos::default(), Pos::default());
+        self.message.borrow_mut().clear();
+        self.win.set_over_link(false);
+        self.resize();
+        self.status();
+    }
+
+    fn toggle_formatted(&self, app: &App) {
+        let preview = self.win.get_preview();
+        if preview == NO_PREVIEW {
+            return;
+        }
+        // The eye also leads from hex to the document.
+        let on = !self.is_formatted();
+        self.win.set_formatted(on);
+        let settings = &mut app.cfg.borrow_mut().settings;
+        let kept = if preview == JSON { &mut settings.json } else { &mut settings.markdown };
+        *kept = on;
+        self.set_mode(0);
+    }
+
+    fn toggle_wrap(&self) {
+        let on = !self.win.get_wrap();
+        self.win.set_wrap(on);
+        self.grid.borrow_mut().set_wrap(on);
+        if let Some(Preview::Json(grid, _)) = self.preview.borrow_mut().as_mut() {
+            grid.set_wrap(on);
+        }
+        self.resize();
+    }
+
+    fn copy(&self) {
+        let selection = self.selected();
+        if selection.0 == selection.1 {
+            return;
+        }
+        let text = self.with(|c| page::text(c, selection, COPY_LIMIT));
+        if text.len() > COPY_LIMIT {
+            return self.say(tr("Too much text is selected to be copied"));
+        }
+        match clip::set_text(&text) {
+            Ok(()) => self.say(tr("Copied")),
+            Err(e) => self.say(e.to_string()),
+        }
+    }
+
+    fn select_all(&self) {
+        let end = self.with(|c| {
+            let last = c.count().saturating_sub(1);
+            Pos::new(last, c.line(last).len())
+        });
+        self.select(Pos::default(), end);
+        self.message.borrow_mut().clear();
+        self.paint();
+    }
+
+    fn scroll(&self, dx: f32, dy: f32) {
+        self.to_end.set(false);
+        self.with(|c| c.scroll(dx, dy));
+        self.paint();
+    }
+
+    fn key(&self, app: &Rc<App>, name: &str) -> bool {
+        let page = self.win.get_page_height() - 24.0;
+        let zoom = self.win.get_zoom();
+        let is_image = self.win.get_mode() == 2;
+        match name {
+            "Ctrl+F" | "F7" | "/" => self.win.invoke_open_search(),
+            "Ctrl+C" | "Ctrl+Ins" => self.copy(),
+            "Ctrl+A" => self.select_all(),
+            "F4" => edit(app, &self.path),
+            "1" => self.set_mode(0),
+            "3" => self.set_mode(1),
+            "6" => self.set_mode(2),
+            "M" => self.toggle_formatted(app),
+            "W" => self.toggle_wrap(),
+            "+" | "=" if is_image => {
+                self.win.set_zoom(if zoom == 0.0 { 1.25 } else { (zoom * 1.25).min(16.0) });
+            }
+            "-" if is_image => {
+                self.win.set_zoom(if zoom == 0.0 { 0.8 } else { (zoom * 0.8).max(0.05) });
+            }
+            "0" if is_image => self.win.set_zoom(0.0),
+            "Down" => self.scroll(0.0, 48.0),
+            "Up" => self.scroll(0.0, -48.0),
+            "Left" => self.scroll(-48.0, 0.0),
+            "Right" => self.scroll(48.0, 0.0),
+            "PgDn" | "Space" => self.scroll(0.0, page),
+            "PgUp" | "Backspace" => self.scroll(0.0, -page),
+            "Home" | "Ctrl+Home" => self.slide(true, 0.0),
+            "End" | "Ctrl+End" => self.slide(true, 1.0),
+            _ => return false,
+        }
+        true
+    }
+
+    fn slide(&self, vertical: bool, at: f32) {
+        self.to_end.set(vertical && at == 1.0 && !self.file.borrow().is_indexed());
+        self.with(|c| c.scroll_to(vertical, at));
+        self.paint();
+    }
+
+    fn pointer(self: &Rc<Self>, app: &Rc<App>, kind: i32, x: f32, y: f32, shift: bool) {
+        let hit = || self.with(|c| c.hit(x, y, &self.fonts));
+        match kind {
+            // Pressed.
+            0 => {
+                let here = hit();
+                let mut s = self.selection.borrow_mut();
+                let again = s.press.is_some_and(|(t, px, py)| {
+                    t.elapsed() < Duration::from_millis(500) && (x - px).abs() + (y - py).abs() < 5.0
+                });
+                s.unit = match s.unit {
+                    Unit::Letter if again => Unit::Word,
+                    Unit::Word if again => Unit::Line,
+                    _ => Unit::Letter,
+                };
+                (s.press, s.at, s.dragging) = (Some((Instant::now(), x, y)), (x, y), true);
+                let unit = s.unit;
+                drop(s);
+                self.message.borrow_mut().clear();
+                let anchor = self.unit_at(here, unit);
+                let mut s = self.selection.borrow_mut();
+                if !shift {
+                    s.anchor = anchor;
+                }
+                s.head = here;
+                drop(s);
+                self.paint();
+            }
+            // Dragged.
+            1 => {
+                if !self.selection.borrow().dragging {
+                    return;
+                }
+                self.selection.borrow_mut().at = (x, y);
+                self.extend();
+                let outside = y < 0.0 || y > self.win.get_page_height();
+                if outside && !self.drag.running() {
+                    // The page moves as long as the pointer is held outside.
+                    let v = Rc::downgrade(self);
+                    self.drag.start(TimerMode::Repeated, Duration::from_millis(30), move || {
+                        if let Some(v) = v.upgrade() {
+                            let y = v.selection.borrow().at.1;
+                            let height = v.win.get_page_height();
+                            let over = if y < 0.0 { y } else { (y - height).max(0.0) };
+                            v.with(|c| c.scroll(0.0, (over * 0.5).clamp(-200.0, 200.0)));
+                            v.extend();
+                        }
+                    });
+                } else if !outside {
+                    self.drag.stop();
+                }
+            }
+            // Released or cancelled.
+            2 | 4 => {
+                self.drag.stop();
+                let was = std::mem::replace(&mut self.selection.borrow_mut().dragging, false);
+                let (a, b) = self.selected();
+                if kind == 2 && was && a == b && !shift {
+                    if let Some(link) = self.with(|c| c.link(x, y)) {
+                        self.follow(app, &link);
+                    }
+                }
+            }
+            // Moved without a button.
+            _ => {
+                let link = self.with(|c| c.link(x, y));
+                let over = link.is_some();
+                if over || self.win.get_over_link() {
+                    self.win.set_over_link(over);
+                    let text = link.as_deref().unwrap_or_default();
+                    if *self.message.borrow() != text {
+                        self.say(text);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Selects up to the pointer.
+    fn extend(&self) {
+        let (x, y) = self.selection.borrow().at;
+        // Outside of the page the first and the last visible line count.
+        let y = y.clamp(0.0, self.win.get_page_height() - 1.0);
+        let head = self.with(|c| c.hit(x, y, &self.fonts));
+        self.selection.borrow_mut().head = head;
+        self.paint();
+    }
+
+    fn follow(&self, app: &Rc<App>, link: &str) {
+        match Target::of(link, &self.path) {
+            Some(Target::Web(url)) => {
+                if let Err(e) = fsutil::open_default(Path::new(&url)) {
+                    self.say(e.to_string());
+                }
+            }
+            Some(Target::Anchor(name)) => {
+                let found = match self.preview.borrow_mut().as_mut() {
+                    Some(Preview::Markdown(article)) => article.go(&name),
+                    _ => false,
+                };
+                self.paint();
+                if !found {
+                    self.say(format!("{}: {name}", tr("Not found")));
+                }
+            }
+            // Files are only shown, never started.
+            Some(Target::File(path)) if path.is_file() => {
+                later(app, move |app| view(app, &path));
+            }
+            _ => self.say(format!("{}: {link}", tr("Not found"))),
+        }
+    }
+
+    fn connect(self: &Rc<Self>, app: &Rc<App>) {
+        /// A callback with the viewer and the program at hand.
+        macro_rules! on {
+            ($method:ident, |$v:ident, $app:ident $(, $arg:ident)*| $body:expr) => {{
+                let (v, a) = (Rc::downgrade(self), Rc::downgrade(app));
+                self.win.$method(move |$($arg),*| {
+                    let ($v, $app) = (v.upgrade().unwrap(), a.upgrade().unwrap());
+                    let _ = &$app;
+                    let result = $body;
+                    result
+                });
+            }};
+        }
+        on!(on_set_mode, |v, app, mode| v.set_mode(mode));
+        on!(on_toggle_formatted, |v, app| v.toggle_formatted(&app));
+        on!(on_toggle_wrap, |v, app| v.toggle_wrap());
+        on!(on_set_encoding, |v, app, i| {
+            if let Some(name) = ENCODINGS.get(i as usize) {
+                v.file.borrow_mut().set_encoding(name);
+                v.grid.borrow_mut().forget();
+                *v.preview.borrow_mut() = None;
+                v.changed();
+                v.watch_index();
+            }
+        });
+        on!(on_find, |v, app, back| v.find(back));
+        on!(on_sought, |v, app| v.paint());
+        on!(on_copy, |v, app| v.copy());
+        on!(on_select_all, |v, app| v.select_all());
+        on!(on_edit, |v, app| edit(&app, &v.path));
+        on!(on_resized, |v, app, _w, _h| v.resize());
+        on!(on_wheel, |v, app, x, y| v.scroll(x, y));
+        on!(on_slide, |v, app, vertical, at| v.slide(vertical, at));
+        on!(on_pointer, |v, app, kind, x, y, shift| v.pointer(&app, kind, x, y, shift));
+        let (v, a) = (Rc::downgrade(self), Rc::downgrade(app));
+        let leave = Rc::new(move || {
+            if let (Some(v), Some(app)) = (v.upgrade(), a.upgrade()) {
+                forget(&app, &v);
+            }
+        });
+        let l = leave.clone();
+        on!(on_key, |v, app, text, ctrl, alt, shift| {
+            match key_name(&text, ctrl, alt, shift).as_deref() {
+                Some("Esc") if v.win.get_finding() => v.win.set_finding(false),
+                Some("Esc" | "Q" | "F10") => l(),
+                Some("F3") => v.find(false),
+                Some("Shift+F3") => v.find(true),
+                Some(name) => return v.key(&app, name),
+                None => return false,
+            }
+            true
+        });
+        self.win.window().on_close_requested(move || {
+            leave();
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+
+    fn found(&self, needle: &str, hit: Option<Hit>) {
+        let Some(hit) = hit else {
+            return self.say(format!("{}: {needle}", tr("Not found")));
+        };
+        let place = |(line, at)| Pos::new(line, at);
+        self.to_end.set(false);
+        self.select(place(hit.from), place(hit.to));
+        let number = self.with(|c| {
+            c.show(place(hit.from), &self.fonts);
+            c.number(hit.from.0)
+        });
+        // Paragraphs of a document have no numbers anybody knows.
+        let numbered = !self.is_formatted() || self.json().is_some();
+        *self.message.borrow_mut() = match numbered {
+            true => format!("{}: {}", tr("Line"), format::grouped(number as u64)),
+            false => String::new(),
+        };
+        self.paint();
+    }
+
+    fn find(self: &Rc<Self>, back: bool) {
+        let Some(needle) = self.needle() else {
+            self.win.invoke_open_search();
+            return;
+        };
+        if self.win.get_mode() != 0 {
+            // The text is searched for as text.
+            self.set_mode(0);
+        }
+        // Next to what is selected, otherwise from the top of the window. The
+        // selected place itself may have the new text, too.
+        let new = self.sought.replace(needle.text.clone()) != needle.text;
+        let (a, b) = self.selected();
+        let from = match a == b {
+            true => self.with(|c| c.top()),
+            false if back == new => b,
+            false => a,
+        };
+        let from = (from.line, from.at);
+        // A large file is searched in the background; a new search stops the old.
+        let stop = Arc::new(AtomicBool::new(false));
+        self.searching.replace(stop.clone()).store(true, Ordering::Relaxed);
+        let json = self.json();
+        if self.is_formatted() && json.is_none() {
+            let hit = match &*self.preview.borrow() {
+                Some(Preview::Markdown(article)) => search(article, &needle, from, back, &stop),
+                _ => None,
+            };
+            return self.found(&needle.text, hit);
+        }
+        let file = match self.file.borrow().share() {
+            Ok(f) => f,
+            Err(e) => return self.say(e.to_string()),
+        };
+        self.say(tr("Searching…"));
+        let (send, answer) = std::sync::mpsc::channel();
+        let text = needle.text.clone();
+        std::thread::spawn(move || {
+            let hit = match json {
+                Some(json) => search(&*json, &needle, from, back, &stop),
+                None => search(&file, &needle, from, back, &stop),
+            };
+            if !stop.load(Ordering::Relaxed) {
+                let _ = send.send(hit);
+            }
+        });
+        self.await_answer(text, answer);
+    }
+
+    fn await_answer(self: &Rc<Self>, needle: String, answer: Receiver<Option<Hit>>) {
+        let v = Rc::downgrade(self);
+        Timer::single_shot(Duration::from_millis(15), move || {
+            let Some(v) = v.upgrade() else { return };
+            match answer.try_recv() {
+                Ok(hit) => v.found(&needle, hit),
+                Err(TryRecvError::Empty) => v.await_answer(needle, answer),
+                // Stopped by another search.
+                Err(TryRecvError::Disconnected) => {}
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------- Editor
+
+struct Editor {
+    win: EditorWindow,
+    path: PathBuf,
+    doc: RefCell<TextDoc>,
+    tabs: Cell<Tabs>,
+    dirty: Cell<bool>,
+    needle: RefCell<String>,
+    at: Cell<usize>,
+}
+
+impl Child for Editor {
+    fn close(&self) {
+        let _ = self.win.hide();
+    }
+
+    fn window(&self) -> &slint::Window {
+        self.win.window()
+    }
+
+    fn restyle(&self, app: &App) {
+        crate::dress!(app, self.win);
+    }
+}
+
+impl Editor {
+    fn open(app: &Rc<App>, path: &Path, doc: TextDoc) {
+        let win = match EditorWindow::new() {
+            Ok(w) => w,
+            Err(e) => return app.error(e.to_string()),
+        };
+        win.set_encodings(encodings());
+        win.set_encoding(encoding_index(doc.encoding));
+        let tabs = Tabs::new(&doc.text);
+        win.set_text(tabs.show(&doc.text).into());
+        if doc.lossy {
+            win.set_message(
+                tr("This is not a text file, or its encoding is wrong. Saving would damage it.").into(),
+            );
+        }
+        let e = Rc::new(Editor {
+            win,
+            path: path.to_path_buf(),
+            doc: RefCell::new(doc),
+            tabs: Cell::new(tabs),
+            dirty: Cell::new(false),
+            needle: Default::default(),
+            at: Cell::new(0),
+        });
+        e.connect(app);
+        e.title();
+        crate::dress!(app, e.win);
+        let _ = e.win.show();
+        crate::dress!(app, e.win);
+        keep(app, e);
+    }
+
+    fn title(&self) {
+        let mark = if self.dirty.get() { "● " } else { "" };
+        self.win.set_caption(format!("{mark}{} — {}", self.path.display(), tr("Edit")).into());
+        let d = self.doc.borrow();
+        let ends = if d.crlf { "CRLF" } else { "LF" };
+        let bom = if d.bom { " BOM" } else { "" };
+        self.win.set_status(format!("{}{bom}   {ends}", d.encoding).into());
+    }
+
+    fn save(&self) -> bool {
+        let mut d = self.doc.borrow_mut();
+        d.text = self.tabs.get().hide(&self.win.get_text());
+        if d.lossy {
+            return false;
+        }
+        match d.save(&self.path) {
+            Ok(()) => {
+                self.dirty.set(false);
+                self.win.set_message(SharedString::new());
+                drop(d);
+                self.title();
+                true
+            }
+            Err(e) => {
+                self.win.set_message(commander_core::ops::describe(&e).into());
+                false
+            }
+        }
+    }
+
+    fn connect(self: &Rc<Self>, app: &Rc<App>) {
+        let e = Rc::downgrade(self);
+        self.win.on_edited(move || {
+            let e = e.upgrade().unwrap();
+            if let Some((text, at)) = e.tabs.get().repair(&e.win.get_text()) {
+                e.win.set_text(text.into());
+                e.win.invoke_select_range(at as i32, at as i32);
+            }
+            if !e.dirty.replace(true) {
+                e.title();
+            }
+        });
+        let e = Rc::downgrade(self);
+        self.win.on_tab(move || {
+            // The field has no function to insert a text, but it can be typed.
+            let e = e.clone();
+            slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                let Some(e) = e.upgrade() else { return };
+                let text = SharedString::from(e.tabs.get().sign());
+                let window = e.win.window();
+                window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                window.dispatch_event(WindowEvent::KeyReleased { text });
+            });
+        });
+        let e = Rc::downgrade(self);
+        self.win.on_save(move || {
+            e.upgrade().unwrap().save();
+        });
+        let e = Rc::downgrade(self);
+        self.win.on_set_encoding(move |i| {
+            let e = e.upgrade().unwrap();
+            let Some(name) = ENCODINGS.get(i as usize) else { return };
+            if e.dirty.get() {
+                // The text stays; it will be saved in the new encoding.
+                e.doc.borrow_mut().encoding = name;
+                e.title();
+                return;
+            }
+            match TextDoc::load(&e.path, Some(name)) {
+                Ok(d) => {
+                    e.tabs.set(Tabs::new(&d.text));
+                    e.win.set_text(e.tabs.get().show(&d.text).into());
+                    if !d.lossy {
+                        e.win.set_message(SharedString::new());
+                    }
+                    *e.doc.borrow_mut() = d;
+                    e.title();
+                }
+                Err(err) => e.win.set_message(err.to_string().into()),
+            }
+        });
+        let e = Rc::downgrade(self);
+        self.win.on_find(move |text| {
+            let e = e.upgrade().unwrap();
+            if !text.is_empty() {
+                *e.needle.borrow_mut() = text.to_string();
+            }
+            let needle = e.needle.borrow().to_lowercase();
+            if needle.is_empty() {
+                e.win.set_finding(true);
+                return;
+            }
+            let text = e.win.get_text();
+            match find_ignoring_case(&text, &needle, e.at.get()) {
+                Some((a, b)) => {
+                    e.at.set(b);
+                    e.win.invoke_select_range(a as i32, b as i32);
+                }
+                None => {
+                    e.at.set(0);
+                    e.win.set_status(format!("{}: {needle}", tr("Not found")).into());
+                }
+            }
+        });
+        let (e, a) = (Rc::downgrade(self), Rc::downgrade(app));
+        let leave = Rc::new(move || {
+            let (Some(e), Some(app)) = (e.upgrade(), a.upgrade()) else { return };
+            if e.dirty.get() {
+                e.win.set_asking(true);
+            } else {
+                forget(&app, &e);
+            }
+        });
+        let l = leave.clone();
+        self.win.on_leave(move || l());
+        self.win.window().on_close_requested(move || {
+            leave();
+            // `forget` hides the window when nothing is lost by that.
+            slint::CloseRequestResponse::KeepWindowShown
+        });
+        let (e, a) = (Rc::downgrade(self), Rc::downgrade(app));
+        self.win.on_answer(move |i| {
+            let (e, app) = (e.upgrade().unwrap(), a.upgrade().unwrap());
+            e.win.set_asking(false);
+            if i == 1 || i == 0 && e.save() {
+                forget(&app, &e);
+            }
+        });
+    }
+}
+
+/// Byte range of the first match at or after `from`; wraps around.
+fn find_ignoring_case(text: &str, needle: &str, from: usize) -> Option<(usize, usize)> {
+    let re = pattern(needle);
+    let from = if text.is_char_boundary(from) { from } else { 0 };
+    re.find_at(text, from).or_else(|| re.find(text)).map(|m| (m.start(), m.end()))
+}
+
+fn pattern(needle: &str) -> regex::Regex {
+    regex::RegexBuilder::new(&regex::escape(needle))
+        .case_insensitive(true)
+        .build()
+        .expect("escaped text is a valid pattern")
+}

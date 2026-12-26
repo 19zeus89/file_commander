@@ -1,0 +1,748 @@
+//! Plain text, hex and formatted JSON: a grid of equal cells like in a terminal.
+//! Only the lines on the screen are read, so the size of the file does not matter.
+
+use crate::page::{covered, found, kind, tone, Bar, Content, Face, Fonts, Marks, Pos, Scene};
+use commander_core::json::{Json, Tone};
+use commander_core::lines::{marks, Lines};
+use commander_core::view::FileView;
+use std::cell::{self, RefCell};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+pub const TAB: usize = 4;
+const PAD_X: f32 = 14.0;
+const PAD_Y: f32 = 6.0;
+/// Space before the numbers of the lines and after them, where the text that
+/// is scrolled sideways disappears.
+const NUMBER_X: f32 = 10.0;
+const NUMBER_GAP: f32 = 5.0;
+/// Room for the numbers of short files, in digits.
+const DIGITS: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cell {
+    at: usize,
+    column: usize,
+    width: usize,
+}
+
+/// A line divided into cells and broken into rows.
+#[derive(Debug)]
+pub struct Shaped {
+    pub text: String,
+    cells: Vec<Cell>,
+    pub rows: Vec<Range<usize>>,
+    /// The bytes where another colour begins.
+    tones: Vec<(usize, i32)>,
+}
+
+/// Characters that every monospaced font has, all of the same width.
+fn is_plain(c: char) -> bool {
+    matches!(c,
+        ' '..='~' | '\u{a0}'..='\u{ac}' | '\u{ae}'..='\u{24f}' | 'Ά'..='ώ' | 'Ѐ'..='ҁ' | 'Ґ' | 'ґ'
+        | '–' | '—' | '‘' | '’' | '“' | '”' | '„' | '•' | '…'
+        | '─' | '│' | '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' | '═'..='╬'
+        | '▀' | '▄' | '█' | '▌'..='▓')
+}
+
+impl Shaped {
+    pub fn new(text: String, columns: usize) -> Shaped {
+        let mut cells = Vec::with_capacity(text.len());
+        let mut column = 0;
+        for (at, g) in text.grapheme_indices(true) {
+            let width = match g {
+                "\t" => TAB - column % TAB,
+                _ if g.len() == 1 => 1,
+                _ => g.width().clamp(1, 2),
+            };
+            cells.push(Cell { at, column, width });
+            column += width;
+        }
+        let mut rows = Vec::new();
+        let mut start = 0;
+        for (i, c) in cells.iter().enumerate() {
+            if i > start && c.column + c.width - cells[start].column > columns {
+                rows.push(start..i);
+                start = i;
+            }
+        }
+        rows.push(start..cells.len());
+        Shaped { text, cells, rows, tones: Vec::new() }
+    }
+
+    fn tone(&self, at: usize) -> i32 {
+        match self.tones.partition_point(|t| t.0 <= at) {
+            0 => tone::NORMAL,
+            i => self.tones[i - 1].1,
+        }
+    }
+
+    fn at(&self, cell: usize) -> usize {
+        self.cells.get(cell).map_or(self.text.len(), |c| c.at)
+    }
+
+    fn column(&self, cell: usize) -> usize {
+        match self.cells.get(cell) {
+            Some(c) => c.column,
+            None => self.cells.last().map_or(0, |c| c.column + c.width),
+        }
+    }
+
+    pub fn width(&self) -> usize {
+        self.column(self.cells.len())
+    }
+
+    /// The bytes of a row.
+    pub fn range(&self, row: usize) -> (usize, usize) {
+        (self.at(self.rows[row].start), self.at(self.rows[row].end))
+    }
+
+    /// The row with a byte.
+    fn row_of(&self, at: usize) -> usize {
+        self.rows.iter().rposition(|r| self.at(r.start) <= at).unwrap_or(0)
+    }
+
+    /// The column of a byte, counted from the beginning of the row.
+    pub fn column_of(&self, row: usize, at: usize) -> usize {
+        let cell = self.cells.partition_point(|c| c.at < at).min(self.rows[row].end);
+        self.column(cell).saturating_sub(self.column(self.rows[row].start))
+    }
+
+    /// The byte nearest to a column of a row.
+    pub fn at_column(&self, row: usize, column: f32) -> usize {
+        let row = self.rows[row].clone();
+        let column = column + self.column(row.start) as f32;
+        let hit = |c: &Cell| column < c.column as f32 + c.width as f32 / 2.0;
+        match self.cells[row.clone()].iter().find(|c| hit(c)) {
+            Some(c) => c.at,
+            None => self.at(row.end),
+        }
+    }
+
+    /// Pieces of the row that can be drawn as a whole, with their columns and
+    /// colours.
+    /// Anything a font may lack or draw wider gets a place of its own.
+    pub fn pieces(&self, row: usize, visible: Range<usize>, mut draw: impl FnMut(usize, i32, &str)) {
+        let row = self.rows[row].clone();
+        let origin = self.column(row.start);
+        let mut open: Option<(Range<usize>, i32)> = None;
+        let mut flush = |open: &mut Option<(Range<usize>, i32)>| {
+            if let Some((r, tone)) = open.take() {
+                let text = &self.text[self.at(r.start)..self.at(r.end)];
+                draw(self.column(r.start) - origin, tone, text);
+            }
+        };
+        for i in row {
+            let c = self.cells[i];
+            let column = c.column - origin;
+            if column + c.width <= visible.start || column >= visible.end {
+                continue;
+            }
+            let text = &self.text[c.at..self.at(i + 1)];
+            let tone = self.tone(c.at);
+            if open.as_ref().is_some_and(|o| o.1 != tone) {
+                flush(&mut open);
+            }
+            let mut chars = text.chars();
+            let plain = chars.next().is_some_and(is_plain) && chars.next().is_none();
+            if plain {
+                open = Some((open.map_or(i, |o| o.0.start)..i + 1, tone));
+                continue;
+            }
+            flush(&mut open);
+            if text != "\t" {
+                open = Some((i..i + 1, tone));
+                flush(&mut open);
+            }
+        }
+        flush(&mut open);
+    }
+}
+
+/// How far the text is scrolled: a line, a row of it and a part of the row.
+type Place = (usize, usize, f32);
+
+#[derive(Clone)]
+pub enum Source {
+    File(Rc<RefCell<FileView>>),
+    Json(Arc<Json>),
+}
+
+pub struct Grid {
+    pub source: Source,
+    hex: bool,
+    wrap: bool,
+    face: Face,
+    cell: f32,
+    row: f32,
+    width: f32,
+    height: f32,
+    place: Place,
+    left: f32,
+    /// The right edge of the numbers of the lines; 0 if there are none.
+    gutter: f32,
+    /// The longest line seen so far, in cells.
+    widest: cell::Cell<usize>,
+    lines: RefCell<HashMap<usize, Rc<Shaped>>>,
+}
+
+impl Grid {
+    pub fn new(source: Source, hex: bool, wrap: bool) -> Grid {
+        Grid {
+            source,
+            hex,
+            wrap,
+            face: Face { size: 13.0, bold: false, italic: false, mono: true },
+            cell: 7.0,
+            row: 16.0,
+            width: 0.0,
+            height: 0.0,
+            place: (0, 0, 0.0),
+            left: 0.0,
+            gutter: 0.0,
+            widest: Default::default(),
+            lines: Default::default(),
+        }
+    }
+
+    /// Stays at about the same part of the file.
+    pub fn set_hex(&mut self, on: bool) {
+        if on != self.hex {
+            let part = self.place.0 as f64 / self.count().max(1) as f64;
+            self.hex = on;
+            self.place = ((part * self.count() as f64) as usize, 0, 0.0);
+            self.forget();
+        }
+    }
+
+    pub fn set_wrap(&mut self, on: bool) {
+        self.wrap = on;
+        self.place.1 = 0;
+        self.forget();
+    }
+
+    /// The contents have changed: another encoding or more lines.
+    pub fn forget(&mut self) {
+        self.grown();
+        self.widest.set(0);
+        self.left = 0.0;
+        self.clamp();
+    }
+
+    /// More lines were found in a file that is still being read.
+    pub fn grown(&mut self) {
+        self.lines.borrow_mut().clear();
+        self.gutter = if self.hex {
+            0.0
+        } else {
+            let mut last = self.number(self.count().saturating_sub(1));
+            // The place is made at once for as many lines as there will be.
+            if let Source::File(f) = &self.source {
+                last = (last as f64 / f.borrow().progress().max(1e-9)) as usize;
+            }
+            NUMBER_X + digits(last).max(DIGITS) as f32 * self.cell
+        };
+    }
+
+    /// Where the text begins if it is not scrolled.
+    fn origin(&self) -> f32 {
+        self.gutter + PAD_X
+    }
+
+    /// The width of the whole text together with the margins.
+    fn whole(&self) -> f32 {
+        self.origin() + self.widest.get() as f32 * self.cell + PAD_X
+    }
+
+    fn columns(&self) -> usize {
+        if self.wrap && !self.hex {
+            (((self.width - self.origin() - PAD_X) / self.cell) as usize).max(1)
+        } else {
+            usize::MAX
+        }
+    }
+
+    fn shaped(&self, n: usize) -> Rc<Shaped> {
+        if let Some(s) = self.lines.borrow().get(&n) {
+            return s.clone();
+        }
+        let mut s = Shaped::new(self.line(n), self.columns());
+        if let Source::Json(json) = &self.source {
+            s.tones = json.tones(n, &s.text).into_iter().map(|(at, t)| (at, colour(t))).collect();
+        }
+        let s = Rc::new(s);
+        let mut lines = self.lines.borrow_mut();
+        if lines.len() > 2000 {
+            lines.clear();
+        }
+        lines.insert(n, s.clone());
+        s
+    }
+
+    /// Rows that fit into the window.
+    fn room(&self) -> f32 {
+        ((self.height - 2.0 * PAD_Y) / self.row).max(1.0)
+    }
+
+    /// The place where the last row touches the bottom of the window.
+    fn end(&self) -> Place {
+        let mut left = self.room();
+        for n in (0..self.count()).rev() {
+            let rows = self.shaped(n).rows.len() as f32;
+            if rows >= left {
+                let over = rows - left;
+                return (n, over as usize, over.fract() * self.row);
+            }
+            left -= rows;
+        }
+        (0, 0, 0.0)
+    }
+
+    fn clamp(&mut self) {
+        let end = self.end();
+        if self.place > end {
+            self.place = end;
+        }
+        self.left = self.left.min(self.whole() - self.width).max(0.0);
+    }
+
+    /// A place as a number of lines.
+    fn distance(&self, (line, part, shift): Place) -> f64 {
+        let rows = self.shaped(line).rows.len() as f64;
+        line as f64 + (part as f64 + (shift / self.row) as f64) / rows
+    }
+
+    /// Calls back for every visible row until it returns false.
+    fn visible(&self, mut each: impl FnMut(usize, &Shaped, usize, f32) -> bool) {
+        let (mut line, mut part, shift) = self.place;
+        let mut y = PAD_Y - shift;
+        while y < self.height && line < self.count() {
+            let s = self.shaped(line);
+            for row in part..s.rows.len() {
+                if y >= self.height || !each(line, &s, row, y) {
+                    return;
+                }
+                y += self.row;
+            }
+            line += 1;
+            part = 0;
+        }
+    }
+}
+
+impl Content for Grid {
+    fn resize(&mut self, width: f32, height: f32, size: f32, fonts: &dyn Fonts) {
+        self.face.size = size;
+        // Measured on a long string, as the window rounds the sizes.
+        self.cell = (fonts.width(self.face, &"0".repeat(64)) / 64.0).max(1.0);
+        self.row = (fonts.height(self.face).0 + 1.0).round().max(4.0);
+        (self.width, self.height) = (width, height);
+        let at = self.top().at;
+        self.grown();
+        if self.count() > 0 {
+            self.place.1 = self.shaped(self.place.0).row_of(at);
+        }
+        self.clamp();
+    }
+
+    fn paint(&self, Marks { selection, needle }: Marks, _: &dyn Fonts, scene: &mut Scene) {
+        let from = ((self.left - PAD_X) / self.cell).max(0.0) as usize;
+        let visible = from..from + (self.width / self.cell) as usize + 2;
+        let x = self.origin() - self.left;
+        if self.gutter > 0.0 {
+            scene.gutter = self.gutter + NUMBER_GAP;
+        }
+        // Hex is not what is searched.
+        let needle = needle.filter(|_| !self.hex);
+        let mut places = (usize::MAX, Vec::new());
+        self.visible(|line, s, row, y| {
+            self.widest.set(self.widest.get().max(s.width()));
+            let (start, end) = s.range(row);
+            let first = row == 0 && (line == 0 || !self.is_continued(line - 1));
+            if self.gutter > 0.0 && first {
+                let n = self.number(line);
+                let (a, b) = selection;
+                let here = a != b && (a.line..=b.line).contains(&line);
+                let tone = if here { tone::NORMAL } else { tone::FAINT };
+                let width = digits(n) as f32 * self.cell;
+                scene.number(n, self.gutter - width, y, self.face, tone);
+            }
+            if let Some(needle) = needle {
+                if places.0 != line {
+                    places = (line, marks(self, line, needle));
+                }
+                for (a, b) in found(&places.1, selection, line, (start, end)) {
+                    let (a, b) = (s.column_of(row, a) as f32, s.column_of(row, b) as f32);
+                    let width = (b - a) * self.cell;
+                    scene.rect(x + a * self.cell, y, width, self.row, kind::FOUND);
+                }
+            }
+            if let Some((a, b, more)) = covered(selection, line, start, end) {
+                let (a, b) = (s.column_of(row, a) as f32, s.column_of(row, b) as f32);
+                // The end of a line is selected too.
+                let tail = if more && row + 1 == s.rows.len() { 0.5 } else { 0.0 };
+                if b + tail > a {
+                    let width = (b + tail - a) * self.cell;
+                    scene.rect(x + a * self.cell, y, width, self.row, kind::SELECTION);
+                }
+            }
+            s.pieces(row, visible.clone(), |column, tone, text| {
+                scene.text(text, x + column as f32 * self.cell, y, self.face, tone);
+            });
+            true
+        });
+    }
+
+    fn hit(&self, x: f32, y: f32, _: &dyn Fonts) -> Pos {
+        let mut hit = None;
+        let column = (x - self.origin() + self.left) / self.cell;
+        self.visible(|line, s, row, top| {
+            // Below the end of the text.
+            let below = y >= top + self.row;
+            let last = line + 1 == self.count() && row + 1 == s.rows.len();
+            let at = if below && last { s.text.len() } else { s.at_column(row, column) };
+            hit = Some(Pos::new(line, at));
+            below
+        });
+        hit.unwrap_or_default()
+    }
+
+    fn scroll(&mut self, dx: f32, dy: f32) {
+        self.left = (self.left + dx).max(0.0);
+        let (mut line, mut part, shift) = self.place;
+        let way = shift + dy;
+        let mut rows = (way / self.row).floor() as i64;
+        let mut shift = way - rows as f32 * self.row;
+        while rows > 0 && line < self.count() {
+            let n = self.shaped(line).rows.len();
+            if part + 1 < n {
+                part += 1;
+            } else {
+                line += 1;
+                part = 0;
+            }
+            rows -= 1;
+        }
+        while rows < 0 {
+            if part > 0 {
+                part -= 1;
+            } else if line > 0 {
+                line -= 1;
+                part = self.shaped(line).rows.len() - 1;
+            } else {
+                shift = 0.0;
+                break;
+            }
+            rows += 1;
+        }
+        self.place = (line, part, shift);
+        self.clamp();
+    }
+
+    fn bars(&self) -> (Bar, Bar) {
+        if self.count() == 0 {
+            return (Bar::WHOLE, Bar::WHOLE);
+        }
+        let end = self.distance(self.end());
+        let vertical = if end <= 0.0 {
+            Bar::WHOLE
+        } else {
+            let room = (self.count() as f64 - end).max(0.0);
+            Bar {
+                at: (self.distance(self.place) / end) as f32,
+                size: (room / self.count() as f64) as f32,
+            }
+        };
+        let text = self.whole();
+        let horizontal = if self.columns() != usize::MAX || text <= self.width {
+            Bar::WHOLE
+        } else {
+            Bar { at: self.left / (text - self.width), size: self.width / text }
+        };
+        (vertical, horizontal)
+    }
+
+    fn scroll_to(&mut self, vertical: bool, at: f32) {
+        let at = at.clamp(0.0, 1.0);
+        if !vertical {
+            self.left = ((self.whole() - self.width) * at).max(0.0);
+            return;
+        }
+        if self.count() == 0 {
+            return;
+        }
+        let to = self.distance(self.end()) * at as f64;
+        let line = (to as usize).min(self.count() - 1);
+        let rows = self.shaped(line).rows.len() as f64 * to.fract();
+        self.place = (line, rows as usize, rows.fract() as f32 * self.row);
+        self.clamp();
+    }
+
+    fn show(&mut self, place: Pos, _: &dyn Fonts) {
+        if self.count() == 0 {
+            return;
+        }
+        let line = place.line.min(self.count() - 1);
+        let s = self.shaped(line);
+        let part = s.row_of(place.at);
+        let mut seen = false;
+        self.visible(|l, _, row, y| {
+            seen = (l, row) == (line, part) && y >= 0.0 && y + self.row <= self.height;
+            !seen
+        });
+        if !seen {
+            self.place = (line, part, 0.0);
+            self.scroll(0.0, -self.height / 3.0);
+        }
+        self.widest.set(self.widest.get().max(s.width()));
+        let x = s.column_of(part, place.at) as f32 * self.cell + self.origin();
+        if x < self.left + self.origin() || x > self.left + self.width - PAD_X {
+            self.left = (x - self.width / 3.0).max(0.0);
+        }
+        self.clamp();
+    }
+
+    fn top(&self) -> Pos {
+        let (line, part, _) = self.place;
+        if line >= self.count() {
+            return Pos::default();
+        }
+        let s = self.shaped(line);
+        Pos::new(line, s.range(part.min(s.rows.len() - 1)).0)
+    }
+
+}
+
+impl Lines for Grid {
+    fn count(&self) -> usize {
+        match &self.source {
+            Source::File(f) if self.hex => f.borrow().hex_count(),
+            Source::File(f) => f.borrow().count(),
+            Source::Json(j) => j.count(),
+        }
+    }
+
+    fn line(&self, n: usize) -> String {
+        if let Some(s) = self.lines.borrow().get(&n) {
+            return s.text.clone();
+        }
+        match &self.source {
+            Source::File(f) if self.hex => f.borrow().hex_row(n),
+            Source::File(f) => f.borrow().line(n),
+            Source::Json(j) => j.line(n),
+        }
+    }
+
+    fn is_continued(&self, n: usize) -> bool {
+        match &self.source {
+            Source::File(f) => !self.hex && f.borrow().is_continued(n),
+            Source::Json(j) => j.is_continued(n),
+        }
+    }
+
+    fn number(&self, n: usize) -> usize {
+        match &self.source {
+            Source::File(_) if self.hex => n + 1,
+            Source::File(f) => f.borrow().number(n),
+            Source::Json(j) => j.number(n),
+        }
+    }
+}
+
+fn digits(n: usize) -> usize {
+    n.max(1).ilog10() as usize + 1
+}
+
+fn colour(tone: Tone) -> i32 {
+    match tone {
+        Tone::Key => tone::KEY,
+        Tone::Text => tone::STRING,
+        Tone::Number => tone::NUMBER,
+        Tone::Word => tone::WORD,
+        Tone::Sign => tone::SECONDARY,
+        Tone::Comment => tone::COMMENT,
+        Tone::Wrong => tone::WRONG,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::page::{tests::Fake, text};
+    use commander_core::lines::Needle;
+
+    /// The numbers take three digits of 5.
+    const LEFT: f32 = NUMBER_X + 15.0 + PAD_X;
+    const NONE: Marks = Marks { selection: (Pos { line: 0, at: 0 }, Pos { line: 0, at: 0 }), needle: None };
+
+    #[test]
+    fn cells() {
+        let s = Shaped::new("a\tж漢e\u{301}!".into(), usize::MAX);
+        let columns: Vec<_> = s.cells.iter().map(|c| c.column).collect();
+        assert_eq!(columns, [0, 1, 4, 5, 7, 8]);
+        let mut pieces = Vec::new();
+        s.pieces(0, 0..100, |c, _, t| pieces.push((c, t.to_string())));
+        let want = [(0, "a"), (4, "ж"), (5, "漢"), (7, "e\u{301}"), (8, "!")];
+        assert_eq!(pieces, want.map(|(c, t)| (c, t.to_string())));
+        assert_eq!(s.at_column(0, 4.4), 2);
+        assert_eq!(s.at_column(0, 4.6), 4);
+        assert_eq!(s.at_column(0, 99.0), s.text.len());
+
+        let s = Shaped::new("abcdefgh".into(), 3);
+        assert_eq!((0..3).map(|r| s.range(r)).collect::<Vec<_>>(), [(0, 3), (3, 6), (6, 8)]);
+        assert_eq!((s.row_of(4), s.column_of(1, 4), s.at_column(2, 0.2)), (1, 1, 6));
+        assert_eq!(Shaped::new(String::new(), 3).range(0), (0, 0));
+    }
+
+    fn grid(text: &str, wrap: bool) -> (tempfile::TempDir, Grid) {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("f.txt");
+        std::fs::write(&p, text).unwrap();
+        let file = Rc::new(RefCell::new(FileView::open(&p).unwrap()));
+        let mut g = Grid::new(Source::File(file), false, wrap);
+        // Cells of 5, rows of 14 (1.25 * 10 + 1, rounded); 10 columns, 10 rows.
+        g.resize(LEFT + PAD_X + 50.0, 2.0 * PAD_Y + 140.0, 10.0, &Fake);
+        assert_eq!((g.cell, g.row), (5.0, 14.0));
+        (t, g)
+    }
+
+    #[test]
+    fn pointing_and_copying() {
+        let (_t, g) = grid("one two\n\tтри\n", true);
+        let at = |column: f32, row: f32| g.hit(LEFT + column * 5.0, PAD_Y + row * 14.0 + 7.0, &Fake);
+        assert_eq!(at(4.1, 0.0), Pos::new(0, 4));
+        assert_eq!(at(5.0, 1.0), Pos::new(1, 3));
+        assert_eq!(at(-3.0, 0.0), Pos::new(0, 0));
+        assert_eq!(at(2.0, 50.0), Pos::new(2, 0));
+        assert_eq!(text(&g, (at(4.1, 0.0), at(5.0, 1.0)), 1000), "two\n\tт");
+        assert_eq!(text(&g, (at(1.0, 0.0), at(3.0, 0.0)), 1000), "ne");
+        let mut scene = Scene::default();
+        let selection = (at(1.0, 0.0), at(3.0, 0.0));
+        g.paint(Marks { selection, needle: None }, &Fake, &mut scene);
+        assert_eq!(scene.boxes.len(), 1);
+        assert_eq!((scene.boxes[0].x, scene.boxes[0].width), (LEFT + 5.0, 10.0));
+        assert_eq!(scene.runs[1].text, "три");
+        assert_eq!(scene.runs[1].x, LEFT + 20.0);
+        let numbers: Vec<_> = scene.numbers.iter().map(|n| (n.text.as_str(), n.x, n.y, n.tone)).collect();
+        let x = NUMBER_X + 10.0;
+        let (now, other) = (tone::NORMAL, tone::FAINT);
+        assert_eq!(numbers, [("1", x, 6.0, now), ("2", x, 20.0, other), ("3", x, 34.0, other)]);
+    }
+
+    #[test]
+    fn scrolling() {
+        let lines: Vec<String> = (0..100).map(|i| format!("{i}")).collect();
+        let (_t, mut g) = grid(&lines.join("\n"), true);
+        g.scroll(0.0, 1e6);
+        assert_eq!(g.place, (90, 0, 0.0));
+        assert_eq!(g.bars().0, Bar { at: 1.0, size: 0.1 });
+        g.scroll(0.0, -21.0);
+        assert_eq!(g.place, (88, 0, 7.0));
+        g.scroll(0.0, -1e6);
+        assert_eq!(g.place, (0, 0, 0.0));
+        g.scroll_to(true, 0.5);
+        assert_eq!(g.place, (45, 0, 0.0));
+        g.show(Pos::new(46, 0), &Fake);
+        assert_eq!(g.place.0, 45);
+        g.show(Pos::new(20, 0), &Fake);
+        assert!((14..20).contains(&g.place.0), "{:?}", g.place);
+
+        // A long line: 100 rows of 10 cells.
+        let (_t, mut g) = grid(&"x".repeat(1000), true);
+        g.scroll(0.0, 140.0);
+        assert_eq!(g.place, (0, 10, 0.0));
+        // Ten whole rows and a part of the next one are visible.
+        assert_eq!(g.hit(1e6, 1e6, &Fake), Pos::new(0, 210));
+        g.scroll(0.0, 1e6);
+        assert_eq!(g.place, (0, 90, 0.0));
+        assert_eq!(g.hit(0.0, 1e6, &Fake), Pos::new(0, 1000));
+        // The same place after the window has become twice as wide.
+        g.scroll_to(true, 0.0);
+        g.scroll(0.0, 14.0 * 20.0);
+        g.resize(LEFT + PAD_X + 100.0, 2.0 * PAD_Y + 140.0, 10.0, &Fake);
+        assert_eq!(g.place, (0, 10, 0.0));
+
+        // And without wrapping.
+        let (_t, mut g) = grid(&"x".repeat(1000), false);
+        g.show(Pos::new(0, 500), &Fake);
+        assert!(g.left > 0.0 && g.bars().1.size < 0.1);
+        g.scroll(1e6, 0.0);
+        assert_eq!(g.bars().1.at, 1.0);
+        // An empty file.
+        let (_t, mut g) = grid("", true);
+        g.scroll(0.0, 100.0);
+        g.scroll_to(true, 0.7);
+        assert_eq!(g.hit(50.0, 50.0, &Fake), Pos::default());
+    }
+
+    #[test]
+    fn numbers() {
+        // The second line is broken for reading and then wrapped.
+        let (_t, mut g) = grid(&format!("one\n{}\nend", "x".repeat(5000)), true);
+        let seen = |g: &Grid| {
+            let mut scene = Scene::default();
+            g.paint(NONE, &Fake, &mut scene);
+            scene.numbers.iter().map(|n| n.text.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(seen(&g), ["1", "2"]);
+        g.scroll(0.0, 14.0 * 300.0);
+        assert_eq!(seen(&g), [""; 0]);
+        g.scroll(0.0, 1e6);
+        assert_eq!(seen(&g), ["3"]);
+        g.set_hex(true);
+        assert_eq!((seen(&g).len(), g.gutter), (0, 0.0));
+        // More digits need more room.
+        let (_t, g) = grid(&"\n".repeat(12_345), true);
+        assert_eq!(g.gutter, NUMBER_X + 25.0);
+    }
+
+    #[test]
+    fn found_places() {
+        // Wrapped after 10 characters, in the middle of a place.
+        let (_t, g) = grid("a fox, 45 Foxes\n\nfox", true);
+        let needle = Needle::new("fox").unwrap();
+        let boxes = |selection| {
+            let mut scene = Scene::default();
+            g.paint(Marks { selection, needle: Some(&needle) }, &Fake, &mut scene);
+            let all = scene.boxes.iter();
+            all.map(|b| (b.kind, (b.x - LEFT) / 5.0, (b.y - PAD_Y) / 14.0, b.width / 5.0)).collect::<Vec<_>>()
+        };
+        let f = kind::FOUND;
+        assert_eq!(boxes(NONE.selection), [(f, 2.0, 0.0, 3.0), (f, 0.0, 1.0, 3.0), (f, 0.0, 3.0, 3.0)]);
+        // The place that is selected looks like any selection.
+        let now = (Pos::new(0, 2), Pos::new(0, 5));
+        assert_eq!(boxes(now)[0], (kind::SELECTION, 2.0, 0.0, 3.0));
+        assert_eq!(boxes(now).iter().filter(|b| b.0 == f).count(), 2);
+    }
+
+    #[test]
+    fn colours_of_json() {
+        let json = Json::new("{\"a\":[1,null]}").unwrap();
+        let mut g = Grid::new(Source::Json(Arc::new(json)), false, true);
+        g.resize(400.0, 300.0, 10.0, &Fake);
+        let mut scene = Scene::default();
+        g.paint(NONE, &Fake, &mut scene);
+        let runs: Vec<_> = scene.runs.iter().map(|r| (r.text.trim(), r.tone)).collect();
+        let sign = tone::SECONDARY;
+        let want = [
+            ("{", sign), ("\"a\"", tone::KEY), (": [", sign), ("1", tone::NUMBER), (",", sign),
+            ("null", tone::WORD), ("]", sign), ("}", sign),
+        ];
+        assert_eq!(runs, want);
+        assert_eq!(scene.numbers.len(), 6);
+        assert_eq!(text(&g, (Pos::new(1, 2), Pos::new(2, 5)), 100), "\"a\": [\n    1");
+    }
+
+    #[test]
+    fn lines_broken_for_reading_are_copied_whole() {
+        let long = "ж".repeat(5000);
+        let (_t, g) = grid(&format!("{long}\nend"), true);
+        assert!(g.count() > 3);
+        let all = (Pos::default(), Pos::new(g.count() - 1, 3));
+        assert!(text(&g, all, usize::MAX) == format!("{long}\nend"));
+    }
+}

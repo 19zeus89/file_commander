@@ -1,0 +1,785 @@
+import { Button, CheckBox, ComboBox, LineEdit, ListView, SpinBox, Switch, ScrollView, Spinner } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Card, Heading, Icon, SettingRow, ToolButton } from "widgets.slint";
+
+component Label inherits Text {
+    color: Theme.text-secondary;
+    vertical-alignment: center;
+    horizontal-stretch: 0;
+}
+
+component Cell inherits Text {
+    color: Theme.text;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+// ---------------------------------------------------------------- Search
+
+export struct SearchForm {
+    folder: string,
+    masks: string,
+    text: string,
+    match-case: bool,
+    regex: bool,
+    subdirs: bool,
+    hidden: bool,
+    min-size: string,
+    max-size: string,
+    days: string,
+}
+
+export component SearchWindow inherits Window {
+    title: @tr("Search");
+    icon: Icons.app;
+    preferred-width: 820px;
+    preferred-height: 640px;
+    min-width: 620px;
+    min-height: 420px;
+    background: Theme.window;
+    default-font-size: 13px;
+    default-font-family: Theme.font;
+
+    in-out property <SearchForm> form;
+    in property <[string]> results;
+    in property <int> found;
+    in property <bool> running;
+    in property <string> status;
+    in-out property <int> current;
+
+    callback start();
+    callback stop();
+    callback go(int);
+    callback view(int);
+    callback edit(int);
+    callback to-panel();
+    callback leave();
+
+    FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { if (root.running) { root.stop(); } else { root.leave(); } return accept; }
+            if (e.text == Key.F3) { root.view(root.current); return accept; }
+            if (e.text == Key.F4) { root.edit(root.current); return accept; }
+            if (e.text == Key.F9) { root.start(); return accept; }
+            if (e.text == Key.DownArrow) { root.current = min(root.current + 1, root.found - 1); return accept; }
+            if (e.text == Key.UpArrow) { root.current = max(root.current - 1, 0); return accept; }
+            if (e.text == Key.Return) { if (root.found > 0 && !root.running) { root.go(root.current); } return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            Card {
+                vertical-stretch: 0;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Label { text: @tr("File masks"); width: 110px; }
+                        LineEdit {
+                            text <=> root.form.masks;
+                            placeholder-text: "*.txt;*.md|*.bak";
+                            init => { self.focus(); self.select-all(); }
+                            accepted => { root.start(); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Label { text: @tr("Search in"); width: 110px; }
+                        LineEdit { text <=> root.form.folder; accepted => { root.start(); } }
+                        CheckBox { text: @tr("Subdirectories"); checked <=> root.form.subdirs; }
+                        CheckBox { text: @tr("Hidden files"); checked <=> root.form.hidden; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Label { text: @tr("Containing text"); width: 110px; }
+                        LineEdit { text <=> root.form.text; accepted => { root.start(); } }
+                        CheckBox { text: @tr("Match case"); checked <=> root.form.match-case; }
+                        CheckBox { text: @tr("Regular expression"); checked <=> root.form.regex; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Label { text: @tr("Size from, KB"); width: 110px; }
+                        LineEdit { text <=> root.form.min-size; min-width: 80px; }
+                        Label { text: @tr("to"); }
+                        LineEdit { text <=> root.form.max-size; min-width: 80px; }
+                        Label { text: @tr("Not older than, days"); }
+                        LineEdit { text <=> root.form.days; min-width: 80px; }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                vertical-stretch: 0;
+                Button {
+                    text: root.running ? @tr("Stop") : @tr("Start");
+                    primary: true;
+                    clicked => { if (root.running) { root.stop(); } else { root.start(); } }
+                }
+                Button { text: @tr("Go to file"); enabled: root.found > 0; clicked => { root.go(root.current); } }
+                Button { text: @tr("View"); enabled: root.found > 0; clicked => { root.view(root.current); } }
+                Button { text: @tr("Show in panel"); enabled: root.found > 0; clicked => { root.to-panel(); } }
+                Text {
+                    text: root.status;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+            Card {
+                vertical-stretch: 1;
+                clip: true;
+                list := ListView {
+                    property <int> cur: root.current;
+                    changed cur => {
+                        let y = self.cur * 28px;
+                        if (y < -self.content-y) { self.content-y = -y; }
+                        else if (y + 28px > -self.content-y + self.visible-height) { self.content-y = -(y + 28px - self.visible-height); }
+                    }
+                    for r[i] in root.results: Rectangle {
+                        height: 28px;
+                        Rectangle {
+                            x: 4px;
+                            width: parent.width - 18px;
+                            border-radius: 4px;
+                            background: i == root.current ? Theme.selected : t.has-hover ? Theme.hover : transparent;
+                        }
+                        Cell { x: 14px; width: parent.width - 32px; text: r; }
+                        t := TouchArea {
+                            clicked => { root.current = i; }
+                            double-clicked => { root.go(i); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Multi-rename
+
+export struct RenameForm {
+    name: string,
+    ext: string,
+    find: string,
+    replace: string,
+    regex: bool,
+    match-case: bool,
+    name-case: int,
+    ext-case: int,
+    start: string,
+    step: string,
+    width: int,
+}
+
+export struct RenameRow { old: string, new: string, error: string, changed: bool }
+
+export component RenameWindow inherits Window {
+    title: @tr("Multi-rename tool");
+    icon: Icons.app;
+    preferred-width: 1020px;
+    preferred-height: 660px;
+    min-width: 900px;
+    min-height: 440px;
+    background: Theme.window;
+    default-font-size: 13px;
+    default-font-family: Theme.font;
+
+    in-out property <RenameForm> form;
+    in property <[RenameRow]> rows;
+    in property <string> status;
+    in property <bool> valid;
+    in property <bool> undoable;
+    callback changed();
+    callback run();
+    callback undo();
+    callback reset();
+    callback leave();
+
+    property <[string]> cases: [@tr("Unchanged"), @tr("UPPERCASE"), @tr("lowercase"), @tr("First letter"), @tr("Every Word")];
+
+    FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.leave(); return accept; }
+            if (e.text == Key.F9) { root.run(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            HorizontalLayout {
+                spacing: 12px;
+                vertical-stretch: 0;
+                Card {
+                    horizontal-stretch: 3;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        alignment: start;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 3;
+                                spacing: 4px;
+                                Label { text: @tr("Name mask"); }
+                                LineEdit {
+                                    text <=> root.form.name;
+                                    edited => { root.changed(); }
+                                    init => { self.focus(); }
+                                }
+                                ComboBox { model: root.cases; current-index <=> root.form.name-case; selected => { root.changed(); } }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                Label { text: @tr("Extension"); }
+                                LineEdit { text <=> root.form.ext; edited => { root.changed(); } }
+                                ComboBox { model: root.cases; current-index <=> root.form.ext-case; selected => { root.changed(); } }
+                            }
+                        }
+                        Text {
+                            text: @tr("[N] name, [N1:3] characters, [E] extension, [C] counter, [P] parent directory, [YYYY] [MM] [DD] [hh] [nn] [ss] date");
+                            font-size: 12px;
+                            color: Theme.text-tertiary;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                Card {
+                    horizontal-stretch: 2;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        alignment: start;
+                        Label { text: @tr("Find and replace"); }
+                        LineEdit { placeholder-text: @tr("Find"); text <=> root.form.find; edited => { root.changed(); } }
+                        LineEdit { placeholder-text: @tr("Replace with"); text <=> root.form.replace; edited => { root.changed(); } }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            CheckBox { text: @tr("Regular expression"); checked <=> root.form.regex; toggled => { root.changed(); } }
+                            CheckBox { text: @tr("Match case"); checked <=> root.form.match-case; toggled => { root.changed(); } }
+                        }
+                    }
+                }
+                Card {
+                    horizontal-stretch: 1;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        alignment: start;
+                        Label { text: @tr("Counter"); }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Label { text: @tr("Start at"); width: 64px; }
+                            LineEdit { text <=> root.form.start; min-width: 80px; edited => { root.changed(); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Label { text: @tr("Step"); width: 64px; }
+                            LineEdit { text <=> root.form.step; min-width: 80px; edited => { root.changed(); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Label { text: @tr("Digits"); width: 64px; }
+                            SpinBox { minimum: 1; maximum: 12; value <=> root.form.width; edited => { root.changed(); } }
+                        }
+                    }
+                }
+            }
+            Card {
+                vertical-stretch: 1;
+                clip: true;
+                VerticalLayout {
+                    HorizontalLayout {
+                        height: 32px;
+                        padding-left: 14px;
+                        padding-right: 18px;
+                        Label { text: @tr("Old name"); horizontal-stretch: 1; preferred-width: 0px; }
+                        Label { text: @tr("New name"); horizontal-stretch: 1; preferred-width: 0px; }
+                    }
+                    Rectangle { height: 1px; background: Theme.divider; }
+                    ListView {
+                        for r in root.rows: HorizontalLayout {
+                            height: 28px;
+                            padding-left: 14px;
+                            padding-right: 18px;
+                            Cell { text: r.old; horizontal-stretch: 1; preferred-width: 0px; }
+                            Cell {
+                                text: r.error == "" ? r.new : r.new + " — " + r.error;
+                                horizontal-stretch: 1;
+                                preferred-width: 0px;
+                                color: r.error != "" ? Theme.danger : r.changed ? Theme.accent-text : Theme.text-secondary;
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                vertical-stretch: 0;
+                Text { text: root.status; color: Theme.text-secondary; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                Button { text: @tr("Reset"); clicked => { root.reset(); } }
+                Button { text: @tr("Undo"); enabled: root.undoable; clicked => { root.undo(); } }
+                Button { text: @tr("Rename"); primary: true; enabled: root.valid; clicked => { root.run(); } }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Synchronisation
+
+export struct SyncForm {
+    left: string,
+    right: string,
+    masks: string,
+    subdirs: bool,
+    by-content: bool,
+    ignore-date: bool,
+    asymmetric: bool,
+}
+
+export struct SyncRow {
+    name: string,
+    left: string,
+    right: string,
+    symbol: string,
+    // 0: nothing, 1: copy, 2: delete, 3: attention
+    tone: int,
+}
+
+export component SyncWindow inherits Window {
+    title: @tr("Synchronize directories");
+    icon: Icons.app;
+    preferred-width: 1000px;
+    preferred-height: 680px;
+    min-width: 760px;
+    min-height: 440px;
+    background: Theme.window;
+    default-font-size: 13px;
+    default-font-family: Theme.font;
+
+    in-out property <SyncForm> form;
+    in property <[SyncRow]> rows;
+    in property <string> status;
+    in property <bool> running;
+    in property <bool> ready;
+    in-out property <bool> show-equal;
+    callback compare();
+    callback run();
+    callback cycle(int);
+    callback filter();
+    callback leave();
+
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.leave(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            Card {
+                vertical-stretch: 0;
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        LineEdit { text <=> root.form.left; }
+                        LineEdit { text <=> root.form.right; }
+                    }
+                    HorizontalLayout {
+                        spacing: 14px;
+                        LineEdit { text <=> root.form.masks; placeholder-text: @tr("All files"); max-width: 200px; }
+                        CheckBox { text: @tr("Subdirectories"); checked <=> root.form.subdirs; }
+                        CheckBox { text: @tr("By contents"); checked <=> root.form.by-content; }
+                        CheckBox { text: @tr("Ignore date"); checked <=> root.form.ignore-date; }
+                        CheckBox { text: @tr("Left to right only"); checked <=> root.form.asymmetric; }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button { text: @tr("Compare"); primary: !root.ready; enabled: !root.running; clicked => { root.compare(); } }
+                    }
+                }
+            }
+            Card {
+                vertical-stretch: 1;
+                clip: true;
+                ListView {
+                    for r[i] in root.rows: Rectangle {
+                        height: 28px;
+                        background: t.has-hover ? Theme.hover : transparent;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 18px;
+                            spacing: 8px;
+                            Cell { text: r.name; horizontal-stretch: 1; }
+                            Cell { text: r.left; width: 200px; horizontal-alignment: right; color: Theme.text-secondary; }
+                            Cell {
+                                text: r.symbol;
+                                width: 44px;
+                                horizontal-alignment: center;
+                                font-size: 15px;
+                                font-weight: 600;
+                                color: r.tone == 1 ? Theme.success : r.tone == 2 ? Theme.danger : r.tone == 3 ? Theme.warning : Theme.text-tertiary;
+                            }
+                            Cell { text: r.right; width: 200px; color: Theme.text-secondary; }
+                        }
+                        // A click changes the direction.
+                        t := TouchArea { clicked => { root.cycle(i); } }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                vertical-stretch: 0;
+                if root.running: Spinner { indeterminate: true; width: 20px; height: 20px; }
+                Text { text: root.status; color: Theme.text-secondary; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                CheckBox { text: @tr("Show equal files"); checked <=> root.show-equal; toggled => { root.filter(); } }
+                Button { text: @tr("Synchronize"); primary: root.ready; enabled: root.ready && !root.running; clicked => { root.run(); } }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Text comparison
+
+export struct DiffLine {
+    left-number: string,
+    left: string,
+    right-number: string,
+    right: string,
+    // 0: equal, 1: changed, 2: only left, 3: only right
+    kind: int,
+}
+
+component Side inherits Rectangle {
+    in property <string> number;
+    in property <string> text;
+    in property <color> tint;
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    background: tint;
+    clip: true;
+    Text {
+        x: 0px;
+        width: 48px;
+        text: root.number;
+        font-family: Theme.mono;
+        font-size: 12px;
+        color: Theme.text-tertiary;
+        horizontal-alignment: right;
+    }
+    Text {
+        x: 60px;
+        text: root.text;
+        font-family: Theme.mono;
+        font-size: Theme.font-size;
+        color: Theme.text;
+    }
+}
+
+export component DiffWindow inherits Window {
+    in property <string> caption;
+    title: root.caption;
+    icon: Icons.app;
+    preferred-width: 1100px;
+    preferred-height: 700px;
+    min-width: 600px;
+    min-height: 300px;
+    background: Theme.window;
+    default-font-size: 13px;
+    default-font-family: Theme.font;
+
+    in property <string> left-title;
+    in property <string> right-title;
+    in property <[DiffLine]> lines;
+    in property <string> status;
+    in-out property <int> current: -1;
+    callback next(bool);
+    callback leave();
+
+    public function show-line(n: int) {
+        root.current = n;
+        view.content-y = max(min(0px, view.visible-height - view.content-height), min(0px, -n * 20px + view.visible-height / 3));
+    }
+
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.leave(); return accept; }
+            if (e.text == Key.F8 || (e.modifiers.alt && e.text == Key.DownArrow)) { root.next(true); return accept; }
+            if (e.text == Key.F7 || (e.modifiers.alt && e.text == Key.UpArrow)) { root.next(false); return accept; }
+            let page = view.visible-height - 40px;
+            let by = e.text == Key.DownArrow ? 60px : e.text == Key.UpArrow ? -60px : e.text == Key.PageDown ? page : e.text == Key.PageUp ? -page : 0px;
+            if (by != 0px) {
+                view.content-y = max(min(0px, view.visible-height - view.content-height), min(0px, view.content-y - by));
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            HorizontalLayout {
+                height: 44px;
+                padding: 6px;
+                spacing: 2px;
+                ToolButton { icon: Icons.up; text: @tr("Previous difference"); tip: "F7"; clicked => { root.next(false); } }
+                ToolButton { icon: Icons.down; text: @tr("Next difference"); tip: "F8"; clicked => { root.next(true); } }
+                Rectangle { horizontal-stretch: 1; }
+                Text { text: root.status; color: Theme.text-secondary; vertical-alignment: center; }
+                Rectangle { width: 8px; }
+            }
+            HorizontalLayout {
+                height: 28px;
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 14px;
+                Cell { text: root.left-title; horizontal-stretch: 1; preferred-width: 0px; font-weight: 600; }
+                Cell { text: root.right-title; horizontal-stretch: 1; preferred-width: 0px; font-weight: 600; }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                background: Theme.card;
+                clip: true;
+                view := ListView {
+                    for l[i] in root.lines: Rectangle {
+                        height: 20px;
+                        property <color> red: Theme.dark ? #ff99a433 : #ffcdd2b0;
+                        property <color> green: Theme.dark ? #6ccb5f33 : #c8e6c9b0;
+                        property <color> gap: Theme.dark ? #ffffff08 : #00000008;
+                        HorizontalLayout {
+                            padding-right: 14px;
+                            spacing: 2px;
+                            Side { number: l.left-number; text: l.left; tint: l.kind == 0 ? transparent : l.kind == 3 ? gap : red; }
+                            Side { number: l.right-number; text: l.right; tint: l.kind == 0 ? transparent : l.kind == 2 ? gap : green; }
+                        }
+                        if i == root.current: Rectangle { x: 0px; width: 3px; background: Theme.accent; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Settings
+
+export struct SettingsForm {
+    theme: int,
+    language: int,
+    size-format: int,
+    show-hidden: bool,
+    natural-sort: bool,
+    case-sensitive: bool,
+    trash: bool,
+    confirm-delete: bool,
+    confirm-copy: bool,
+    letters-search: bool,
+    single-click: bool,
+    command-line: bool,
+    function-keys: bool,
+    drive-bar: bool,
+    attributes: bool,
+    name-length: int,
+    whole-names: int,
+    editor: string,
+    viewer: string,
+    font-size: int,
+}
+
+export struct KeyInfo { keys: string, title: string }
+
+component NavItem inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <bool> active;
+    callback clicked;
+    height: 36px;
+    border-radius: 4px;
+    background: active ? Theme.selected : t.has-hover ? Theme.hover : transparent;
+    Rectangle {
+        visible: root.active;
+        x: 0px;
+        width: 3px;
+        height: 16px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
+    HorizontalLayout {
+        padding-left: 14px;
+        spacing: 12px;
+        VerticalLayout { alignment: center; Icon { source: root.icon; } }
+        Text { text: root.text; font-size: 14px; color: Theme.text; vertical-alignment: center; }
+    }
+    t := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component SettingsWindow inherits Window {
+    title: @tr("Settings");
+    icon: Icons.app;
+    preferred-width: 900px;
+    preferred-height: 710px;
+    min-width: 680px;
+    min-height: 420px;
+    background: Theme.window;
+    default-font-size: 13px;
+    default-font-family: Theme.font;
+
+    in-out property <SettingsForm> form;
+    in property <[string]> languages;
+    in property <[string]> name-lengths;
+    in property <[KeyInfo]> keys;
+    in property <string> config-path;
+    in-out property <int> page;
+    callback changed();
+    callback leave();
+
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.leave(); return accept; }
+            return reject;
+        }
+        HorizontalLayout {
+            VerticalLayout {
+                width: 220px;
+                padding: 8px;
+                spacing: 4px;
+                alignment: start;
+                NavItem { icon: Icons.eye; text: @tr("Appearance"); active: root.page == 0; clicked => { root.page = 0; } }
+                NavItem { icon: Icons.brief; text: @tr("Panels"); active: root.page == 1; clicked => { root.page = 1; } }
+                NavItem { icon: Icons.copy; text: @tr("Operations"); active: root.page == 2; clicked => { root.page = 2; } }
+                NavItem { icon: Icons.terminal; text: @tr("Keyboard"); active: root.page == 3; clicked => { root.page = 3; } }
+            }
+            Rectangle {
+                background: Theme.layer;
+                border-top-left-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.card-border;
+                clip: true;
+                if root.page != 3: ScrollView {
+                    VerticalLayout {
+                        padding: 28px;
+                        spacing: 6px;
+                        alignment: start;
+                        if root.page == 0: VerticalLayout {
+                            spacing: 6px;
+                            Heading { text: @tr("Appearance"); }
+                            SettingRow {
+                                title: @tr("Theme");
+                                ComboBox { width: 200px; model: [@tr("Like in the system"), @tr("Light"), @tr("Dark")]; current-index <=> root.form.theme; selected => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Language");
+                                ComboBox { width: 200px; model: root.languages; current-index <=> root.form.language; selected => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Font size in the panels");
+                                SpinBox { minimum: 9; maximum: 24; value <=> root.form.font-size; edited => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Drive bar");
+                                Switch { checked <=> root.form.drive-bar; toggled => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Command line");
+                                Switch { checked <=> root.form.command-line; toggled => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Function key buttons");
+                                Switch { checked <=> root.form.function-keys; toggled => { root.changed(); } }
+                            }
+                        }
+                        if root.page == 1: VerticalLayout {
+                            spacing: 6px;
+                            Heading { text: @tr("Panels"); }
+                            SettingRow {
+                                title: @tr("Show hidden files");
+                                description: @tr("Those with a dot in front of the name too");
+                                Switch { checked <=> root.form.show-hidden; toggled => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Attributes column");
+                                Switch { checked <=> root.form.attributes; toggled => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Length of names in the brief view");
+                                description: @tr("Longer names are cut");
+                                ComboBox { width: 260px; model: root.name-lengths; current-index <=> root.form.name-length; selected => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Threshold for the average, characters");
+                                description: @tr("Names up to this length are shown whole, longer ones are cut to the average");
+                                SpinBox { minimum: 8; maximum: 255; enabled: root.form.name-length == 0; value <=> root.form.whole-names; edited => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Size format");
+                                ComboBox { width: 200px; model: [@tr("Short (1.5 M)"), @tr("Bytes")]; current-index <=> root.form.size-format; selected => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Natural sorting");
+                                description: @tr("file2 comes before file10");
+                                Switch { checked <=> root.form.natural-sort; toggled => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Case-sensitive sorting");
+                                Switch { checked <=> root.form.case-sensitive; toggled => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Letters start a quick search");
+                                description: @tr("Otherwise they are typed into the command line");
+                                Switch { checked <=> root.form.letters-search; toggled => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Open with a single click");
+                                Switch { checked <=> root.form.single-click; toggled => { root.changed(); } }
+                            }
+                        }
+                        if root.page == 2: VerticalLayout {
+                            spacing: 6px;
+                            Heading { text: @tr("Operations"); }
+                            SettingRow {
+                                title: @tr("Delete to the recycle bin");
+                                description: @tr("Shift+F8 does the opposite");
+                                Switch { checked <=> root.form.trash; toggled => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Confirm deletion");
+                                Switch { checked <=> root.form.confirm-delete; toggled => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Ask for the target before copying and moving");
+                                Switch { checked <=> root.form.confirm-copy; toggled => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("External editor");
+                                description: @tr("Empty: the built-in one");
+                                LineEdit { width: 300px; text <=> root.form.editor; edited => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("External viewer");
+                                description: @tr("Empty: the built-in one");
+                                LineEdit { width: 300px; text <=> root.form.viewer; edited => { root.changed(); } }
+                            }
+                            Text { text: @tr("Settings file") + ": " + root.config-path; font-size: 12px; color: Theme.text-tertiary; overflow: elide; }
+                        }
+                    }
+                }
+                if root.page == 3: ListView {
+                    for k in root.keys: Rectangle {
+                        height: 34px;
+                        HorizontalLayout {
+                            padding-left: 28px;
+                            padding-right: 28px;
+                            spacing: 16px;
+                            Cell { text: k.title; horizontal-stretch: 1; }
+                            Cell { text: k.keys; color: Theme.text-secondary; horizontal-alignment: right; }
+                        }
+                        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.divider; }
+                    }
+                }
+            }
+        }
+    }
+}

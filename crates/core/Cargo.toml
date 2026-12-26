@@ -1,0 +1,46 @@
+[package]
+name = "commander-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+arboard = "3"
+bzip2 = "0.6"
+chardetng = "1"
+chrono = "0.4"
+crc32fast = "1"
+dirs = "6"
+encoding_rs = "0.8"
+filetime = "0.2"
+flate2 = "1"
+lzma-rust2 = "0.27"
+md-5 = "0.11"
+memchr = "2"
+notify = ">=8, <10"
+open = "5"
+pulldown-cmark = { version = "0.13", default-features = false }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sevenz-rust2 = ">=0.20, <0.31"
+sha1 = "0.11"
+sha2 = "0.11"
+similar = "2"
+sys-locale = "0.3"
+sysinfo = { version = ">=0.37, <0.41", default-features = false, features = ["disk"] }
+tar = "0.4"
+trash = "5"
+zip = { version = ">=6, <10", default-features = false, features = ["deflate", "bzip2", "zstd", "aes-crypto"] }
+zstd = ">=0.13, <0.15"
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_WindowsProgramming", "Win32_Security", "Win32_UI_Input_KeyboardAndMouse"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

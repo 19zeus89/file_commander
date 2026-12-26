@@ -1,0 +1,24 @@
+[package]
+name = "commander-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "commander-tui"
+path = "src/main.rs"
+
+[dependencies]
+commander-core = { workspace = true }
+crossterm = "0.29"
+ctrlc = "3"
+ratatui = "0.30"
+unicode-width = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+winresource = "0.1"

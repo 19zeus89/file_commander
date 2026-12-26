@@ -1,0 +1,213 @@
+use crate::sort::{Sort, SortOptions};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Theme {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewMode {
+    Columns,
+    Brief,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SizeFormat {
+    Human,
+    Bytes,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: Theme,
+    /// "auto" or a code from [`crate::i18n::LANGUAGES`].
+    pub language: String,
+    pub show_hidden: bool,
+    pub natural_sort: bool,
+    pub case_sensitive_sort: bool,
+    pub size_format: SizeFormat,
+    pub delete_to_trash: bool,
+    pub confirm_delete: bool,
+    pub confirm_copy: bool,
+    /// Typing letters in a panel jumps to a file; otherwise they go to the
+    /// command line.
+    pub letters_search: bool,
+    pub show_command_line: bool,
+    pub show_function_keys: bool,
+    pub show_drive_bar: bool,
+    /// The column of the file lists.
+    pub show_attributes: bool,
+    /// How many characters of a name the brief view shows at most; 0 means the
+    /// average length in the folder, but only for names over the next one.
+    pub brief_name_length: usize,
+    pub brief_whole_names: usize,
+    pub single_click_open: bool,
+    /// Empty means the built-in one.
+    pub editor: String,
+    pub viewer: String,
+    /// Markdown files are shown formatted (the eye in the viewer).
+    pub markdown: bool,
+    /// The same for JSON files.
+    pub json: bool,
+    pub font_size: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            theme: Theme::System,
+            language: "auto".into(),
+            show_hidden: false,
+            natural_sort: true,
+            case_sensitive_sort: false,
+            size_format: SizeFormat::Human,
+            delete_to_trash: true,
+            confirm_delete: true,
+            confirm_copy: true,
+            letters_search: true,
+            show_command_line: true,
+            show_function_keys: true,
+            show_drive_bar: true,
+            show_attributes: true,
+            brief_name_length: 0,
+            brief_whole_names: 64,
+            single_click_open: false,
+            editor: String::new(),
+            viewer: String::new(),
+            markdown: true,
+            json: true,
+            font_size: 13.0,
+        }
+    }
+}
+
+impl Settings {
+    pub fn sort_options(&self) -> SortOptions {
+        SortOptions { natural: self.natural_sort, case_sensitive: self.case_sensitive_sort }
+    }
+
+    pub fn size(&self, n: u64) -> String {
+        match self.size_format {
+            SizeFormat::Human => crate::format::human(n),
+            SizeFormat::Bytes => crate::format::grouped(n),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedTab {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub sort: Sort,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedPanel {
+    pub tabs: Vec<SavedTab>,
+    pub active: usize,
+    pub tabbed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub title: String,
+    pub path: PathBuf,
+}
+
+/// What the program remembers between runs.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    pub left: SavedPanel,
+    pub right: SavedPanel,
+    pub active_right: bool,
+    pub window: Option<(u32, u32)>,
+    pub maximized: bool,
+    pub split: Option<f32>,
+    pub view_left: Option<ViewMode>,
+    pub view_right: Option<ViewMode>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub settings: Settings,
+    pub hotlist: Vec<Bookmark>,
+    pub dir_history: Vec<PathBuf>,
+    pub command_history: Vec<String>,
+    /// The two programs remember their windows separately.
+    pub gui: Session,
+    pub tui: Session,
+}
+
+const HISTORY: usize = 50;
+
+impl Config {
+    /// `COMMANDER_CONFIG_DIR` overrides the place, e.g. for a portable copy.
+    pub fn dir() -> PathBuf {
+        if let Some(d) = std::env::var_os("COMMANDER_CONFIG_DIR") {
+            return d.into();
+        }
+        dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("commander")
+    }
+
+    fn file() -> PathBuf {
+        Self::dir().join("config.json")
+    }
+
+    pub fn load() -> Config {
+        let file = Self::file();
+        let Ok(text) = fs::read_to_string(&file) else { return Config::default() };
+        match serde_json::from_str(&text) {
+            Ok(c) => c,
+            Err(_) => {
+                // Do not destroy a file that somebody edited by hand.
+                let _ = fs::rename(&file, file.with_extension("json.broken"));
+                Config::default()
+            }
+        }
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        fs::create_dir_all(Self::dir())?;
+        let tmp = Self::file().with_extension(format!("{}.tmp", std::process::id()));
+        fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        fs::rename(&tmp, Self::file())
+    }
+
+    pub fn remember_dir(&mut self, dir: &std::path::Path) {
+        self.dir_history.retain(|d| d != dir);
+        self.dir_history.insert(0, dir.to_path_buf());
+        self.dir_history.truncate(HISTORY);
+    }
+
+    pub fn remember_command(&mut self, cmd: &str) {
+        self.command_history.retain(|c| c != cmd);
+        self.command_history.insert(0, cmd.to_string());
+        self.command_history.truncate(HISTORY);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_files_are_accepted() {
+        let c: Config = serde_json::from_str(r#"{"settings":{"theme":"Dark"}}"#).unwrap();
+        assert_eq!(c.settings.theme, Theme::Dark);
+        assert!(c.settings.delete_to_trash);
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(serde_json::from_str::<Config>(&text).is_ok());
+    }
+}

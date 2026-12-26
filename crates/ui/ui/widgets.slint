@@ -1,0 +1,124 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+
+export component Icon inherits Image {
+    in property <length> size: 16px;
+    in property <brush> tint: Theme.text;
+    width: size;
+    height: size;
+    colorize: tint;
+    image-fit: contain;
+}
+
+// Flat button of a command bar.
+export component ToolButton {
+    in property <image> icon;
+    in property <string> text;
+    in property <string> tip;
+    in property <bool> enabled: true;
+    in property <bool> checked;
+    in property <bool> chevron;
+    in property <length> icon-size: 16px;
+    in property <brush> tint: Theme.text;
+    callback clicked;
+
+    accessible-role: button;
+    accessible-label: text != "" ? text : tip;
+    accessible-action-default => { root.clicked(); }
+
+    min-width: 32px;
+    height: 32px;
+    horizontal-stretch: 0;
+
+    Rectangle {
+        border-radius: 4px;
+        background: !root.enabled ? transparent : touch.pressed ? Theme.pressed
+            : root.checked ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+        animate background { duration: Theme.fast; }
+
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 6px;
+            alignment: center;
+            VerticalLayout {
+                alignment: center;
+                Icon {
+                    size: root.icon-size;
+                    source: root.icon;
+                    tint: root.enabled ? root.tint : Theme.text-disabled;
+                }
+            }
+            if root.text != "": Text {
+                text: root.text;
+                vertical-alignment: center;
+                color: root.enabled ? Theme.text : Theme.text-disabled;
+            }
+            if root.chevron: VerticalLayout {
+                alignment: center;
+                Icon { size: 10px; source: Icons.down; tint: Theme.text-secondary; }
+            }
+        }
+        touch := TouchArea {
+            enabled: root.enabled;
+            clicked => { root.clicked(); }
+        }
+    }
+    if tip != "": Tooltip { text: @markdown("\{tip}"); }
+}
+
+export component VLine inherits Rectangle {
+    width: 1px;
+    height: 20px;
+    background: Theme.divider;
+}
+
+export component Card inherits Rectangle {
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.card-border;
+    border-radius: 8px;
+}
+
+// Row of a settings page: caption on the left, control on the right.
+export component SettingRow inherits Rectangle {
+    in property <string> title;
+    in property <string> description;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.card-border;
+    border-radius: 4px;
+    min-height: 62px;
+    vertical-stretch: 0;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 16px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text { text: root.title; font-size: 14px; color: Theme.text; wrap: word-wrap; }
+            if root.description != "": Text {
+                text: root.description;
+                font-size: 12px;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            @children
+        }
+    }
+}
+
+export component Heading inherits Text {
+    font-size: 20px;
+    font-weight: 600;
+    color: Theme.text;
+}

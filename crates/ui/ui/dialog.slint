@@ -1,0 +1,216 @@
+import { Button, CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Icon } from "widgets.slint";
+
+export enum FieldKind { text, password, check, combo, note }
+
+export struct Field {
+    kind: FieldKind,
+    label: string,
+    value: string,
+    checked: bool,
+    options: [string],
+    index: int,
+}
+
+export struct DialogState {
+    open: bool,
+    title: string,
+    message: string,
+    // Long texts scroll and use a fixed-width font.
+    report: string,
+    buttons: [string],
+    // The first button is dangerous (deletes something).
+    danger: bool,
+    width: length,
+    // Grows with every dialog, so the first field gets the focus again.
+    generation: int,
+}
+
+component DialogButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> danger;
+    callback clicked;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: primary ? transparent : Theme.control-border;
+    background: !primary ? (press.has-hover ? Theme.hover : Theme.control) : danger ? #c42b1c : Theme.accent;
+    opacity: press.pressed ? 0.8 : 1;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { root.clicked(); }
+    Text {
+        width: parent.width - 8px;
+        text: root.text;
+        color: !root.primary ? Theme.text : root.danger ? white : Theme.on-accent;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    press := TouchArea { clicked => { root.clicked(); } }
+}
+
+// Every simple dialog of the program: a title, a list of fields and buttons.
+export component ContentDialog inherits Rectangle {
+    in property <DialogState> state;
+    in property <[Field]> fields;
+    callback edited(int, string);
+    callback toggled(int, bool);
+    callback chosen(int, int);
+    callback pressed(int);
+
+    property <int> focused-button;
+    property <int> first-input: -1;
+    // Many answers (overwrite, skip, ...) wrap into a grid.
+    property <int> per-row: state.buttons.length > 4 ? 3 : max(2, state.buttons.length);
+
+    background: Theme.smoke;
+    // Nothing below may react.
+    TouchArea { scroll-event => { return accept; } }
+
+    keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                root.pressed(root.state.buttons.length - 1);
+                return accept;
+            }
+            if (e.text == Key.Return) {
+                root.pressed(root.focused-button);
+                return accept;
+            }
+            if (e.text == Key.RightArrow || e.text == Key.DownArrow) {
+                root.focused-button = mod(root.focused-button + 1, root.state.buttons.length);
+                return accept;
+            }
+            if (e.text == Key.LeftArrow || e.text == Key.UpArrow) {
+                root.focused-button = mod(root.focused-button + root.state.buttons.length - 1, root.state.buttons.length);
+                return accept;
+            }
+            if (e.text == Key.Tab || e.text == Key.Backtab) {
+                return reject;
+            }
+            // Shortcuts of the main window must not work now.
+            return accept;
+        }
+
+        box := Rectangle {
+            width: min(root.width - 32px, max(root.state.width, 360px));
+            height: min(root.height - 32px, content.preferred-height);
+            border-radius: 8px;
+            background: Theme.flyout;
+            border-width: 1px;
+            border-color: Theme.flyout-border;
+            drop-shadow-blur: 32px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: Theme.shadow;
+            clip: true;
+
+            content := VerticalLayout {
+                VerticalLayout {
+                    padding: 24px;
+                    padding-bottom: 20px;
+                    spacing: 12px;
+                    vertical-stretch: 1;
+                    Text {
+                        text: root.state.title;
+                        font-size: 20px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+                    if root.state.message != "": Text {
+                        text: root.state.message;
+                        font-size: 14px;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+                    if root.state.report != "": Rectangle {
+                        height: 320px;
+                        border-radius: 4px;
+                        background: Theme.card;
+                        border-width: 1px;
+                        border-color: Theme.control-border;
+                        clip: true;
+                        ScrollView {
+                            VerticalLayout {
+                                padding: 10px;
+                                alignment: start;
+                                TextInput {
+                                    text: root.state.report;
+                                    read-only: true;
+                                    single-line: false;
+                                    wrap: word-wrap;
+                                    font-family: Theme.mono;
+                                    font-size: 12px;
+                                    color: Theme.text;
+                                }
+                            }
+                        }
+                    }
+                    for f[i] in root.fields: VerticalLayout {
+                        spacing: 4px;
+                        if f.label != "" && f.kind != FieldKind.check: Text {
+                            text: f.label;
+                            font-size: 13px;
+                            color: f.kind == FieldKind.note ? Theme.text-secondary : Theme.text;
+                            wrap: word-wrap;
+                        }
+                        if f.kind == FieldKind.text || f.kind == FieldKind.password: LineEdit {
+                            text: f.value;
+                            input-type: f.kind == FieldKind.password ? InputType.password : InputType.text;
+                            init => {
+                                if (root.first-input == -1 || root.first-input == i) {
+                                    root.first-input = i;
+                                    self.focus();
+                                    self.select-all();
+                                }
+                            }
+                            edited(t) => { root.edited(i, t); }
+                            accepted => { root.pressed(0); }
+                        }
+                        if f.kind == FieldKind.check: CheckBox {
+                            text: f.label;
+                            checked: f.checked;
+                            toggled => { root.toggled(i, self.checked); }
+                        }
+                        if f.kind == FieldKind.combo: ComboBox {
+                            model: f.options;
+                            current-index: f.index;
+                            selected => { root.chosen(i, self.current-index); }
+                        }
+                    }
+                }
+                Rectangle {
+                    background: Theme.dialog-footer;
+                    vertical-stretch: 0;
+                    Rectangle { y: 0; height: 1px; background: Theme.divider; }
+                    VerticalLayout {
+                        padding: 24px;
+                        padding-top: 20px;
+                        padding-bottom: 20px;
+                        spacing: 8px;
+                        for line in ceil(root.state.buttons.length / root.per-row): HorizontalLayout {
+                            spacing: 8px;
+                            for k in root.per-row: Rectangle {
+                                horizontal-stretch: 1;
+                                preferred-width: 0px;
+                                height: 32px;
+                                // A single button is on the right.
+                                property <int> index: line * root.per-row + k - (root.state.buttons.length == 1 ? 1 : 0);
+                                if index >= 0 && index < root.state.buttons.length: DialogButton {
+                                    text: root.state.buttons[index];
+                                    primary: index == root.focused-button;
+                                    danger: root.state.danger && index == 0;
+                                    clicked => { root.pressed(index); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

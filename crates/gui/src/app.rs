@@ -1,0 +1,1184 @@
+//! State of the main window and everything that connects it to the engine.
+
+use crate::dialogs::{Dialog, Menu};
+use crate::rows::{brief_columns, widest_names, Rows};
+use commander_core::config::{Config, Theme as ThemeSetting, ViewMode};
+use commander_core::drives::{Drive, DriveKind};
+use commander_core::ops::{Answer, Job, Op, Phase, Progress};
+use commander_core::panel::{Load, Loaded, Panel, Tab};
+use commander_core::watch::Watcher;
+use commander_core::{archive, format, fsutil, tr, vfs, Location};
+use commander_ui::{
+    DriveInfo, FieldKind, FileRow, MainWindow, OpInfo, PanelState, Panels, QuickView, TabInfo,
+};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+type After = Box<dyn FnOnce(&Rc<App>, &Progress)>;
+
+/// An operation shown in the corner of the window.
+struct Running {
+    op: Op,
+    after: Option<After>,
+    /// A dialog with a question of this operation is open.
+    asking: bool,
+}
+
+pub struct App {
+    pub win: MainWindow,
+    pub cfg: RefCell<Config>,
+    pub panels: RefCell<[Panel; 2]>,
+    pub active: Cell<usize>,
+    pub drives: RefCell<Vec<Drive>>,
+    pub dialog: RefCell<Option<Dialog>>,
+    pub dialogs: RefCell<VecDeque<Dialog>>,
+    pub menu: RefCell<Menu>,
+    pub generation: Cell<i32>,
+    /// Letters typed in the panel.
+    pub search: RefCell<String>,
+    pub filter_open: [Cell<bool>; 2],
+    pub page: [Cell<usize>; 2],
+    pub column: [Cell<usize>; 2],
+    pub quick: Cell<bool>,
+    quick_file: RefCell<Option<PathBuf>>,
+    /// Windows of the viewer, the editor and the tools.
+    pub windows: RefCell<Vec<Rc<dyn Child>>>,
+    rows: RefCell<[Option<Rc<Rows>>; 2]>,
+    free: RefCell<[Option<u64>; 2]>,
+    list_generation: Cell<i32>,
+    ops: RefCell<Vec<Running>>,
+    cards: Rc<VecModel<OpInfo>>,
+    timer: Timer,
+    toast_timer: Timer,
+    slow_timer: Timer,
+    show_loading: Cell<bool>,
+    watcher: RefCell<Watcher>,
+}
+
+/// A window besides the main one.
+pub trait Child {
+    fn close(&self);
+    #[cfg_attr(not(feature = "script"), allow(dead_code))]
+    fn window(&self) -> &slint::Window;
+    /// The settings have changed.
+    fn restyle(&self, app: &App);
+}
+
+thread_local! {
+    static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+}
+
+/// Runs a closure in the UI thread; may be called from any thread.
+pub fn post(f: impl FnOnce(&Rc<App>) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || {
+        let app = APP.with(|a| a.borrow().clone());
+        if let Some(app) = app {
+            f(&app);
+        }
+    });
+}
+
+/// Runs a closure when the current event has been handled completely.
+pub fn later(app: &Rc<App>, f: impl FnOnce(&Rc<App>) + 'static) {
+    let app = Rc::downgrade(app);
+    Timer::single_shot(Duration::ZERO, move || {
+        if let Some(app) = app.upgrade() {
+            f(&app);
+        }
+    });
+}
+
+/// Every window has its own copy of the global theme.
+#[macro_export]
+macro_rules! dress {
+    ($app:expr, $win:expr) => {{
+        use slint::ComponentHandle as _;
+        let theme = $win.global::<commander_ui::Theme>();
+        let cfg = $app.cfg.borrow();
+        theme.set_font_size(cfg.settings.font_size);
+        theme.set_font($crate::platform::ui_font().into());
+        theme.set_mono($crate::platform::mono_font().into());
+        theme.set_italic($crate::platform::italic_font().into());
+        theme.set_mica($crate::platform::has_mica());
+        theme.invoke_set_scheme(match cfg.settings.theme {
+            commander_core::config::Theme::System => 0,
+            commander_core::config::Theme::Light => 1,
+            commander_core::config::Theme::Dark => 2,
+        });
+        $crate::app::style(&$win, theme.get_dark(), 100, |w| {
+            w.global::<commander_ui::Theme>().set_mica(false)
+        });
+    }};
+}
+
+/// A window appears some time after `show`, and only then it can get its title bar
+/// and backdrop. `opaque` is called if the system does not draw the backdrop:
+/// otherwise the window would stay transparent.
+pub fn style<W: ComponentHandle + 'static>(win: &W, dark: bool, tries: u32, opaque: fn(&W)) {
+    match crate::platform::style_window(win.window(), dark) {
+        Some(true) => {}
+        None if tries > 0 => {
+            let win = win.as_weak();
+            Timer::single_shot(Duration::from_millis(20), move || {
+                if let Some(win) = win.upgrade() {
+                    style(&win, dark, tries - 1, opaque);
+                }
+            });
+        }
+        _ => opaque(win),
+    }
+}
+
+impl App {
+    pub fn new(win: MainWindow, cfg: Config, start: [Option<PathBuf>; 2]) -> Rc<App> {
+        let home = commander_core::vfs::resolve_input(Path::new("."), "~");
+        let mut left = cfg.gui.left.clone();
+        let mut right = cfg.gui.right.clone();
+        for (saved, path) in [&mut left, &mut right].into_iter().zip(start) {
+            if let Some(path) = path {
+                *saved = Default::default();
+                saved.tabs.push(commander_core::config::SavedTab {
+                    path,
+                    sort: Default::default(),
+                    locked: false,
+                });
+            }
+        }
+        let view = |v: Option<ViewMode>| v.unwrap_or(ViewMode::Columns);
+        let panels = [
+            Panel::restore(&left, view(cfg.gui.view_left), home.clone()),
+            Panel::restore(&right, view(cfg.gui.view_right), home),
+        ];
+        let app = Rc::new(App {
+            active: Cell::new(cfg.gui.active_right as usize),
+            win,
+            cfg: RefCell::new(cfg),
+            panels: RefCell::new(panels),
+            drives: Default::default(),
+            dialog: Default::default(),
+            dialogs: Default::default(),
+            menu: Default::default(),
+            generation: Default::default(),
+            search: Default::default(),
+            filter_open: Default::default(),
+            page: [Cell::new(20), Cell::new(20)],
+            column: [Cell::new(20), Cell::new(20)],
+            quick: Default::default(),
+            quick_file: Default::default(),
+            windows: Default::default(),
+            rows: Default::default(),
+            free: Default::default(),
+            list_generation: Default::default(),
+            ops: Default::default(),
+            cards: Rc::new(VecModel::default()),
+            timer: Timer::default(),
+            toast_timer: Timer::default(),
+            slow_timer: Timer::default(),
+            show_loading: Default::default(),
+            watcher: RefCell::new(Watcher::new(|dirs| {
+                post(move |app| {
+                    for side in 0..2 {
+                        let hit = {
+                            let panels = app.panels.borrow();
+                            let dir = panels[side].tab().location.local().map(Path::to_path_buf);
+                            dir.is_some_and(|d| dirs.contains(&d))
+                        };
+                        if hit {
+                            app.refresh(side);
+                        }
+                    }
+                })
+            })),
+        });
+        APP.with(|a| *a.borrow_mut() = Some(app.clone()));
+        for side in 0..2 {
+            let rows = Rows::new(Rc::downgrade(&app), side, 0, 0);
+            let model = ModelRc::from(rows.clone() as Rc<dyn Model<Data = FileRow>>);
+            if side == 0 {
+                app.win.set_left_rows(model);
+            } else {
+                app.win.set_right_rows(model);
+            }
+            app.rows.borrow_mut()[side] = Some(rows);
+        }
+        app.win.set_operations(ModelRc::from(app.cards.clone()));
+        app
+    }
+
+    /// Breaks the reference cycles when the program ends.
+    pub fn quit(self: &Rc<Self>) {
+        self.save();
+        for w in self.windows.take() {
+            w.close();
+        }
+        for r in self.ops.borrow().iter() {
+            r.op.cancel();
+        }
+        let _ = self.win.hide();
+        let _ = slint::quit_event_loop();
+    }
+
+    pub fn save(&self) {
+        let mut cfg = self.cfg.borrow_mut();
+        let panels = self.panels.borrow();
+        // The console version may have been used meanwhile.
+        cfg.tui = Config::load().tui;
+        cfg.gui.left = panels[0].save();
+        cfg.gui.right = panels[1].save();
+        cfg.gui.view_left = Some(panels[0].view);
+        cfg.gui.view_right = Some(panels[1].view);
+        cfg.gui.active_right = self.active.get() == 1;
+        cfg.gui.split = Some(self.win.get_split());
+        let window = self.win.window();
+        cfg.gui.maximized = window.is_maximized();
+        if !cfg.gui.maximized && !window.is_minimized() {
+            let size = window.size().to_logical(window.scale_factor());
+            if size.width > 100.0 {
+                cfg.gui.window = Some((size.width as u32, size.height as u32));
+            }
+        }
+        if let Err(e) = cfg.save() {
+            eprintln!("{}: {e}", Config::dir().display());
+        }
+    }
+
+    pub fn apply_settings(self: &Rc<Self>) {
+        {
+            let cfg = self.cfg.borrow();
+            let set = &cfg.settings;
+            let lang = commander_core::i18n::set_language(&set.language);
+            let _ = slint::select_bundled_translation(lang);
+            self.win.set_show_command_line(set.show_command_line);
+            self.win.set_show_function_keys(set.show_function_keys);
+            self.win.set_show_drives(set.show_drive_bar);
+            self.win.set_show_attributes(set.show_attributes);
+            self.win.set_show_hidden(set.show_hidden);
+        }
+        dress!(self, self.win);
+        let menus = crate::commands::MENUS.iter().map(|m| tr(m.0).into()).collect::<Vec<SharedString>>();
+        self.win.set_menus(ModelRc::new(VecModel::from(menus)));
+        self.rearrange();
+        for w in self.windows.borrow().iter() {
+            w.restyle(self);
+        }
+    }
+
+    /// Filters and sorts both panels again.
+    pub fn rearrange(self: &Rc<Self>) {
+        {
+            let cfg = self.cfg.borrow();
+            for p in self.panels.borrow_mut().iter_mut() {
+                for t in &mut p.tabs {
+                    t.arrange(&cfg.settings);
+                }
+            }
+        }
+        self.sync(0);
+        self.sync(1);
+    }
+
+    pub fn with_tab<T>(&self, side: usize, f: impl FnOnce(&Tab) -> T) -> T {
+        f(self.panels.borrow()[side].tab())
+    }
+
+    pub fn with_tab_mut<T>(&self, side: usize, f: impl FnOnce(&mut Tab) -> T) -> T {
+        f(self.panels.borrow_mut()[side].tab_mut())
+    }
+
+    pub fn location(&self, side: usize) -> Location {
+        self.with_tab(side, |t| t.location.clone())
+    }
+
+    pub fn work_dir(&self) -> PathBuf {
+        self.with_tab(self.active.get(), |t| t.location.work_dir())
+    }
+
+    // ------------------------------------------------------------ Display
+
+    /// Everything about one panel.
+    pub fn sync(self: &Rc<Self>, side: usize) {
+        let (count, brief, tabs) = {
+            let panels = self.panels.borrow();
+            let p = &panels[side];
+            let shown = if p.tabbed { &p.tabs[..] } else { &[] };
+            let tabs: Vec<TabInfo> = shown
+                .iter()
+                .map(|t| TabInfo { title: t.location.title().into(), locked: t.locked })
+                .collect();
+            (p.tab().rows.len(), p.view == ViewMode::Brief, tabs)
+        };
+        let tabs = ModelRc::new(VecModel::from(tabs));
+        if side == 0 { self.win.set_left_tabs(tabs) } else { self.win.set_right_tabs(tabs) }
+        let rows = self.rows.borrow()[side].clone();
+        if let Some(r) = rows {
+            r.update(count);
+        }
+        if brief {
+            self.sync_brief(side, count);
+        }
+        self.sync_state(side);
+        self.sync_drives(side);
+        self.sync_cursor(side);
+    }
+
+    fn sync_brief(self: &Rc<Self>, side: usize, count: usize) {
+        let columns = brief_columns(self, side, count, self.column[side].get());
+        let model = ModelRc::new(VecModel::from(columns));
+        if side == 0 { self.win.set_left_brief(model) } else { self.win.set_right_brief(model) }
+        let (length, whole) = {
+            let set = &self.cfg.borrow().settings;
+            (set.brief_name_length, set.brief_whole_names)
+        };
+        let widest: Vec<SharedString> = self.with_tab(side, |t| {
+            let shown = t.rows.iter().map(|&i| &t.entries[i]).filter(|e| !e.is_parent());
+            let names: Vec<&str> = shown.map(|e| e.name.as_str()).collect();
+            widest_names(&names, length, whole).into_iter().map(Into::into).collect()
+        });
+        let widest = ModelRc::new(VecModel::from(widest));
+        if side == 0 { self.win.set_left_widest(widest) } else { self.win.set_right_widest(widest) }
+    }
+
+    /// The marks of the files have changed, but not the list.
+    pub fn sync_marks(self: &Rc<Self>, side: usize) {
+        let (count, brief) = {
+            let panels = self.panels.borrow();
+            (panels[side].tab().rows.len(), panels[side].view == ViewMode::Brief)
+        };
+        let rows = self.rows.borrow()[side].clone();
+        if let Some(r) = rows {
+            r.update(count);
+        }
+        if brief {
+            self.sync_brief(side, count);
+        }
+        self.sync_state(side);
+    }
+
+    pub fn sync_cursor(self: &Rc<Self>, side: usize) {
+        let cursor = self.with_tab(side, |t| t.cursor) as i32;
+        if side == 0 { self.win.set_left_cursor(cursor) } else { self.win.set_right_cursor(cursor) }
+        if self.quick.get() && side == self.active.get() {
+            self.update_quick_view();
+        }
+    }
+
+    /// Scrolls to the cursor after the contents were replaced.
+    fn bump(&self) {
+        self.list_generation.set(self.list_generation.get() + 1);
+    }
+
+    pub fn sync_state(self: &Rc<Self>, side: usize) {
+        let state = {
+            let cfg = self.cfg.borrow();
+            let set = &cfg.settings;
+            let panels = self.panels.borrow();
+            let p = &panels[side];
+            let tab = p.tab();
+            let t = tab.totals();
+            let (dirs, files) = (tr("Folders"), tr("Files"));
+            let status = if tab.has_selection() {
+                format!(
+                    "{}: {files} {} / {}, {dirs} {} / {}, {} / {}",
+                    tr("Selected"),
+                    t.sel_files,
+                    t.files,
+                    t.sel_dirs,
+                    t.dirs,
+                    set.size(t.sel_size),
+                    set.size(t.size)
+                )
+            } else {
+                let mut s = format!("{files}: {}, {dirs}: {}, {}", t.files, t.dirs, set.size(t.size));
+                if let Some(e) = tab.current().filter(|e| e.is_link()) {
+                    if let Ok(to) = std::fs::read_link(&e.path) {
+                        s = format!("{} → {}", e.name, to.display());
+                    }
+                }
+                s
+            };
+            let empty = if tab.is_loading() && !tab.is_loaded() {
+                String::new()
+            } else if tab.rows.iter().all(|&i| tab.entries[i].is_parent()) {
+                let hidden = tab.entries.iter().any(|e| !e.is_parent());
+                if hidden && !tab.filter.trim().is_empty() {
+                    tr("Nothing matches the filter")
+                } else if hidden {
+                    tr("All files here are hidden")
+                } else {
+                    tr("The folder is empty")
+                }
+            } else {
+                String::new()
+            };
+            let total = self.drive_of(&tab.location.work_dir()).map(|d| d.total);
+            let free = match (self.free.borrow()[side], total) {
+                (Some(f), Some(t)) if t > 0 => {
+                    format!("{} {} / {}", tr("Free:"), format::human(f), format::human(t))
+                }
+                (Some(f), _) => format!("{} {}", tr("Free:"), format::human(f)),
+                _ => String::new(),
+            };
+            PanelState {
+                active: side == self.active.get(),
+                active_tab: p.active as i32,
+                path: tab.location.display().into(),
+                crumbs: ModelRc::new(VecModel::from(
+                    crumbs(&tab.location).into_iter().map(|c| c.0.into()).collect::<Vec<SharedString>>(),
+                )),
+                can_back: tab.can_travel(-1),
+                can_forward: tab.can_travel(1),
+                sort_key: tab.sort.key as i32,
+                sort_desc: tab.sort.desc,
+                brief: p.view == ViewMode::Brief,
+                loading: tab.is_loading() && self.show_loading.get(),
+                empty: empty.into(),
+                status: status.into(),
+                free: free.into(),
+                filter: tab.filter.as_str().into(),
+                filter_open: self.filter_open[side].get(),
+                search: if side == self.active.get() {
+                    self.search.borrow().as_str().into()
+                } else {
+                    SharedString::new()
+                },
+                generation: self.list_generation.get(),
+            }
+        };
+        if side == self.active.get() {
+            self.win.set_flat(self.with_tab(side, |t| t.flat));
+            self.win.set_brief_view(state.brief);
+            self.win.set_prompt(format!("{}>", self.work_dir().display()).into());
+            self.win.set_caption(format!("{} — Commander", state.path).into());
+        }
+        if side == 0 { self.win.set_left(state) } else { self.win.set_right(state) }
+    }
+
+    pub fn drive_of(&self, path: &Path) -> Option<Drive> {
+        let drives = self.drives.borrow();
+        let best = drives
+            .iter()
+            .filter(|d| d.kind != DriveKind::Home && path.starts_with(&d.path))
+            .max_by_key(|d| d.path.as_os_str().len());
+        best.cloned()
+    }
+
+    fn sync_drives(&self, side: usize) {
+        let here = self.drive_of(&self.location(side).work_dir()).map(|d| d.path);
+        let list: Vec<DriveInfo> = self
+            .drives
+            .borrow()
+            .iter()
+            .map(|d| DriveInfo {
+                label: d.label.as_str().into(),
+                tip: drive_tip(d).into(),
+                removable: d.kind == DriveKind::Removable,
+                active: here.as_ref() == Some(&d.path),
+            })
+            .collect();
+        let model = ModelRc::new(VecModel::from(list));
+        if side == 0 { self.win.set_left_drives(model) } else { self.win.set_right_drives(model) }
+    }
+
+    /// Asks the system for the drives; a sleeping network drive may take long.
+    pub fn load_drives(&self) {
+        std::thread::spawn(|| {
+            let list = commander_core::drives::list();
+            post(move |app| {
+                if *app.drives.borrow() != list {
+                    *app.drives.borrow_mut() = list;
+                    for side in 0..2 {
+                        app.sync_drives(side);
+                        app.sync_state(side);
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn activate(self: &Rc<Self>, side: usize) {
+        if self.active.get() == side {
+            return;
+        }
+        self.search.borrow_mut().clear();
+        self.active.set(side);
+        self.sync_state(0);
+        self.sync_state(1);
+        self.win.set_quick_side(1 - side as i32);
+        if self.quick.get() {
+            self.update_quick_view();
+        }
+    }
+
+    pub fn toast(self: &Rc<Self>, text: impl Into<SharedString>) {
+        self.win.set_toast(text.into());
+        let app = Rc::downgrade(self);
+        self.toast_timer.start(TimerMode::SingleShot, Duration::from_secs(3), move || {
+            if let Some(app) = app.upgrade() {
+                app.win.set_toast(SharedString::new());
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ Navigation
+
+    pub fn start_load(self: &Rc<Self>, side: usize, load: Load) {
+        std::thread::spawn(move || {
+            let dir = load.location.work_dir();
+            let loaded = load.run();
+            let free = fsutil::free_space(&dir);
+            post(move |app| app.finish_load(side, loaded, free));
+        });
+        // Fast directories must not flash a spinner.
+        let app = Rc::downgrade(self);
+        self.slow_timer.start(TimerMode::SingleShot, Duration::from_millis(250), move || {
+            if let Some(app) = app.upgrade() {
+                app.show_loading.set(true);
+                app.sync_state(0);
+                app.sync_state(1);
+            }
+        });
+    }
+
+    fn finish_load(self: &Rc<Self>, side: usize, loaded: Loaded, free: Option<u64>) {
+        let id = loaded.id();
+        let (result, target, active, moved) = {
+            let cfg = self.cfg.borrow();
+            let mut panels = self.panels.borrow_mut();
+            let p = &mut panels[side];
+            let active = p.active;
+            let Some(i) = p.tabs.iter().position(|t| t.owns(id)) else { return };
+            let target = loaded.location().clone();
+            let moved = !p.tabs[i].is_loaded() || p.tabs[i].location != target;
+            (p.tabs[i].finish(loaded, &cfg.settings), target, i == active, moved)
+        };
+        let busy = self.panels.borrow().iter().any(|p| p.tabs.iter().any(|t| t.is_loading()));
+        if !busy {
+            self.slow_timer.stop();
+            self.show_loading.set(false);
+        }
+        match result {
+            Ok(_) => {
+                if active {
+                    self.free.borrow_mut()[side] = free;
+                    if let Some(dir) = target.local().filter(|_| moved) {
+                        self.cfg.borrow_mut().remember_dir(dir);
+                    }
+                    self.bump();
+                }
+            }
+            Err(e) => self.load_failed(side, target, e),
+        }
+        self.sync(side);
+        self.watch();
+    }
+
+    fn load_failed(self: &Rc<Self>, side: usize, target: Location, e: std::io::Error) {
+        if archive::needs_password(&e) {
+            let Location::Archive { file, .. } = &target else { return };
+            let file = file.clone();
+            return Dialog::new(tr("Password required"))
+                .message(file.display().to_string())
+                .password(&tr("Password"))
+                .buttons(&["OK", "Cancel"])
+                .accept(self, move |app, r| {
+                    archive::set_password(&file, &r.text(0));
+                    app.go(side, target, None);
+                });
+        }
+        // The directory has disappeared or was never there: go up to the
+        // nearest one that exists.
+        let (same, loaded) = self.with_tab(side, |t| (t.location == target, t.is_loaded()));
+        if same || !loaded {
+            let near = vfs::locate(&target.work_dir());
+            if near != target {
+                return self.go(side, near, None);
+            }
+        }
+        self.io_error(Path::new(&target.display()), &e);
+    }
+
+    /// Watches the directories that are visible now.
+    fn watch(&self) {
+        let dirs: Vec<PathBuf> =
+            (0..2).filter_map(|s| self.location(s).local().map(Path::to_path_buf)).collect();
+        let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+        self.watcher.borrow_mut().set(&dirs);
+    }
+
+    pub fn go(self: &Rc<Self>, side: usize, location: Location, focus: Option<String>) {
+        self.search.borrow_mut().clear();
+        let load = {
+            let mut panels = self.panels.borrow_mut();
+            let p = &mut panels[side];
+            if p.tab().locked && p.tab().location != location {
+                p.open_tab(location.clone());
+            }
+            p.tab_mut().begin(location, focus)
+        };
+        self.start_load(side, load);
+    }
+
+    pub fn refresh(self: &Rc<Self>, side: usize) {
+        let load = self.with_tab_mut(side, |t| t.refresh());
+        self.start_load(side, load);
+    }
+
+    pub fn go_parent(self: &Rc<Self>, side: usize) {
+        self.search.borrow_mut().clear();
+        if let Some((up, name)) = self.location(side).parent() {
+            self.go(side, up, Some(name));
+        }
+    }
+
+    pub fn travel(self: &Rc<Self>, side: usize, step: isize) {
+        if let Some(load) = self.with_tab_mut(side, |t| t.travel(step)) {
+            self.start_load(side, load);
+        }
+    }
+
+    /// Shows the active tab, reading it if that has not happened yet.
+    pub fn show_tab(self: &Rc<Self>, side: usize) {
+        self.search.borrow_mut().clear();
+        self.bump();
+        self.sync(side);
+        // It may also have become outdated while it was not visible.
+        self.refresh(side);
+    }
+
+    /// Enter or a double click.
+    pub fn open_row(self: &Rc<Self>, side: usize, row: usize) {
+        let (location, entry) = {
+            let panels = self.panels.borrow();
+            let t = panels[side].tab();
+            let Some(e) = t.row(row) else { return };
+            (t.location.clone(), e.clone())
+        };
+        if entry.is_parent() {
+            return self.go_parent(side);
+        }
+        match location {
+            Location::Archive { file, .. } => {
+                if entry.is_dir() {
+                    let inner = entry.path.to_string_lossy().replace('\\', "/");
+                    return self.go(side, Location::Archive { file, inner }, None);
+                }
+                self.unpack_temporarily(side, entry.path.clone(), |app, path| app.launch(&path));
+            }
+            _ if entry.is_dir() => self.go(side, Location::Local(entry.path), None),
+            _ if archive::is_archive(&entry.path) => {
+                self.go(side, Location::Archive { file: entry.path, inner: String::new() }, None)
+            }
+            _ => self.launch(&entry.path),
+        }
+    }
+
+    pub fn launch(self: &Rc<Self>, path: &Path) {
+        if let Err(e) = fsutil::open_default(path) {
+            self.io_error(path, &e);
+        }
+    }
+
+    /// Extracts one file of the shown archive to look at it.
+    pub fn unpack_temporarily(
+        self: &Rc<Self>,
+        side: usize,
+        inner: PathBuf,
+        then: impl FnOnce(&Rc<App>, PathBuf) + 'static,
+    ) {
+        let Location::Archive { file, inner: base } = self.location(side) else { return };
+        let dest = match fsutil::temp_dir() {
+            Ok(d) => d,
+            Err(e) => return self.error(e.to_string()),
+        };
+        let pick = inner.to_string_lossy().replace('\\', "/");
+        let name = pick.rsplit('/').next().unwrap_or_default().to_string();
+        let result = dest.join(name);
+        let job = Job::Extract {
+            file,
+            base,
+            picks: vec![pick],
+            dest,
+            exists: commander_core::ops::Exists::Overwrite,
+        };
+        self.run_op(Op::spawn(job), Some(Box::new(move |app, p| {
+            if !p.cancelled && result.exists() {
+                then(app, result);
+            }
+        })));
+    }
+
+    // ------------------------------------------------------------ Operations
+
+    pub fn start_job(self: &Rc<Self>, job: Job, queue: bool) {
+        self.run_op(if queue { Op::enqueue(job) } else { Op::spawn(job) }, None);
+    }
+
+    pub fn run_op(self: &Rc<Self>, op: Op, after: Option<After>) {
+        self.ops.borrow_mut().push(Running { op, after, asking: false });
+        let app = Rc::downgrade(self);
+        if !self.timer.running() {
+            self.timer.start(TimerMode::Repeated, Duration::from_millis(80), move || {
+                if let Some(app) = app.upgrade() {
+                    app.poll_ops();
+                }
+            });
+        }
+    }
+
+    pub fn has_ops(&self) -> bool {
+        !self.ops.borrow().is_empty()
+    }
+
+    fn poll_ops(self: &Rc<Self>) {
+        let mut finished = Vec::new();
+        let mut cards = Vec::new();
+        let mut question = None;
+        {
+            let mut ops = self.ops.borrow_mut();
+            let mut i = 0;
+            while i < ops.len() {
+                let p = ops[i].op.snapshot();
+                if p.phase == Phase::Finished {
+                    finished.push((ops.remove(i), p));
+                    continue;
+                }
+                if let (Some(q), false, None) = (&p.question, ops[i].asking, &question) {
+                    if self.dialog.borrow().is_none() {
+                        ops[i].asking = true;
+                        question = Some((ops[i].op.clone(), q.clone()));
+                    }
+                }
+                // Quick operations must not flash. The hidden ones are always
+                // the last ones, so indices of cards and operations agree.
+                if ops[i].op.started.elapsed() > Duration::from_millis(300) {
+                    cards.push(card(&ops[i].op, &p));
+                }
+                i += 1;
+            }
+            if ops.is_empty() {
+                self.timer.stop();
+            }
+        }
+        for (i, c) in cards.iter().enumerate() {
+            if i < self.cards.row_count() {
+                self.cards.set_row_data(i, c.clone());
+            } else {
+                self.cards.push(c.clone());
+            }
+        }
+        while self.cards.row_count() > cards.len() {
+            self.cards.remove(self.cards.row_count() - 1);
+        }
+        if let Some((op, q)) = question {
+            self.ask(op, q);
+        }
+        for (r, p) in finished {
+            self.op_finished(r, p);
+        }
+    }
+
+    fn ask(self: &Rc<Self>, op: Op, q: commander_core::ops::Question) {
+        let answers: Vec<(String, Answer)> = q.buttons();
+        let mut d = Dialog::new(q.title()).message(q.text()).width(560.0);
+        d.buttons = answers.iter().map(|a| a.0.clone()).collect();
+        let input = q.input();
+        if let Some(text) = &input {
+            let password = matches!(q, commander_core::ops::Question::Password { .. });
+            let label = tr(if password { "Password" } else { "New name" });
+            d = if password { d.password(&label) } else { d.text(&label, text.as_str()) };
+        }
+        d.show(self, move |app, r| {
+            let mut answer = answers[r.button.min(answers.len() - 1)].1.clone();
+            if let Some(old) = input {
+                let typed = r.text(0);
+                match r.fields[0].kind {
+                    FieldKind::Password => {
+                        if answer != Answer::Cancel {
+                            answer = Answer::Password(typed);
+                        }
+                    }
+                    // A changed name counts more than the first button.
+                    _ if r.button == 0 && typed != old => answer = Answer::Rename(typed),
+                    _ => {}
+                }
+            }
+            op.answer(answer);
+            for r in app.ops.borrow_mut().iter_mut().filter(|r| r.op.id == op.id) {
+                r.asking = false;
+            }
+        });
+    }
+
+    fn op_finished(self: &Rc<Self>, r: Running, p: Progress) {
+        if !p.cancelled && p.errors.is_empty() {
+            for side in 0..2 {
+                self.with_tab_mut(side, |t| t.unselect(&r.op.sources));
+            }
+        }
+        if !p.sizes.is_empty() {
+            for side in 0..2 {
+                self.with_tab_mut(side, |t| t.set_dir_sizes(&p.sizes));
+                self.sync_marks(side);
+            }
+        } else {
+            self.refresh(0);
+            self.refresh(1);
+        }
+        if let Some(after) = r.after {
+            after(self, &p);
+        }
+        if !p.errors.is_empty() {
+            Dialog::new(format!("{}: {}", r.op.title, tr("finished with errors")))
+                .report(p.errors.join("\n"))
+                .buttons(&["OK"])
+                .show(self, |_, _| {});
+        }
+        let mut report: Vec<String> = p.report.into_iter().collect();
+        report.extend(p.notes);
+        if !report.is_empty() {
+            Dialog::new(r.op.title.clone())
+                .report(report.join("\n"))
+                .buttons(&["OK"])
+                .show(self, |_, _| {});
+        } else if p.errors.is_empty() && !p.cancelled && r.op.started.elapsed().as_secs() >= 3 {
+            self.toast(format!("{}: {}", r.op.title, tr("done")));
+        }
+        self.load_drives();
+    }
+
+    // ------------------------------------------------------------ Quick view
+
+    pub fn update_quick_view(self: &Rc<Self>) {
+        let side = self.active.get();
+        self.win.set_quick_side(1 - side as i32);
+        let entry = self.with_tab(side, |t| {
+            t.current().filter(|_| !t.location.is_archive()).cloned()
+        });
+        let path = entry.as_ref().map(|e| e.path.clone());
+        if *self.quick_file.borrow() == path && self.win.get_quick().open {
+            return;
+        }
+        *self.quick_file.borrow_mut() = path;
+        let mut q = QuickView { open: true, ..Default::default() };
+        let mut lines: Vec<SharedString> = Vec::new();
+        if let Some(e) = entry.filter(|e| !e.is_dir()) {
+            q.title = e.name.as_str().into();
+            q.note = format!("{} {}", format::grouped(e.size), tr("bytes")).into();
+            if let Some(image) = crate::viewer::load_picture(&e.path, e.size) {
+                q.kind = 2;
+                q.image = image;
+            } else if let Ok(v) = commander_core::view::FileView::open(&e.path) {
+                q.kind = 1;
+                // The beginning is enough for a look; F3 shows everything.
+                let row = |i| if v.binary { v.hex_row(i) } else { v.line(i) };
+                let count = if v.binary { v.hex_count() } else { v.line_count() };
+                lines = (0..count.min(500)).map(|i| row(i).replace('\t', "    ").into()).collect();
+            }
+        }
+        self.win.set_quick_lines(ModelRc::new(VecModel::from(lines)));
+        self.win.set_quick(q);
+    }
+
+    pub fn toggle_quick_view(self: &Rc<Self>) {
+        let on = !self.quick.get();
+        self.quick.set(on);
+        *self.quick_file.borrow_mut() = None;
+        if on {
+            self.update_quick_view();
+        } else {
+            self.win.set_quick(QuickView::default());
+            self.win.set_quick_lines(ModelRc::default());
+        }
+    }
+
+    // ------------------------------------------------------------ Callbacks
+
+    pub fn connect(self: &Rc<Self>) {
+        self.connect_dialogs();
+        let win = &self.win;
+        macro_rules! on {
+            ($obj:expr, $name:ident, |$app:ident $(, $arg:ident)*| $body:expr) => {{
+                let weak = Rc::downgrade(self);
+                $obj.$name(move |$($arg),*| {
+                    let $app = weak.upgrade().unwrap();
+                    let $app = &$app;
+                    // The binding ends the temporaries before `app` goes.
+                    #[allow(clippy::let_unit_value)]
+                    let result = $body;
+                    result
+                });
+            }};
+        }
+        let panels = win.global::<Panels>();
+        on!(panels, on_activate, |app, side| app.activate(side as usize));
+        on!(panels, on_focus_list, |app| app.win.invoke_focus_list());
+        on!(panels, on_click, |app, side, row, ctrl, shift| {
+            app.click(side as usize, row as usize, ctrl, shift)
+        });
+        on!(panels, on_open, |app, side, row| app.open_row(side as usize, row as usize));
+        on!(panels, on_sort, |app, side, key| {
+            use commander_core::sort::SortKey::*;
+            app.sort(side as usize, [Name, Ext, Size, Date, Attr][key as usize])
+        });
+        on!(panels, on_command, |app, side, name| {
+            app.activate(side as usize);
+            app.command(&name);
+        });
+        on!(panels, on_tab, |app, side, i| {
+            let side = side as usize;
+            app.activate(side);
+            app.win.invoke_focus_list();
+            app.panels.borrow_mut()[side].active = i as usize;
+            app.show_tab(side);
+        });
+        on!(panels, on_close_tab, |app, side, i| {
+            app.panels.borrow_mut()[side as usize].close_tab(i as usize);
+            app.show_tab(side as usize);
+        });
+        on!(panels, on_tab_menu, |app, side, i, x, y| {
+            app.activate(side as usize);
+            app.panels.borrow_mut()[side as usize].active = i as usize;
+            app.show_tab(side as usize);
+            app.command_menu(&["NewTab", "CloseTab", "CloseOtherTabs", "-", "LockTab"], x, y);
+        });
+        on!(panels, on_context, |app, side, row, x, y| {
+            app.activate(side as usize);
+            if row >= 0 {
+                app.with_tab_mut(side as usize, |t| t.cursor = row as usize);
+                app.sync_cursor(side as usize);
+            }
+            app.context_menu(row >= 0, x, y);
+        });
+        on!(panels, on_drive, |app, side, i| {
+            app.activate(side as usize);
+            app.go_drive(side as usize, i as usize);
+            app.win.invoke_focus_list();
+        });
+        on!(panels, on_crumb, |app, side, i| {
+            let side = side as usize;
+            app.activate(side);
+            app.win.invoke_focus_list();
+            let mut list = crumbs(&app.location(side));
+            let from = list.get(i as usize + 1).map(|c| c.0.clone());
+            if (i as usize) < list.len() {
+                app.go(side, list.swap_remove(i as usize).1, from);
+            }
+        });
+        on!(panels, on_path_entered, |app, side, text| {
+            app.activate(side as usize);
+            app.go_typed(side as usize, &text);
+        });
+        on!(panels, on_filter_changed, |app, side, text| {
+            let side = side as usize;
+            {
+                let cfg = app.cfg.borrow();
+                let mut panels = app.panels.borrow_mut();
+                let t = panels[side].tab_mut();
+                t.filter = text.to_string();
+                t.arrange(&cfg.settings);
+            }
+            app.sync(side);
+        });
+        on!(panels, on_page_size, |app, side, n| app.page[side as usize].set(n.max(1) as usize));
+        on!(panels, on_column_size, |app, side, n| {
+            app.column[side as usize].set(n.max(1) as usize);
+            // Called while the layout is being computed.
+            later(app, move |app| app.sync(side as usize));
+        });
+        on!(panels, on_drag_data, |app, side, row| app.drag_data(side as usize, row as usize));
+        on!(panels, on_drop, |app, side, row, data, moving| {
+            app.dropped(side as usize, row, data, moving)
+        });
+
+        on!(win, on_key, |app, text, ctrl, alt, shift, _meta| {
+            app.key(&text, ctrl, alt, shift)
+        });
+        on!(win, on_command, |app, name| {
+            app.win.invoke_focus_list();
+            app.command(&name);
+        });
+        on!(win, on_menu_opened, |app, i, x, y| app.main_menu(i as usize, x, y));
+        on!(win, on_run_command, |app, text| app.run_command_line(&text));
+        on!(win, on_command_key, |app, text, ctrl| app.command_line_key(&text, ctrl));
+        on!(win, on_op_pause, |app, i| {
+            if let Some(r) = app.ops.borrow().get(i as usize) {
+                r.op.set_paused(!r.op.is_paused());
+            }
+        });
+        on!(win, on_op_stop, |app, i| {
+            if let Some(r) = app.ops.borrow().get(i as usize) {
+                r.op.cancel();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        win.window().on_close_requested(move || {
+            if let Some(app) = weak.upgrade() {
+                app.command("Exit");
+            }
+            slint::CloseRequestResponse::KeepWindowShown
+        });
+    }
+
+    pub fn sort(self: &Rc<Self>, side: usize, key: commander_core::sort::SortKey) {
+        {
+            let cfg = self.cfg.borrow();
+            self.panels.borrow_mut()[side].tab_mut().sort_by(key, &cfg.settings);
+        }
+        self.sync(side);
+    }
+
+    fn click(self: &Rc<Self>, side: usize, row: usize, ctrl: bool, shift: bool) {
+        self.win.invoke_focus_list();
+        self.activate(side);
+        self.search.borrow_mut().clear();
+        let marked = self.with_tab_mut(side, |t| {
+            let from = std::mem::replace(&mut t.cursor, row);
+            if shift {
+                t.select_range(from, row);
+            } else if ctrl {
+                t.toggle(row);
+            }
+            shift || ctrl
+        });
+        self.sync_cursor(side);
+        if marked {
+            self.sync_marks(side);
+        } else {
+            self.sync_state(side);
+            if self.cfg.borrow().settings.single_click_open {
+                later(self, move |app| app.open_row(side, row));
+            }
+        }
+    }
+
+    pub fn go_drive(self: &Rc<Self>, side: usize, i: usize) {
+        let Some(drive) = self.drives.borrow().get(i).cloned() else { return };
+        // As in the original: return to the last directory used on the drive.
+        let last = self
+            .cfg
+            .borrow()
+            .dir_history
+            .iter()
+            .find(|d| d.starts_with(&drive.path) && drive.kind != DriveKind::Home)
+            .cloned();
+        let here = self.location(side).work_dir().starts_with(&drive.path);
+        let to = last.filter(|_| !here).unwrap_or(drive.path);
+        self.go(side, Location::Local(to), None);
+    }
+
+    /// A path typed by the user: a directory, an archive or a file.
+    pub fn go_typed(self: &Rc<Self>, side: usize, text: &str) {
+        let base = self.location(side).work_dir();
+        let path = vfs::resolve_input(&base, text);
+        let near = vfs::locate(&path);
+        let exact = match &near {
+            Location::Local(p) => *p == path,
+            Location::Archive { .. } => true,
+            _ => false,
+        };
+        if exact {
+            self.go(side, near, None);
+        } else if path.is_file() {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            self.go(side, near, name);
+        } else {
+            self.error(format!("{}\n{}", path.display(), tr("The path does not exist")));
+        }
+    }
+}
+
+pub fn drive_tip(d: &Drive) -> String {
+    let mut s = d.path.display().to_string();
+    if !d.volume.is_empty() {
+        s += &format!("  {}", d.volume);
+    }
+    if d.total > 0 {
+        s += &format!("  {} {} / {}", tr("Free:"), format::human(d.free), format::human(d.total));
+    }
+    s
+}
+
+/// Parts of the address bar and where they lead.
+pub fn crumbs(location: &Location) -> Vec<(String, Location)> {
+    let label = |p: &Path| match p.file_name() {
+        Some(n) => n.to_string_lossy().into_owned(),
+        None => {
+            let s = p.display().to_string();
+            let cut = s.trim_end_matches('\\');
+            if cut.is_empty() { s } else { cut.to_string() }
+        }
+    };
+    let local = |p: &Path| -> Vec<(String, Location)> {
+        let mut v: Vec<_> =
+            p.ancestors().map(|a| (label(a), Location::Local(a.to_path_buf()))).collect();
+        v.reverse();
+        v
+    };
+    match location {
+        Location::Local(p) => local(p),
+        Location::Archive { file, inner } => {
+            let mut v = local(file);
+            if let Some(last) = v.last_mut() {
+                last.1 = Location::Archive { file: file.clone(), inner: String::new() };
+            }
+            let mut at = String::new();
+            for part in inner.split('/').filter(|p| !p.is_empty()) {
+                if !at.is_empty() {
+                    at.push('/');
+                }
+                at += part;
+                v.push((
+                    part.to_string(),
+                    Location::Archive { file: file.clone(), inner: at.clone() },
+                ));
+            }
+            v
+        }
+        Location::Results { title, .. } => vec![(title.clone(), location.clone())],
+    }
+}
+
+fn card(op: &Op, p: &Progress) -> OpInfo {
+    let mut detail = Vec::new();
+    match p.phase {
+        Phase::Queued => detail.push(tr("Waiting for the other operations")),
+        Phase::Scanning => detail.push(tr("Preparing…")),
+        Phase::Paused => detail.push(tr("Paused")),
+        _ => {}
+    }
+    if p.files_total > 0 {
+        detail.push(format!("{} / {}", p.files_done, p.files_total));
+    }
+    if p.bytes_total > 0 {
+        detail.push(format!("{} / {}", format::human(p.bytes_done), format::human(p.bytes_total)));
+        if p.speed > 1.0 && p.phase == Phase::Running {
+            detail.push(format!("{}/s", format::human(p.speed as u64)));
+        }
+        if let Some(left) = p.remaining() {
+            detail.push(format!("{} {}", tr("left"), format::duration(left)));
+        }
+    }
+    OpInfo {
+        title: op.title.as_str().into(),
+        percent: if p.phase == Phase::Scanning { -1.0 } else { p.fraction() },
+        file_percent: if p.files_total > 1 && p.file_total > 0 { p.file_fraction() } else { -1.0 },
+        source: p.source.as_str().into(),
+        target: p.target.as_str().into(),
+        detail: detail.join("  ·  ").into(),
+        paused: op.is_paused(),
+        waiting: p.phase == Phase::Waiting,
+    }
+}
+
+/// Theme setting as an index of the list in the settings window.
+pub fn theme_index(t: ThemeSetting) -> i32 {
+    match t {
+        ThemeSetting::System => 0,
+        ThemeSetting::Light => 1,
+        ThemeSetting::Dark => 2,
+    }
+}

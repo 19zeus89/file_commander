@@ -1,0 +1,813 @@
+import { ListView, ScrollView, LineEdit, Spinner } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Icon, ToolButton, VLine } from "widgets.slint";
+
+export struct FileRow {
+    name: string,
+    ext: string,
+    size: string,
+    date: string,
+    attr: string,
+    icon: int,
+    selected: bool,
+    hidden: bool,
+}
+
+export struct TabInfo { title: string, locked: bool }
+export struct DriveInfo { label: string, tip: string, removable: bool, active: bool }
+export struct BriefColumn { first: int, rows: [FileRow] }
+
+export struct PanelState {
+    active: bool,
+    active-tab: int,
+    path: string,
+    // Clickable parts of the path.
+    crumbs: [string],
+    can-back: bool,
+    can-forward: bool,
+    sort-key: int,
+    sort-desc: bool,
+    brief: bool,
+    loading: bool,
+    empty: string,
+    status: string,
+    free: string,
+    filter: string,
+    filter-open: bool,
+    search: string,
+    // Grows whenever the contents are replaced.
+    generation: int,
+}
+
+// Everything a panel tells the program; `side` is 0 for left, 1 for right.
+export global Panels {
+    // The panel whose path is being typed, -1 if none. The one who takes the
+    // focus ends it: the field itself also loses the focus when the user only
+    // looks into another window.
+    in-out property <int> editing: -1;
+    callback activate(side: int);
+    callback click(side: int, row: int, ctrl: bool, shift: bool);
+    callback open(side: int, row: int);
+    callback context(side: int, row: int, x: length, y: length);
+    callback sort(side: int, key: int);
+    callback command(side: int, name: string);
+    callback tab(side: int, index: int);
+    callback close-tab(side: int, index: int);
+    callback tab-menu(side: int, index: int, x: length, y: length);
+    callback drive(side: int, index: int);
+    callback crumb(side: int, index: int);
+    callback path-entered(side: int, text: string);
+    callback filter-changed(side: int, text: string);
+    callback page-size(side: int, rows: int);
+    callback column-size(side: int, rows: int);
+    pure callback drag-data(side: int, row: int) -> data-transfer;
+    callback drop(side: int, row: int, data: data-transfer, move: bool) -> bool;
+    callback focus-list();
+}
+
+global Metrics {
+    out property <length> row: round((Theme.font-size + 13px) / 1px) * 1px;
+    out property <length> ext: 54px;
+    out property <length> size: 78px;
+    out property <length> date: 118px;
+    out property <length> attr: 82px;
+}
+
+component RowBack inherits Rectangle {
+    in property <bool> current;
+    in property <bool> active;
+    in property <bool> selected;
+    in property <bool> hover;
+    border-radius: 4px;
+    background: selected ? Theme.mark : (current && active) ? Theme.selected : hover ? Theme.hover : transparent;
+    border-width: current ? 1px : 0px;
+    border-color: active ? Theme.accent : Theme.control-border;
+
+    // WinUI selection pill.
+    Rectangle {
+        visible: root.selected || (root.current && root.active);
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        width: 3px;
+        height: 14px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
+}
+
+component HeaderCell inherits Rectangle {
+    in property <string> text;
+    in property <bool> sorted;
+    in property <bool> desc;
+    in property <TextHorizontalAlignment> align: left;
+    callback clicked;
+    border-radius: 4px;
+    background: touch.has-hover ? Theme.hover : transparent;
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 4px;
+        Text {
+            text: root.text;
+            font-size: 12px;
+            color: root.sorted ? Theme.text : Theme.text-secondary;
+            vertical-alignment: center;
+            horizontal-alignment: root.align;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if root.sorted: VerticalLayout {
+            alignment: center;
+            Icon {
+                size: 10px;
+                source: Icons.down;
+                tint: Theme.text-secondary;
+                transform-rotation: root.desc ? 0deg : 180deg;
+            }
+        }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+component TabHeader inherits Rectangle {
+    in property <TabInfo> info;
+    in property <bool> active;
+    callback clicked;
+    callback close;
+    callback menu(x: length, y: length);
+
+    height: 30px;
+    min-width: 90px;
+    max-width: 200px;
+    preferred-width: 160px;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    background: active ? Theme.card : touch.has-hover ? Theme.hover : transparent;
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.middle) { root.close(); }
+            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
+                root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 4px;
+        spacing: 6px;
+        VerticalLayout {
+            alignment: center;
+            Image { width: 16px; height: 16px; source: Icons.file[1]; }
+        }
+        Text {
+            text: root.info.title;
+            font-size: 12px;
+            color: root.active ? Theme.text : Theme.text-secondary;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if root.info.locked: VerticalLayout {
+            alignment: center;
+            padding-right: 6px;
+            Icon { size: 12px; source: Icons.lock; tint: Theme.text-secondary; }
+        }
+        if !root.info.locked: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 4px;
+                background: x.has-hover ? Theme.hover : transparent;
+                Icon { size: 10px; source: Icons.close; tint: Theme.text-secondary; }
+                x := TouchArea { clicked => { root.close(); } }
+            }
+        }
+    }
+}
+
+component Crumb inherits Rectangle {
+    in property <string> text;
+    in property <bool> last;
+    callback clicked;
+    border-radius: 4px;
+    background: touch.has-hover ? Theme.hover : transparent;
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: last ? 6px : 2px;
+        spacing: 4px;
+        Text {
+            text: root.text;
+            color: root.last ? Theme.text : Theme.text-secondary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if !root.last: VerticalLayout {
+            alignment: center;
+            Icon { size: 9px; source: Icons.right; tint: Theme.text-tertiary; }
+        }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component FilePanel inherits Rectangle {
+    in property <int> side;
+    in property <PanelState> state;
+    in property <[TabInfo]> tabs;
+    in property <[DriveInfo]> drives;
+    in property <[FileRow]> rows;
+    in property <[BriefColumn]> brief;
+    // The names that decide how wide the columns of the brief view are.
+    in property <[string]> widest;
+    in property <int> cursor;
+    in property <bool> show-drives: true;
+    in property <bool> show-attributes: true;
+    // Shown instead of the list (quick view of the other panel's file).
+    in property <bool> covered;
+
+    property <bool> attributes: root.show-attributes && self.width > 520px;
+    property <length> row-height: Metrics.row;
+
+    function reveal() {
+        if (!state.brief) {
+            let y = cursor * row-height;
+            if (y < -list.content-y) {
+                list.content-y = -y;
+            } else if (y + row-height > -list.content-y + list.visible-height) {
+                list.content-y = -(y + row-height - list.visible-height);
+            }
+        } else if (brief-view.per-column > 0) {
+            let x = floor(cursor / brief-view.per-column) * brief-view.column;
+            if (x < -brief-view.content-x) {
+                brief-view.content-x = -x;
+            } else if (x + brief-view.column > -brief-view.content-x + brief-view.visible-width) {
+                brief-view.content-x = min(0px, -(x + brief-view.column - brief-view.visible-width));
+            }
+            // Nothing empty after the last column.
+            brief-view.content-x = min(0px, max(brief-view.content-x, brief-view.visible-width - brief-view.content-width));
+        }
+    }
+    property <int> generation: state.generation;
+    changed cursor => { reveal(); }
+    changed generation => { reveal(); }
+
+    VerticalLayout {
+        // Tabs, only if the user has opened any.
+        if root.tabs.length > 0: HorizontalLayout {
+            height: 32px;
+            padding-top: 2px;
+            padding-left: 6px;
+            spacing: 2px;
+            alignment: start;
+            for t[i] in root.tabs: TabHeader {
+                info: t;
+                active: i == root.state.active-tab;
+                clicked => { Panels.tab(root.side, i); }
+                close => { Panels.close-tab(root.side, i); }
+                menu(x, y) => { Panels.tab-menu(root.side, i, x, y); }
+            }
+            ToolButton {
+                icon: Icons.add;
+                icon-size: 12px;
+                height: 28px;
+                tip: @tr("New tab");
+                clicked => { Panels.command(root.side, "NewTab"); }
+            }
+        }
+
+        Rectangle {
+            background: Theme.card;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: root.state.active ? Theme.control-border : Theme.card-border;
+            clip: true;
+
+            VerticalLayout {
+                padding: 1px;
+
+                // Address bar
+                HorizontalLayout {
+                    padding: 4px;
+                    padding-bottom: 2px;
+                    spacing: 1px;
+                    ToolButton {
+                        icon: Icons.back;
+                        icon-size: 14px;
+                        enabled: root.state.can-back;
+                        tip: @tr("Back") + " (Alt+←)";
+                        clicked => { Panels.command(root.side, "ViewHistoryPrev"); }
+                    }
+                    ToolButton {
+                        icon: Icons.forward;
+                        icon-size: 14px;
+                        enabled: root.state.can-forward;
+                        tip: @tr("Forward") + " (Alt+→)";
+                        clicked => { Panels.command(root.side, "ViewHistoryNext"); }
+                    }
+                    ToolButton {
+                        icon: Icons.up;
+                        icon-size: 14px;
+                        tip: @tr("Parent directory") + " (Ctrl+PgUp)";
+                        clicked => { Panels.command(root.side, "ChangeDirToParent"); }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 32px;
+                        if Panels.editing != root.side: Rectangle {
+                            border-radius: 4px;
+                            border-width: 1px;
+                            border-color: Theme.control-border;
+                            background: Theme.control;
+                            clip: true;
+                            TouchArea {
+                                clicked => {
+                                    Panels.activate(root.side);
+                                    Panels.editing = root.side;
+                                }
+                            }
+                            crumbs := HorizontalLayout {
+                                // The end of a long path is more important.
+                                x: min(0px, parent.width - self.preferred-width - 4px);
+                                width: max(parent.width, self.preferred-width);
+                                padding: 3px;
+                                alignment: start;
+                                for c[i] in root.state.crumbs: Crumb {
+                                    text: c;
+                                    last: i == root.state.crumbs.length - 1;
+                                    clicked => { Panels.crumb(root.side, i); }
+                                }
+                            }
+                        }
+                        // The field has edges that are not a part of its text.
+                        if Panels.editing == root.side: TouchArea {
+                            mouse-cursor: text;
+                            clicked => { path-edit.focus(); }
+                            path-edit := LineEdit {
+                                // Outside of a layout it would take its smallest width.
+                                width: 100%;
+                                height: 100%;
+                                text: root.state.path;
+                                font-size: Theme.font-size;
+                                init => {
+                                    self.focus();
+                                    self.select-all();
+                                }
+                                accepted(t) => {
+                                    Panels.editing = -1;
+                                    Panels.focus-list();
+                                    Panels.path-entered(root.side, t);
+                                }
+                                key-pressed(e) => {
+                                    if (e.text == Key.Escape || e.text == Key.Tab) {
+                                        Panels.editing = -1;
+                                        Panels.focus-list();
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                            }
+                        }
+                    }
+                    ToolButton {
+                        icon: Icons.copy;
+                        tip: @tr("Copy the path");
+                        clicked => { Panels.command(root.side, "CopyPathToClip"); }
+                    }
+                    ToolButton {
+                        icon: Icons.star;
+                        tip: @tr("Directory hotlist") + " (Ctrl+D)";
+                        clicked => { Panels.command(root.side, "DirHotList"); }
+                    }
+                    ToolButton {
+                        icon: Icons.history;
+                        tip: @tr("Directory history") + " (Alt+↓)";
+                        clicked => { Panels.command(root.side, "DirHistory"); }
+                    }
+                }
+
+                // Drives
+                if root.show-drives: HorizontalLayout {
+                    height: 28px;
+                    padding-left: 6px;
+                    padding-right: 10px;
+                    padding-bottom: 2px;
+                    spacing: 2px;
+                    for d[i] in root.drives: Rectangle {
+                        horizontal-stretch: 0;
+                        border-radius: 4px;
+                        background: d.active ? Theme.selected : drive-touch.has-hover ? Theme.hover : transparent;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 5px;
+                            VerticalLayout {
+                                alignment: center;
+                                Icon {
+                                    size: 14px;
+                                    source: d.removable ? Icons.usb : Icons.drive;
+                                    tint: d.active ? Theme.text : Theme.text-secondary;
+                                }
+                            }
+                            Text {
+                                text: d.label;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                color: d.active ? Theme.text : Theme.text-secondary;
+                            }
+                        }
+                        drive-touch := TouchArea { clicked => { Panels.drive(root.side, i); } }
+                        Tooltip { text: @markdown("\{d.tip}"); }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.state.free;
+                        font-size: 12px;
+                        color: Theme.text-tertiary;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                // Column headers; above the brief view they only sort.
+                if !root.covered: HorizontalLayout {
+                    height: 28px;
+                    padding-left: 8px;
+                    padding-right: 18px;
+                    padding-top: 2px;
+                    HeaderCell {
+                        text: @tr("Name");
+                        horizontal-stretch: 1;
+                        sorted: root.state.sort-key == 0;
+                        desc: root.state.sort-desc;
+                        clicked => { Panels.sort(root.side, 0); }
+                    }
+                    HeaderCell {
+                        text: @tr("Ext");
+                        width: Metrics.ext;
+                        sorted: root.state.sort-key == 1;
+                        desc: root.state.sort-desc;
+                        clicked => { Panels.sort(root.side, 1); }
+                    }
+                    HeaderCell {
+                        text: @tr("Size");
+                        width: Metrics.size;
+                        align: right;
+                        sorted: root.state.sort-key == 2;
+                        desc: root.state.sort-desc;
+                        clicked => { Panels.sort(root.side, 2); }
+                    }
+                    HeaderCell {
+                        text: @tr("Date");
+                        width: Metrics.date;
+                        sorted: root.state.sort-key == 3;
+                        desc: root.state.sort-desc;
+                        clicked => { Panels.sort(root.side, 3); }
+                    }
+                    if root.attributes: HeaderCell {
+                        text: @tr("Attributes");
+                        width: Metrics.attr;
+                        sorted: root.state.sort-key == 4;
+                        desc: root.state.sort-desc;
+                        clicked => { Panels.sort(root.side, 4); }
+                    }
+                }
+                Rectangle { height: 1px; background: Theme.divider; }
+
+                // Files
+                area := Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+
+                    // Clicks and drops below the last file.
+                    background-drop := DropArea {
+                        can-drop(e) => { return e.proposed-action; }
+                        dropped(e) => {
+                            return Panels.drop(root.side, -1, e.data, e.proposed-action == DragAction.move)
+                                ? e.proposed-action : DragAction.none;
+                        }
+                        TouchArea {
+                            clicked => {
+                                Panels.activate(root.side);
+                                Panels.focus-list();
+                            }
+                            pointer-event(e) => {
+                                if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
+                                    Panels.context(root.side, -1,
+                                        self.absolute-position.x + self.mouse-x,
+                                        self.absolute-position.y + self.mouse-y);
+                                }
+                            }
+                        }
+                    }
+
+                    list := ListView {
+                        visible: !root.state.brief && !root.covered;
+                        property <length> last-height: 0px;
+                        changed visible-height => {
+                            // The cursor must not get lost when the list becomes lower.
+                            let bottom = (root.cursor + 1) * root.row-height + self.content-y;
+                            if (bottom > self.visible-height && bottom < self.last-height + 1px) {
+                                root.reveal();
+                            }
+                            self.last-height = self.visible-height;
+                            Panels.page-size(root.side, max(1, floor(self.visible-height / root.row-height)));
+                        }
+                        init => {
+                            self.last-height = self.visible-height;
+                            Panels.page-size(root.side, max(1, floor(self.visible-height / root.row-height)));
+                        }
+                        for row[i] in root.state.brief ? [] : root.rows: Rectangle {
+                            height: root.row-height;
+                            opacity: row.hidden ? 0.6 : 1;
+                            RowBack {
+                                x: 4px;
+                                width: parent.width - 18px;
+                                current: i == root.cursor;
+                                active: root.state.active;
+                                selected: row.selected;
+                                hover: touch.has-hover;
+                            }
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 18px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Image {
+                                        width: 18px;
+                                        height: 18px;
+                                        source: Icons.file[row.icon];
+                                        image-fit: contain;
+                                    }
+                                }
+                                Rectangle { width: 7px; }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: row.name;
+                                    font-size: Theme.font-size;
+                                    color: row.selected ? Theme.accent-text : Theme.text;
+                                    font-weight: row.selected ? 600 : 400;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    width: Metrics.ext;
+                                    text: row.ext;
+                                    font-size: Theme.font-size;
+                                    color: Theme.text-secondary;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    width: Metrics.size;
+                                    text: row.size;
+                                    font-size: Theme.font-size;
+                                    color: Theme.text-secondary;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: right;
+                                }
+                                Rectangle { width: 6px; }
+                                Text {
+                                    width: Metrics.date - 6px;
+                                    text: row.date;
+                                    font-size: Theme.font-size;
+                                    color: Theme.text-secondary;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                if root.attributes: Text {
+                                    width: Metrics.attr;
+                                    text: row.attr;
+                                    font-size: Theme.font-size - 1px;
+                                    font-family: Theme.mono;
+                                    color: Theme.text-tertiary;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            drop := DropArea {
+                                // Only directories (icons 0..2) take files themselves.
+                                can-drop(e) => { return e.proposed-action; }
+                                dropped(e) => {
+                                    return Panels.drop(root.side, row.icon <= 2 ? i : -1, e.data,
+                                        e.proposed-action == DragAction.move) ? e.proposed-action : DragAction.none;
+                                }
+                                if drop.has-drag && row.icon <= 2: Rectangle {
+                                    x: 4px;
+                                    width: parent.width - 18px;
+                                    border-radius: 4px;
+                                    border-width: 2px;
+                                    border-color: Theme.accent;
+                                }
+                                DragArea {
+                                    enabled: row.icon != 0;
+                                    allow-copy: true;
+                                    allow-move: true;
+                                    data: Panels.drag-data(root.side, i);
+                                    touch := TouchArea {
+                                        pointer-event(e) => {
+                                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                                Panels.click(root.side, i, e.modifiers.control, e.modifiers.shift);
+                                            } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
+                                                Panels.context(root.side, i,
+                                                    self.absolute-position.x + self.mouse-x,
+                                                    self.absolute-position.y + self.mouse-y);
+                                            }
+                                        }
+                                        double-clicked => { Panels.open(root.side, i); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Measures the names, as bold as the selected ones are.
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: 0px;
+                        height: 0px;
+                        visible: false;
+                        measure := VerticalLayout {
+                            for name in root.state.brief ? root.widest : []: Text {
+                                text: name;
+                                font-size: Theme.font-size;
+                                font-weight: 600;
+                            }
+                        }
+                    }
+
+                    brief-view := ScrollView {
+                        visible: root.state.brief && !root.covered;
+                        // The icon and the margins of a row take 45px.
+                        property <length> column: max(90px, min(self.visible-width, ceil((measure.preferred-width + 47px) / 1px) * 1px));
+                        property <int> per-column: max(1, floor((self.visible-height - 16px) / root.row-height));
+                        content-width: max(self.visible-width, root.brief.length * self.column);
+                        content-height: self.visible-height;
+                        vertical-scrollbar-policy: always-off;
+                        changed column => { if (root.state.brief) { root.reveal(); } }
+                        changed per-column => {
+                            if (root.state.brief) { root.reveal(); }
+                            Panels.column-size(root.side, self.per-column);
+                        }
+                        init => { Panels.column-size(root.side, self.per-column); }
+                        for col[c] in root.state.brief ? root.brief : []: Rectangle {
+                            x: c * brief-view.column;
+                            y: 0px;
+                            width: brief-view.column;
+                            height: brief-view.per-column * root.row-height;
+                            property <bool> shown: self.x + self.width >= -brief-view.content-x
+                                && self.x <= -brief-view.content-x + brief-view.visible-width;
+                            if self.shown: VerticalLayout {
+                                alignment: start;
+                                for row[r] in col.rows: Rectangle {
+                                    height: root.row-height;
+                                    opacity: row.hidden ? 0.6 : 1;
+                                    RowBack {
+                                        x: 4px;
+                                        width: parent.width - 6px;
+                                        current: col.first + r == root.cursor;
+                                        active: root.state.active;
+                                        selected: row.selected;
+                                        hover: cell.has-hover;
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 8px;
+                                        spacing: 7px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Image { width: 18px; height: 18px; source: Icons.file[row.icon]; }
+                                        }
+                                        Text {
+                                            text: row.ext == "" ? row.name : row.name + "." + row.ext;
+                                            font-size: Theme.font-size;
+                                            color: row.selected ? Theme.accent-text : Theme.text;
+                                            font-weight: row.selected ? 600 : 400;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    cell := TouchArea {
+                                        pointer-event(e) => {
+                                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                                Panels.click(root.side, col.first + r, e.modifiers.control, e.modifiers.shift);
+                                            } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
+                                                Panels.context(root.side, col.first + r,
+                                                    self.absolute-position.x + self.mouse-x,
+                                                    self.absolute-position.y + self.mouse-y);
+                                            }
+                                        }
+                                        double-clicked => { Panels.open(root.side, col.first + r); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if background-drop.has-drag: Rectangle {
+                        border-radius: 6px;
+                        border-width: 2px;
+                        border-color: Theme.accent;
+                    }
+                    if root.state.empty != "" && !root.covered: Text {
+                        text: root.state.empty;
+                        color: Theme.text-tertiary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    if root.state.loading: Rectangle {
+                        x: parent.width - 40px;
+                        y: 8px;
+                        width: 20px;
+                        height: 20px;
+                        Spinner { indeterminate: true; width: 20px; height: 20px; }
+                    }
+                    if root.state.search != "": Rectangle {
+                        x: 10px;
+                        y: parent.height - self.height - 10px;
+                        width: min(parent.width - 20px, search-text.preferred-width + 48px);
+                        height: 32px;
+                        border-radius: 6px;
+                        background: Theme.flyout;
+                        border-width: 1px;
+                        border-color: Theme.flyout-border;
+                        drop-shadow-blur: 8px;
+                        drop-shadow-color: Theme.shadow;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 12px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                alignment: center;
+                                Icon { size: 14px; source: Icons.search; }
+                            }
+                            search-text := Text {
+                                text: root.state.search;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    @children
+                }
+
+                if root.state.filter-open: HorizontalLayout {
+                    padding: 4px;
+                    spacing: 4px;
+                    VerticalLayout {
+                        alignment: center;
+                        padding-left: 6px;
+                        Icon { source: Icons.filter; tint: Theme.accent; }
+                    }
+                    LineEdit {
+                        placeholder-text: @tr("Filter: part of a name or masks like *.txt;*.md");
+                        text: root.state.filter;
+                        init => {
+                            Panels.editing = -1;
+                            self.focus();
+                        }
+                        changed has-focus => { if (self.has-focus) { Panels.editing = -1; } }
+                        edited(t) => { Panels.filter-changed(root.side, t); }
+                        accepted => { Panels.focus-list(); }
+                        key-pressed(e) => {
+                            if (e.text == Key.Escape) {
+                                Panels.command(root.side, "QuickFilter");
+                                return accept;
+                            }
+                            if (e.text == Key.DownArrow || e.text == Key.UpArrow) {
+                                Panels.focus-list();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                    ToolButton {
+                        icon: Icons.close;
+                        icon-size: 12px;
+                        clicked => { Panels.command(root.side, "QuickFilter"); }
+                    }
+                }
+
+                // Status
+                Rectangle { height: 1px; background: Theme.divider; }
+                HorizontalLayout {
+                    height: 26px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    Text {
+                        text: root.state.status;
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+}

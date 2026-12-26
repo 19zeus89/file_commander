@@ -1,0 +1,913 @@
+//! Commands of the console version.
+
+use crate::app::{App, Page};
+use crate::dialog::Dialog;
+use crate::find::Find;
+use crate::menu::{self, COMMANDS, MORE_KEYS, TOOLS};
+use commander_core::archive::{self, PackOptions, PACK_FORMATS};
+use commander_core::checksum::Algo;
+use commander_core::config::{Bookmark, SizeFormat, ViewMode};
+use commander_core::ops::{self, AttrChange, DeleteMode, Exists, Job, Op};
+use commander_core::sort::SortKey;
+use commander_core::{format, i18n, rename, tr, vfs, Entry, Location};
+use std::path::{Path, PathBuf, MAIN_SEPARATOR};
+
+const EXISTS: [(&str, Exists); 5] = [
+    ("Ask", Exists::Ask),
+    ("Overwrite", Exists::Overwrite),
+    ("Skip", Exists::Skip),
+    ("Overwrite older", Exists::OverwriteOlder),
+    ("Rename", Exists::AutoRename),
+];
+
+fn exists_options() -> Vec<String> {
+    EXISTS.iter().map(|e| tr(e.0)).collect()
+}
+
+fn what(list: &[Entry]) -> String {
+    match list {
+        [one] => one.name.clone(),
+        _ => format!("{}: {}", tr("Items"), list.len()),
+    }
+}
+
+fn paths(list: &[Entry]) -> Vec<PathBuf> {
+    list.iter().map(|e| e.path.clone()).collect()
+}
+
+fn inner(list: &[Entry]) -> Vec<String> {
+    list.iter().map(|e| e.path.to_string_lossy().replace('\\', "/")).collect()
+}
+
+impl App {
+    pub fn command(&mut self, name: &str) {
+        let side = self.active;
+        self.search = None;
+        match name {
+            "Help" => self.help(),
+            "Tools" => self.tools(),
+            "View" => {
+                let Some(e) = self.current().cloned() else { return };
+                if e.is_dir() {
+                    self.command(if e.is_parent() { "Parent" } else { "Space" });
+                } else if self.tab(side).location.is_archive() {
+                    self.unpack_temporarily(e.path, |app, p| app.view(&p));
+                } else {
+                    self.view(&e.path);
+                }
+            }
+            "Edit" => {
+                let Some(e) = self.current().filter(|e| !e.is_dir()).cloned() else { return };
+                if self.outside_archives() {
+                    self.edit(&e.path);
+                }
+            }
+            "EditNew" => self.new_file(),
+            "Copy" => self.copy_dialog(false, false),
+            "CopySamePanel" => self.copy_dialog(false, true),
+            "Move" => self.copy_dialog(true, false),
+            "Rename" => self.rename_dialog(),
+            "MakeDir" => self.make_dir(),
+            "Delete" => self.delete_dialog(false, false),
+            "DeleteOther" => self.delete_dialog(true, false),
+            "Wipe" => self.delete_dialog(false, true),
+            "Properties" => self.properties(),
+            "Menu" => self.open_menu(),
+            "Quit" => self.quit(),
+
+            "SelectGroup" | "UnselectGroup" => {
+                let on = name == "SelectGroup";
+                Dialog::new(tr(if on { "Select a group" } else { "Unselect a group" }))
+                    .text(&tr("Masks separated by ; and exceptions after |"), "*")
+                    .buttons(&["OK", "Cancel"])
+                    .accept(self, move |app, r| app.tab_mut(side).select_mask(&r.text(0), on));
+            }
+            "Invert" => self.tab_mut(side).invert(),
+            "SelectAll" => self.tab_mut(side).select_all(true),
+            "CompareDirs" => {
+                let [l, r] = &mut self.panels;
+                l.tab_mut().compare_with(r.tab());
+                r.tab_mut().compare_with(l.tab());
+            }
+
+            "Pack" => self.pack_dialog(),
+            "Extract" => self.extract_dialog(),
+            "TestArchive" => {
+                let files = match &self.tab(side).location {
+                    Location::Archive { file, .. } => vec![file.clone()],
+                    _ => self.archives(),
+                };
+                if files.is_empty() {
+                    return self.info(
+                        &tr("Test archives"),
+                        tr("There are no archives among the selected files."),
+                    );
+                }
+                self.start_job(Job::TestArchives(files));
+            }
+            "Checksum" => self.checksum_dialog(),
+            "Verify" => {
+                let file = self.current().map(|e| e.path.clone());
+                match file.filter(|p| Algo::from_path(p).is_some()) {
+                    Some(p) if self.outside_archives() => self.start_job(Job::VerifyChecksum(p)),
+                    Some(_) => {}
+                    None => self.info(
+                        &tr("Verify checksums"),
+                        tr("Put the cursor on a checksum file: sfv, md5, sha1, sha256 or sha512."),
+                    ),
+                }
+            }
+            "Split" => self.split_dialog(),
+            "Combine" => self.combine_dialog(),
+            "Space" => self.space(),
+            "AllSizes" => {
+                let dirs: Vec<PathBuf> = self
+                    .tab(side)
+                    .entries
+                    .iter()
+                    .filter(|e| e.is_dir() && !e.is_parent())
+                    .map(|e| e.path.clone())
+                    .collect();
+                if !dirs.is_empty() && self.outside_archives() {
+                    self.start_job(Job::DirSizes(dirs));
+                }
+            }
+
+            "Find" => {
+                let dir = self.work_dir();
+                Find::ask(self, &dir);
+            }
+            "Hotlist" => self.hotlist(0),
+            "DirHistory" => {
+                let list = self.cfg.dir_history.clone();
+                self.pick(&tr("Directory history"), list, |p| p.display().to_string(), |app, p| {
+                    app.go(app.active, vfs::locate(&p), None)
+                });
+            }
+            "CommandHistory" => {
+                let list = self.cfg.command_history.clone();
+                self.pick(&tr("Command history"), list, |c| c.clone(), |app, c| {
+                    app.command = crate::dialog::Line::new(&c);
+                    app.command.fresh = false;
+                });
+            }
+            "Filter" => {
+                let old = self.tab(side).filter.clone();
+                Dialog::new(tr("Quick filter"))
+                    .text(&tr("Filter: part of a name or masks like *.txt;*.md"), &old)
+                    .buttons(&["OK", "Show all", "Cancel"])
+                    .show(self, move |app, r| {
+                        let text = match r.button {
+                            0 => r.text(0),
+                            1 => String::new(),
+                            _ => return,
+                        };
+                        let set = app.cfg.settings.clone();
+                        app.tab_mut(side).filter = text;
+                        app.tab_mut(side).arrange(&set);
+                    });
+            }
+            "QuickSearch" => self.search = Some(String::new()),
+            "QuickView" => self.quick = !self.quick,
+            "Swap" => {
+                self.panels.swap(0, 1);
+                self.free.swap(0, 1);
+                self.top.swap(0, 1);
+                self.refresh(0);
+                self.refresh(1);
+            }
+            "SameDir" => {
+                let here = self.tab(side).location.clone();
+                self.go(1 - side, here, None);
+            }
+            "ShowOther" => {
+                let t = self.tab(side);
+                let to = match t.current() {
+                    Some(e) if e.is_dir() && !e.is_parent() && !t.location.is_archive() => {
+                        Location::Local(e.path.clone())
+                    }
+                    _ => t.location.clone(),
+                };
+                self.go(1 - side, to, None);
+            }
+            "Refresh" => {
+                self.load_drives();
+                self.refresh(0);
+                self.refresh(1);
+            }
+            "Screen" => self.look_at_output(),
+            "NameToLine" => {
+                let name = self.current().filter(|e| !e.is_parent()).map(|e| e.name.clone());
+                if let Some(name) = name {
+                    self.add_to_line(&name);
+                }
+            }
+            "PathToLine" => {
+                let dir = self.work_dir().display().to_string();
+                self.add_to_line(&dir);
+            }
+
+            "LeftDrives" => self.drives_dialog(0),
+            "RightDrives" => self.drives_dialog(1),
+            "Back" | "Forward" => {
+                let step = if name == "Back" { -1 } else { 1 };
+                if let Some(load) = self.tab_mut(side).travel(step) {
+                    self.load(load);
+                }
+            }
+            "Parent" => self.go_parent(side),
+            "Enter" => {
+                let Some(e) = self.current().cloned() else { return };
+                if self.tab(side).location.is_archive() {
+                    return;
+                }
+                if e.is_parent() {
+                    self.go_parent(side);
+                } else if e.is_dir() {
+                    self.go(side, Location::Local(e.path), None);
+                } else if archive::can_open(&e.path) {
+                    self.go(side, Location::Archive { file: e.path, inner: String::new() }, None);
+                }
+            }
+            "Root" => {
+                if let Some(root) = self.work_dir().ancestors().last() {
+                    self.go(side, Location::Local(root.to_path_buf()), None);
+                }
+            }
+            "Home" => self.go_typed(side, "~"),
+
+            "NewTab" => {
+                let here = self.tab(side).location.clone();
+                self.panels[side].open_tab(here);
+                self.show_tab(side);
+            }
+            "CloseTab" => {
+                let i = self.panels[side].active;
+                self.panels[side].close_tab(i);
+                self.show_tab(side);
+            }
+            "NextTab" | "PrevTab" => {
+                self.panels[side].next_tab(if name == "NextTab" { 1 } else { -1 });
+                self.show_tab(side);
+            }
+
+            "Mode" => {
+                let v = &mut self.panels[side].view;
+                *v = if *v == ViewMode::Brief { ViewMode::Columns } else { ViewMode::Brief };
+            }
+            "SortName" => self.sort(side, SortKey::Name),
+            "SortExt" => self.sort(side, SortKey::Ext),
+            "SortSize" => self.sort(side, SortKey::Size),
+            "SortDate" => self.sort(side, SortKey::Date),
+            "Hidden" => {
+                self.cfg.settings.show_hidden = !self.cfg.settings.show_hidden;
+                self.rearrange();
+            }
+            "Flat" => {
+                let load = self.tab_mut(side).toggle_flat();
+                self.load(load);
+            }
+            "Options" => self.options(),
+            "About" => self.info(
+                "Commander",
+                format!(
+                    "{} {}\n\n{}",
+                    tr("Version"),
+                    env!("CARGO_PKG_VERSION"),
+                    tr("A two-panel file manager in Rust, modelled after Double Commander.")
+                ),
+            ),
+            _ => {}
+        }
+    }
+
+    pub fn rearrange(&mut self) {
+        let set = self.cfg.settings.clone();
+        for p in &mut self.panels {
+            for t in &mut p.tabs {
+                t.arrange(&set);
+            }
+        }
+    }
+
+    fn nothing_selected(&mut self) {
+        self.info("Commander", tr("No files are selected"));
+    }
+
+    /// Says so and returns false when the panel shows an archive.
+    fn outside_archives(&mut self) -> bool {
+        let ok = !self.tab(self.active).location.is_archive();
+        if !ok {
+            self.info(&tr("Not supported"), tr("This does not work inside an archive."));
+        }
+        ok
+    }
+
+    fn add_to_line(&mut self, text: &str) {
+        self.command.fresh = false;
+        let quoted = if text.contains(' ') { format!("\"{text}\" ") } else { format!("{text} ") };
+        self.command.insert(&quoted);
+    }
+
+    /// A list to choose from.
+    fn pick<T: Clone + 'static>(
+        &mut self,
+        title: &str,
+        list: Vec<T>,
+        label: impl Fn(&T) -> String,
+        done: impl FnOnce(&mut App, T) + 'static,
+    ) {
+        if list.is_empty() {
+            return self.info(title, tr("The list is empty"));
+        }
+        let items = list.iter().map(label).collect();
+        Dialog::new(title).list(items, 0).buttons(&["Open", "Cancel"]).accept(self, move |app, r| {
+            done(app, list[r.index(0)].clone())
+        });
+    }
+
+    fn help(&mut self) {
+        let line = |keys: &str, title: &str| format!("{keys:<24}{}", tr(title));
+        let mut text: Vec<String> = MORE_KEYS.iter().map(|(k, t)| line(k, t)).collect();
+        text.push(String::new());
+        text.extend(
+            COMMANDS.iter().filter(|c| !c.keys.is_empty()).map(|c| line(&c.keys.join(", "), c.title)),
+        );
+        self.info(&tr("Keyboard shortcuts"), text.join("\n"));
+    }
+
+    fn tools(&mut self) {
+        let names: Vec<&'static str> = TOOLS.iter().copied().filter(|n| *n != "-").collect();
+        self.pick(
+            &tr("Tools"),
+            names,
+            |n| menu::find(n).map(|c| tr(c.title)).unwrap_or_default(),
+            |app, n| app.command(n),
+        );
+    }
+
+    pub fn drives_dialog(&mut self, side: usize) {
+        let list = self.drives.clone();
+        let label = |d: &commander_core::drives::Drive| match d.total {
+            0 => format!("{:<6} {}", d.label, d.path.display()),
+            t => format!(
+                "{:<6} {:<20} {} / {}",
+                d.label,
+                d.volume,
+                format::human(d.free),
+                format::human(t)
+            ),
+        };
+        self.pick(&tr("Drives"), list, label, move |app, d| {
+            app.active = side;
+            // Return to the last directory used on the drive.
+            let here = app.work_dir().starts_with(&d.path);
+            let last = app.cfg.dir_history.iter().find(|p| p.starts_with(&d.path)).cloned();
+            let to = last.filter(|_| !here).unwrap_or(d.path);
+            app.go(side, Location::Local(to), None);
+        });
+        // The current drive is chosen from the beginning.
+        let here = self.tab(side).location.work_dir();
+        let at = self.drives.iter().position(|d| here.starts_with(&d.path));
+        let Some(d) = self.dialogs.back_mut() else { return };
+        d.letters = true;
+        if let (Some(at), Some((_, crate::dialog::Control::List { at: a, .. }))) =
+            (at, d.fields.first_mut())
+        {
+            *a = at;
+        }
+    }
+
+    fn hotlist(&mut self, at: usize) {
+        let items: Vec<String> =
+            self.cfg.hotlist.iter().map(|b| format!("{}   {}", b.title, b.path.display())).collect();
+        let mut names = vec!["Open", "Remove", "Add the current folder", "Cancel"];
+        if items.is_empty() {
+            names.drain(..2);
+        }
+        let empty = items.is_empty();
+        let d = Dialog::new(tr("Directory hotlist"));
+        let d = if empty { d.message(tr("The list is empty")) } else { d.list(items, at) };
+        d.buttons(&names).show(self, move |app, r| {
+            let button = r.button + if empty { 2 } else { 0 };
+            match button {
+                0 => {
+                    let path = app.cfg.hotlist[r.index(0)].path.clone();
+                    app.go(app.active, vfs::locate(&path), None);
+                }
+                1 => {
+                    let i = r.index(0);
+                    app.cfg.hotlist.remove(i);
+                    app.hotlist(i.saturating_sub(1));
+                }
+                2 => {
+                    let path = app.work_dir();
+                    let title = app.tab(app.active).location.title();
+                    Dialog::new(tr("Directory hotlist"))
+                        .text(&tr("Name"), &title)
+                        .text(&tr("Folder"), &path.display().to_string())
+                        .buttons(&["Add", "Cancel"])
+                        .accept(app, |app, r| {
+                            let mark = Bookmark { title: r.text(0), path: r.text(1).into() };
+                            app.cfg.hotlist.push(mark);
+                        });
+                }
+                _ => {}
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ Files
+
+    fn copy_dialog(&mut self, moving: bool, same: bool) {
+        let side = self.active;
+        let targets = self.targets();
+        if targets.is_empty() {
+            return self.nothing_selected();
+        }
+        let from = self.tab(side).location.clone();
+        let to = self.tab(if same { side } else { 1 - side }).location.clone();
+        if let Location::Archive { file, inner: prefix } = to {
+            if !self.outside_archives() {
+                return;
+            }
+            if !archive::is_editable(&file) {
+                return self.info(
+                    &tr("Not supported"),
+                    tr("Files can be added only to existing zip archives."),
+                );
+            }
+            return Dialog::new(tr(if moving { "Move to the archive" } else { "Add to the archive" }))
+                .message(format!("{}\n→ {}", what(&targets), file.display()))
+                .buttons(&["OK", "Cancel"])
+                .accept(self, move |app, _| {
+                    app.start_job(Job::Pack {
+                        sources: paths(&targets),
+                        target: file,
+                        prefix,
+                        options: PackOptions::default(),
+                        moving,
+                    });
+                });
+        }
+        if moving && !self.outside_archives() {
+            return;
+        }
+        let mut text = to.work_dir().display().to_string();
+        if !text.ends_with(['/', '\\']) {
+            text.push(MAIN_SEPARATOR);
+        }
+        if same && targets.len() == 1 {
+            text += &targets[0].name;
+        }
+        let base = from.work_dir();
+        Dialog::new(tr(if moving { "Move" } else { "Copy" }))
+            .message(what(&targets))
+            .text(&tr("To"), &text)
+            .choice(&tr("If the file exists"), exists_options(), 0)
+            .buttons(&[if moving { "Move" } else { "Copy" }, "Cancel"])
+            .accept(self, move |app, r| {
+                if r.text(0).trim().is_empty() {
+                    return;
+                }
+                let (dest, rename) = ops::parse_target(&base, &r.text(0), targets.len());
+                let exists = EXISTS[r.index(1)].1;
+                app.start_job(match from {
+                    Location::Archive { file, inner: base } => Job::Extract {
+                        file,
+                        base,
+                        picks: inner(&targets),
+                        dest: rename.map_or(dest.clone(), |n| dest.join(n)),
+                        exists,
+                    },
+                    _ => Job::Copy { sources: paths(&targets), dest, rename, exists, moving },
+                });
+            });
+    }
+
+    fn rename_dialog(&mut self) {
+        let side = self.active;
+        let Some(e) = self.current().filter(|e| !e.is_parent()).cloned() else { return };
+        if !self.outside_archives() {
+            return;
+        }
+        Dialog::new(tr("Rename"))
+            .text(&tr("New name"), &e.name)
+            .buttons(&["Rename", "Cancel"])
+            .accept(self, move |app, r| {
+                let name = r.text(0).trim().to_string();
+                if name.is_empty() || name == e.name {
+                    return;
+                }
+                let to = e.path.parent().unwrap_or(Path::new("")).join(&name);
+                match rename::rename_new(&e.path, &to) {
+                    Ok(()) => {
+                        app.refresh_on(side, name);
+                        app.refresh(1 - side);
+                    }
+                    Err(err) => app.io_error(&e.path, &err),
+                }
+            });
+    }
+
+    fn make_dir(&mut self) {
+        if !self.outside_archives() {
+            return;
+        }
+        let side = self.active;
+        let base = self.work_dir();
+        Dialog::new(tr("New folder"))
+            .text(&tr("Name"), "")
+            .buttons(&["Create", "Cancel"])
+            .accept(self, move |app, r| {
+                if r.text(0).trim().is_empty() {
+                    return;
+                }
+                let path = vfs::resolve_input(&base, &r.text(0));
+                if std::fs::symlink_metadata(&path).is_ok() {
+                    let text = tr("A file or folder with this name already exists");
+                    return app.error(format!("{}\n{text}", path.display()));
+                }
+                match std::fs::create_dir_all(&path) {
+                    Ok(()) => {
+                        let first = path.strip_prefix(&base).ok().and_then(|p| p.iter().next());
+                        match first.map(|n| n.to_string_lossy().into_owned()) {
+                            Some(name) => app.refresh_on(side, name),
+                            None => app.refresh(side),
+                        }
+                        app.refresh(1 - side);
+                    }
+                    Err(e) => app.io_error(&path, &e),
+                }
+            });
+    }
+
+    fn new_file(&mut self) {
+        if !self.outside_archives() {
+            return;
+        }
+        let base = self.work_dir();
+        Dialog::new(tr("New file"))
+            .text(&tr("Name"), "")
+            .buttons(&["Create", "Cancel"])
+            .accept(self, move |app, r| {
+                if r.text(0).trim().is_empty() {
+                    return;
+                }
+                let path = vfs::resolve_input(&base, &r.text(0));
+                if path.exists() {
+                    return app.edit(&path);
+                }
+                // The file appears when it is saved.
+                app.pages.push(Page::Edit(crate::editor::Editor::empty(&path)));
+            });
+    }
+
+    fn delete_dialog(&mut self, other: bool, wipe: bool) {
+        let targets = self.targets();
+        if targets.is_empty() {
+            return self.nothing_selected();
+        }
+        let mut list: Vec<&str> = targets.iter().take(8).map(|e| e.name.as_str()).collect();
+        if targets.len() > 8 {
+            list.push("…");
+        }
+        let mut text = list.join("\n");
+        if targets.len() > 1 {
+            text = format!("{}\n\n{text}", what(&targets));
+        }
+        let (title, job) = match self.tab(self.active).location.clone() {
+            Location::Archive { file, .. } => {
+                if !archive::is_editable(&file) {
+                    return self.info(
+                        &tr("Not supported"),
+                        tr("Files can be deleted only from zip archives."),
+                    );
+                }
+                ("Delete from the archive", Job::DeleteInArchive { file, picks: inner(&targets) })
+            }
+            _ => {
+                let set = &self.cfg.settings;
+                let (mode, title) = if wipe {
+                    (DeleteMode::Wipe, "Overwrite and delete permanently?")
+                } else if set.delete_to_trash != other {
+                    (DeleteMode::Trash, "Move to the recycle bin?")
+                } else {
+                    (DeleteMode::Permanent, "Delete permanently?")
+                };
+                let job = Job::Delete { paths: paths(&targets), mode };
+                if !set.confirm_delete && mode == DeleteMode::Trash {
+                    return self.start_job(job);
+                }
+                (title, job)
+            }
+        };
+        Dialog::new(tr(title))
+            .message(text)
+            .error(true)
+            .buttons(&["Delete", "Cancel"])
+            .accept(self, move |app, _| app.start_job(job));
+    }
+
+    fn archives(&self) -> Vec<PathBuf> {
+        self.targets()
+            .into_iter()
+            .filter(|e| !e.is_dir() && archive::can_open(&e.path))
+            .map(|e| e.path)
+            .collect()
+    }
+
+    fn pack_dialog(&mut self) {
+        let targets = self.targets();
+        if targets.is_empty() {
+            return self.nothing_selected();
+        }
+        if !self.outside_archives() {
+            return;
+        }
+        let name = match &targets[..] {
+            [one] => one.stem().to_string(),
+            _ => self.tab(self.active).location.title().trim_end_matches([':', '\\', '/']).into(),
+        };
+        let name = if name.is_empty() { "archive".to_string() } else { name };
+        let base = self.work_dir();
+        let target = self.tab(1 - self.active).location.work_dir().join(name);
+        let formats = PACK_FORMATS.iter().map(|s| s.to_string()).collect();
+        let levels = ["Store", "Fast", "Normal", "Best"].map(tr).to_vec();
+        Dialog::new(tr("Pack files"))
+            .message(what(&targets))
+            .text(&tr("Archive (the extension is added)"), &target.display().to_string())
+            .choice(&tr("Format"), formats, 0)
+            .choice(&tr("Compression"), levels, 2)
+            .password(&tr("Password (zip and 7z)"))
+            .check(&tr("Delete the files after packing"), false)
+            .buttons(&["Pack", "Cancel"])
+            .accept(self, move |app, r| {
+                let format = PACK_FORMATS[r.index(1)];
+                let mut text = r.text(0);
+                if !text.to_lowercase().ends_with(&format!(".{format}")) {
+                    text = format!("{text}.{format}");
+                }
+                let password = Some(r.text(3)).filter(|p| !p.is_empty());
+                if password.is_some() && !matches!(format, "zip" | "7z") {
+                    return app.error(tr("Only zip and 7z archives can have a password"));
+                }
+                app.start_job(Job::Pack {
+                    sources: paths(&targets),
+                    target: vfs::resolve_input(&base, &text),
+                    prefix: String::new(),
+                    options: PackOptions { level: [0, 3, 6, 9][r.index(2)], password },
+                    moving: r.checked(4),
+                });
+            });
+    }
+
+    fn extract_dialog(&mut self) {
+        // Inside an archive the usual copying does the same.
+        if self.tab(self.active).location.is_archive() {
+            return self.copy_dialog(false, false);
+        }
+        let files = self.archives();
+        if files.is_empty() {
+            return self
+                .info(&tr("Extract files"), tr("There are no archives among the selected files."));
+        }
+        let base = self.work_dir();
+        let dest = self.tab(1 - self.active).location.work_dir();
+        let many = files.len() > 1;
+        let message = match &files[..] {
+            [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            _ => format!("{}: {}", tr("Archives"), files.len()),
+        };
+        Dialog::new(tr("Extract files"))
+            .message(message)
+            .text(&tr("To"), &dest.display().to_string())
+            .choice(&tr("If the file exists"), exists_options(), 0)
+            .check(&tr("Each archive to its own folder"), many)
+            .buttons(&["Extract", "Cancel"])
+            .accept(self, move |app, r| {
+                let dest = vfs::resolve_input(&base, &r.text(0));
+                for file in files {
+                    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let stem = commander_core::entry::split_ext(&name).0;
+                    let stem = stem.strip_suffix(".tar").unwrap_or(stem);
+                    let job = Job::Extract {
+                        dest: if r.checked(2) { dest.join(stem) } else { dest.clone() },
+                        file,
+                        base: String::new(),
+                        picks: Vec::new(),
+                        exists: EXISTS[r.index(1)].1,
+                    };
+                    app.run_op(if many { Op::enqueue(job) } else { Op::spawn(job) }, None);
+                }
+            });
+    }
+
+    fn checksum_dialog(&mut self) {
+        let targets = self.targets();
+        if targets.is_empty() {
+            return self.nothing_selected();
+        }
+        if !self.outside_archives() {
+            return;
+        }
+        let base = self.work_dir();
+        let name = match &targets[..] {
+            [one] => one.name.clone(),
+            _ => self.tab(self.active).location.title().trim_end_matches([':', '\\', '/']).into(),
+        };
+        let algos = Algo::ALL.iter().map(|a| a.name().to_string()).collect();
+        Dialog::new(tr("Calculate checksums"))
+            .message(what(&targets))
+            .text(&tr("Save as (the extension is added)"), &name)
+            .choice(&tr("Algorithm"), algos, 3)
+            .buttons(&["Calculate", "Cancel"])
+            .accept(self, move |app, r| {
+                let algo = Algo::ALL[r.index(1)];
+                let path = vfs::resolve_input(&base, &r.text(0));
+                let output = PathBuf::from(format!("{}.{}", path.display(), algo.extension()));
+                app.start_job(Job::Checksum { sources: paths(&targets), algo, output });
+            });
+    }
+
+    fn split_dialog(&mut self) {
+        let Some(e) = self.current().filter(|e| !e.is_dir()).cloned() else { return };
+        if !self.outside_archives() {
+            return;
+        }
+        let dest = self.tab(1 - self.active).location.work_dir();
+        let base = self.work_dir();
+        Dialog::new(tr("Split a file"))
+            .message(format!("{}  ({})", e.name, format::human(e.size)))
+            .text(&tr("To"), &dest.display().to_string())
+            .text(&tr("Size of a part, MB"), "100")
+            .buttons(&["Split", "Cancel"])
+            .accept(self, move |app, r| {
+                let size = r.text(1).trim().replace(',', ".").parse::<f64>().unwrap_or(0.0);
+                let part = (size * 1024.0 * 1024.0) as u64;
+                if part == 0 {
+                    return app.error(tr("Wrong size of a part"));
+                }
+                let dest = vfs::resolve_input(&base, &r.text(0));
+                app.start_job(Job::Split { file: e.path, dest, part });
+            });
+    }
+
+    fn combine_dialog(&mut self) {
+        let first = self.current().filter(|e| {
+            !e.is_dir() && !e.ext().is_empty() && e.ext().chars().all(|c| c.is_ascii_digit())
+        });
+        let Some(e) = first.cloned() else {
+            return self.info(&tr("Combine files"), tr("Put the cursor on the first part: name.001."));
+        };
+        if !self.outside_archives() {
+            return;
+        }
+        let base = self.work_dir();
+        let target = self.tab(1 - self.active).location.work_dir().join(e.stem());
+        Dialog::new(tr("Combine files"))
+            .message(e.name.clone())
+            .text(&tr("To"), &target.display().to_string())
+            .buttons(&["Combine", "Cancel"])
+            .accept(self, move |app, r| {
+                let target = vfs::resolve_input(&base, &r.text(0));
+                app.start_job(Job::Combine { first: e.path, target });
+            });
+    }
+
+    fn space(&mut self) {
+        let targets = self.targets();
+        if targets.is_empty() {
+            return self.nothing_selected();
+        }
+        let show = move |app: &mut App, files: u64, bytes: u64| {
+            let text = format!(
+                "{}\n\n{}: {files}\n{}: {} {}  ({})",
+                what(&targets),
+                tr("Files"),
+                tr("Size"),
+                format::grouped(bytes),
+                tr("bytes"),
+                format::human(bytes)
+            );
+            app.info(&tr("Occupied space"), text);
+        };
+        let targets = self.targets();
+        if let Location::Archive { file, .. } = &self.tab(self.active).location {
+            if let Ok(index) = archive::index(file) {
+                let (files, bytes) = index.stats(&inner(&targets));
+                show(self, files, bytes);
+            }
+            return;
+        }
+        let op = Op::spawn(Job::DirSizes(paths(&targets)));
+        self.run_op(op, Some(Box::new(move |app, p| {
+            if !p.cancelled {
+                show(app, p.files_done, p.sizes.iter().map(|s| s.1).sum());
+            }
+        })));
+    }
+
+    fn properties(&mut self) {
+        let targets = self.targets();
+        let Some(first) = targets.first().cloned() else { return };
+        let mut info = vec![if targets.len() == 1 {
+            first.path.display().to_string()
+        } else {
+            what(&targets)
+        }];
+        if targets.len() == 1 && !first.is_dir() {
+            info.push(format!("{}: {} {}", tr("Size"), format::grouped(first.size), tr("bytes")));
+        }
+        if let Ok(to) = std::fs::read_link(&first.path) {
+            info.push(format!("→ {}", to.display()));
+        }
+        let d = Dialog::new(tr("Properties")).message(info.join("\n"));
+        if self.tab(self.active).location.is_archive() {
+            return d.buttons(&["OK"]).show(self, |_, _| {});
+        }
+        let date = format::date_seconds(first.modified);
+        let bits = attribute_bits();
+        let has_dirs = targets.iter().any(|e| e.is_dir());
+        let mut d = d.text(&tr("Modified"), &date);
+        for (label, bit) in bits {
+            d = d.check(&tr(label), first.attrs & bit != 0);
+        }
+        if has_dirs {
+            d = d.check(&tr("Including the contents of folders"), false);
+        }
+        d.buttons(&["Apply", "Cancel"]).accept(self, move |app, r| {
+            let mut change = AttrChange::default();
+            for (i, (_, bit)) in bits.iter().enumerate() {
+                let on = r.checked(i + 1);
+                if on != (first.attrs & bit != 0) {
+                    if on { change.set |= bit } else { change.clear |= bit }
+                }
+            }
+            if r.text(0) != date {
+                match format::parse_date_seconds(&r.text(0)) {
+                    Some(t) => change.modified = Some(t),
+                    None => return app.error(tr("Wrong date; use YYYY-MM-DD hh:mm:ss")),
+                }
+            }
+            change.recursive = has_dirs && r.checked(bits.len() + 1);
+            if change.set | change.clear != 0 || change.modified.is_some() {
+                app.start_job(Job::Attributes { paths: paths(&targets), change });
+            }
+        });
+    }
+
+    fn options(&mut self) {
+        let s = &self.cfg.settings;
+        let mut languages = vec![tr("Like in the system")];
+        languages.extend(i18n::LANGUAGES.iter().map(|l| l.1.to_string()));
+        let language = i18n::LANGUAGES.iter().position(|l| l.0 == s.language).map_or(0, |i| i + 1);
+        let bytes = (s.size_format == SizeFormat::Bytes) as usize;
+        Dialog::new(tr("Settings"))
+            .choice(&tr("Language"), languages, language)
+            .choice(&tr("Size format"), vec![tr("Short (1.5 M)"), tr("Bytes")], bytes)
+            .check(&tr("Show hidden files"), s.show_hidden)
+            .check(&tr("Natural sorting"), s.natural_sort)
+            .check(&tr("Case-sensitive sorting"), s.case_sensitive_sort)
+            .check(&tr("Delete to the recycle bin"), s.delete_to_trash)
+            .check(&tr("Confirm deletion"), s.confirm_delete)
+            .buttons(&["Save", "Cancel"])
+            .accept(self, |app, r| {
+                let s = &mut app.cfg.settings;
+                s.language = match r.index(0) {
+                    0 => "auto".into(),
+                    n => i18n::LANGUAGES[n - 1].0.into(),
+                };
+                s.size_format =
+                    if r.index(1) == 1 { SizeFormat::Bytes } else { SizeFormat::Human };
+                s.show_hidden = r.checked(2);
+                s.natural_sort = r.checked(3);
+                s.case_sensitive_sort = r.checked(4);
+                s.delete_to_trash = r.checked(5);
+                s.confirm_delete = r.checked(6);
+                i18n::set_language(&s.language);
+                app.rearrange();
+                app.save();
+            });
+    }
+}
+
+#[cfg(windows)]
+fn attribute_bits() -> &'static [(&'static str, u32)] {
+    &[("Read-only", 0x1), ("Hidden", 0x2), ("System", 0x4), ("Archive attribute", 0x20)]
+}
+
+#[cfg(not(windows))]
+fn attribute_bits() -> &'static [(&'static str, u32)] {
+    &[
+        ("Owner: read", 0o400),
+        ("Owner: write", 0o200),
+        ("Owner: execute", 0o100),
+        ("Group: read", 0o040),
+        ("Group: write", 0o020),
+        ("Group: execute", 0o010),
+        ("Others: read", 0o004),
+        ("Others: write", 0o002),
+        ("Others: execute", 0o001),
+    ]
+}

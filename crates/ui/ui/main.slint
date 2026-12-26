@@ -1,0 +1,519 @@
+import { ListView, LineEdit, ProgressIndicator } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Card, Icon, ToolButton, VLine } from "widgets.slint";
+import { BriefColumn, DriveInfo, FilePanel, FileRow, Panels, PanelState, TabInfo } from "panel.slint";
+import { ContentDialog, DialogState, Field } from "dialog.slint";
+import { Flyout, FlyoutState, MenuItemInfo } from "flyout.slint";
+
+export struct OpInfo {
+    title: string,
+    percent: float,
+    file-percent: float,
+    source: string,
+    target: string,
+    detail: string,
+    paused: bool,
+    waiting: bool,
+}
+
+export struct QuickView {
+    open: bool,
+    // 0: nothing to show, 1: lines, 2: image
+    kind: int,
+    title: string,
+    note: string,
+    image: image,
+}
+
+component MenuBarButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> open;
+    callback clicked;
+    callback hovered;
+    callback opened(x: length, y: length);
+    border-radius: 4px;
+    height: 32px;
+    changed open => {
+        if (self.open) { root.opened(self.absolute-position.x, self.absolute-position.y + self.height + 2px); }
+    }
+    background: open ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        Text { text: root.text; color: Theme.text; vertical-alignment: center; }
+    }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+        changed has-hover => { if (self.has-hover) { root.hovered(); } }
+    }
+}
+
+component FunctionKey inherits Rectangle {
+    in property <string> key;
+    in property <string> text;
+    callback clicked;
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    height: 32px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Theme.control-border;
+    background: touch.pressed ? Theme.pressed : touch.has-hover ? Theme.hover : Theme.control;
+    accessible-role: button;
+    accessible-label: root.key + " " + root.text;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        alignment: center;
+        spacing: 7px;
+        Text {
+            text: root.key;
+            font-size: 11px;
+            font-weight: 600;
+            color: Theme.accent;
+            vertical-alignment: center;
+        }
+        Text { text: root.text; color: Theme.text; vertical-alignment: center; overflow: elide; }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+component OpCard inherits Rectangle {
+    in property <OpInfo> info;
+    callback pause;
+    callback stop;
+    border-radius: 8px;
+    background: Theme.flyout;
+    border-width: 1px;
+    border-color: Theme.flyout-border;
+    drop-shadow-blur: 16px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: Theme.shadow;
+    VerticalLayout {
+        padding: 14px;
+        padding-top: 8px;
+        spacing: 5px;
+        HorizontalLayout {
+            spacing: 4px;
+            Text {
+                text: root.info.title;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            ToolButton {
+                icon: root.info.paused ? Icons.play : Icons.pause;
+                icon-size: 14px;
+                tip: root.info.paused ? @tr("Resume") : @tr("Pause");
+                clicked => { root.pause(); }
+            }
+            ToolButton {
+                icon: Icons.close;
+                icon-size: 12px;
+                tip: @tr("Cancel");
+                clicked => { root.stop(); }
+            }
+        }
+        Text { text: root.info.source; font-size: 12px; color: Theme.text-secondary; overflow: elide; }
+        if root.info.target != "": Text {
+            text: "→ " + root.info.target;
+            font-size: 12px;
+            color: Theme.text-secondary;
+            overflow: elide;
+        }
+        if root.info.file-percent >= 0: ProgressIndicator { progress: root.info.file-percent; }
+        ProgressIndicator {
+            progress: root.info.percent;
+            indeterminate: root.info.percent < 0;
+        }
+        Text { text: root.info.detail; font-size: 12px; color: Theme.text-tertiary; overflow: elide; }
+    }
+}
+
+component QuickPane inherits Rectangle {
+    in property <QuickView> data;
+    in property <[string]> lines;
+    VerticalLayout {
+        HorizontalLayout {
+            height: 30px;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 12px;
+            Text {
+                text: root.data.title;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: root.data.note;
+                font-size: 12px;
+                color: Theme.text-tertiary;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if root.data.kind == 1: ListView {
+                for line in root.lines: HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 16px;
+                    Text {
+                        text: line == "" ? " " : line;
+                        font-family: Theme.mono;
+                        font-size: 12px;
+                        color: Theme.text;
+                        wrap: char-wrap;
+                    }
+                }
+            }
+            if root.data.kind == 2: Image {
+                x: 8px;
+                y: 8px;
+                width: parent.width - 16px;
+                height: parent.height - 16px;
+                source: root.data.image;
+                // Small pictures are not blown up.
+                image-fit: root.data.image.width * 1px < self.width && root.data.image.height * 1px < self.height
+                    ? preserve : contain;
+            }
+            if root.data.kind == 0: Text {
+                text: @tr("Nothing to show");
+                color: Theme.text-tertiary;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    in property <string> caption: "Commander";
+    title: root.caption;
+    icon: Icons.app;
+    preferred-width: 1240px;
+    preferred-height: 780px;
+    min-width: 640px;
+    min-height: 400px;
+    background: Theme.window;
+    default-font-size: 13px;
+    default-font-family: Theme.font;
+
+    in property <PanelState> left;
+    in property <PanelState> right;
+    in property <[TabInfo]> left-tabs;
+    in property <[TabInfo]> right-tabs;
+    in property <[DriveInfo]> left-drives;
+    in property <[DriveInfo]> right-drives;
+    in property <[FileRow]> left-rows;
+    in property <[FileRow]> right-rows;
+    in property <[BriefColumn]> left-brief;
+    in property <[BriefColumn]> right-brief;
+    in property <[string]> left-widest;
+    in property <[string]> right-widest;
+    in property <int> left-cursor;
+    in property <int> right-cursor;
+
+    in property <[string]> menus;
+    in-out property <int> open-menu: -1;
+    in property <FlyoutState> flyout;
+    in property <[MenuItemInfo]> flyout-items;
+    in-out property <int> flyout-current: -1;
+    in property <DialogState> dialog;
+    in property <[Field]> dialog-fields;
+    in property <[OpInfo]> operations;
+    in property <QuickView> quick;
+    in property <[string]> quick-lines;
+    // The side covered by the quick view.
+    in property <int> quick-side: 1;
+
+    in property <string> prompt;
+    in-out property <string> command-line <=> command-edit.text;
+    in property <bool> show-command-line: true;
+    in property <bool> show-function-keys: true;
+    in property <bool> show-drives: true;
+    in property <bool> show-attributes: true;
+    in property <bool> stacked: false;
+    in property <bool> show-hidden: false;
+    in property <bool> flat: false;
+    in property <bool> brief-view: false;
+    in-out property <float> split: 0.5;
+    in property <string> toast;
+
+    callback key(string, bool, bool, bool, bool) -> bool;
+    callback command(string);
+    callback menu-opened(int, length, length);
+    callback flyout-picked(int);
+    callback flyout-closed();
+    callback flyout-removed(int);
+    callback flyout-typed(string);
+    callback flyout-sideways(int);
+    callback dialog-edited(int, string);
+    callback dialog-toggled(int, bool);
+    callback dialog-chosen(int, int);
+    callback dialog-pressed(int);
+    callback op-pause(int);
+    callback op-stop(int);
+    callback run-command(string);
+    callback command-key(string, bool) -> bool;
+    callback split-changed();
+
+    public function focus-list() { keys.focus(); }
+    public function focus-command() { command-edit.focus(); command-edit.set-selection-offsets(100000, 100000); }
+    public function edit-path(side: int) { Panels.editing = side; }
+
+    // The button itself knows where it is and reports `menu-opened`.
+    public function open-menu-at(i: int) { root.open-menu = i; }
+
+    keys := FocusScope {
+        init => { self.focus(); }
+        focus-on-click: true;
+        focus-gained => { Panels.editing = -1; }
+        key-pressed(e) => {
+            return root.key(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta)
+                ? accept : reject;
+        }
+
+        VerticalLayout {
+            // Menu bar and command bar
+            menu-row := HorizontalLayout {
+                height: 40px;
+                padding: 4px;
+                padding-left: 6px;
+                padding-right: 6px;
+                spacing: 2px;
+                for m[i] in root.menus: MenuBarButton {
+                    text: m;
+                    open: root.open-menu == i;
+                    clicked => {
+                        if (self.open) { root.flyout-closed(); } else { root.open-menu = i; }
+                    }
+                    hovered => { if (root.open-menu >= 0) { root.open-menu = i; } }
+                    opened(x, y) => { root.menu-opened(i, x, y); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                ToolButton {
+                    icon: Icons.settings;
+                    tip: @tr("Settings");
+                    clicked => { root.command("Options"); }
+                }
+            }
+            HorizontalLayout {
+                height: 40px;
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-bottom: 6px;
+                spacing: 2px;
+                ToolButton {
+                    icon: Icons.newfolder;
+                    text: @tr("New folder");
+                    tip: "F7";
+                    clicked => { root.command("MakeDir"); }
+                }
+                VerticalLayout { alignment: center; padding-left: 4px; padding-right: 4px; VLine { } }
+                ToolButton { icon: Icons.copy; tip: @tr("Copy") + " (F5)"; clicked => { root.command("Copy"); } }
+                ToolButton { icon: Icons.move; tip: @tr("Move") + " (F6)"; clicked => { root.command("Rename"); } }
+                ToolButton { icon: Icons.rename; tip: @tr("Rename") + " (F2)"; clicked => { root.command("RenameOnly"); } }
+                ToolButton { icon: Icons.delete; tip: @tr("Delete") + " (F8)"; clicked => { root.command("Delete"); } }
+                VerticalLayout { alignment: center; padding-left: 4px; padding-right: 4px; VLine { } }
+                ToolButton { icon: Icons.pack; tip: @tr("Pack files") + " (Alt+F5)"; clicked => { root.command("PackFiles"); } }
+                ToolButton { icon: Icons.extract; tip: @tr("Extract files") + " (Alt+F9)"; clicked => { root.command("ExtractFiles"); } }
+                VerticalLayout { alignment: center; padding-left: 4px; padding-right: 4px; VLine { } }
+                ToolButton { icon: Icons.search; tip: @tr("Search") + " (Alt+F7)"; clicked => { root.command("Search"); } }
+                ToolButton { icon: Icons.edit; tip: @tr("Multi-rename tool") + " (Ctrl+M)"; clicked => { root.command("MultiRename"); } }
+                ToolButton { icon: Icons.sync; tip: @tr("Synchronize directories"); clicked => { root.command("SyncDirs"); } }
+                ToolButton { icon: Icons.compare; tip: @tr("Compare by contents"); clicked => { root.command("CompareContents"); } }
+                Rectangle { horizontal-stretch: 1; }
+                ToolButton { icon: Icons.refresh; tip: @tr("Refresh") + " (Ctrl+R)"; clicked => { root.command("Refresh"); } }
+                ToolButton { icon: Icons.swap; tip: @tr("Swap panels") + " (Ctrl+U)"; clicked => { root.command("Exchange"); } }
+                ToolButton { icon: Icons.flat; checked: root.flat; tip: @tr("Flat view") + " (Ctrl+B)"; clicked => { root.command("FlatView"); } }
+                ToolButton { icon: root.show-hidden ? Icons.eye : Icons.hidden; checked: root.show-hidden; tip: @tr("Hidden files") + " (Ctrl+H)"; clicked => { root.command("ShowSysFiles"); } }
+                ToolButton { icon: Icons.quickview; checked: root.quick.open; tip: @tr("Quick view") + " (Ctrl+Q)"; clicked => { root.command("QuickView"); } }
+                VerticalLayout { alignment: center; padding-left: 4px; padding-right: 4px; VLine { } }
+                ToolButton { icon: Icons.columns; checked: !root.brief-view; tip: @tr("Columns") + " (Ctrl+F2)"; clicked => { root.command("ColumnsView"); } }
+                ToolButton { icon: Icons.brief; checked: root.brief-view; tip: @tr("Brief") + " (Ctrl+F1)"; clicked => { root.command("BriefView"); } }
+                VerticalLayout { alignment: center; padding-left: 4px; padding-right: 4px; VLine { } }
+                ToolButton { icon: Icons.terminal; tip: @tr("Terminal") + " (F9)"; clicked => { root.command("RunTerm"); } }
+            }
+
+            // Panels
+            panels := Rectangle {
+                vertical-stretch: 1;
+                property <length> gap: 8px;
+                property <length> total: root.stacked ? self.height : self.width;
+                property <length> first: max(160px, min(total - 160px - gap, (total - gap) * root.split));
+
+                left-panel := FilePanel {
+                    x: 6px;
+                    y: 0px;
+                    width: root.stacked ? parent.width - 12px : parent.first - 6px;
+                    height: root.stacked ? parent.first : parent.height;
+                    side: 0;
+                    state: root.left;
+                    tabs: root.left-tabs;
+                    drives: root.left-drives;
+                    rows: root.left-rows;
+                    brief: root.left-brief;
+                    widest: root.left-widest;
+                    cursor: root.left-cursor;
+                    show-drives: root.show-drives;
+                    show-attributes: root.show-attributes;
+                    covered: root.quick.open && root.quick-side == 0;
+                    if root.quick.open && root.quick-side == 0: QuickPane {
+                        data: root.quick;
+                        lines: root.quick-lines;
+                    }
+                }
+                right-panel := FilePanel {
+                    x: root.stacked ? 6px : parent.first + parent.gap;
+                    y: root.stacked ? parent.first + parent.gap : 0px;
+                    width: root.stacked ? parent.width - 12px : parent.width - self.x - 6px;
+                    height: root.stacked ? parent.height - self.y : parent.height;
+                    side: 1;
+                    state: root.right;
+                    tabs: root.right-tabs;
+                    drives: root.right-drives;
+                    rows: root.right-rows;
+                    brief: root.right-brief;
+                    widest: root.right-widest;
+                    cursor: root.right-cursor;
+                    show-drives: root.show-drives;
+                    show-attributes: root.show-attributes;
+                    covered: root.quick.open && root.quick-side == 1;
+                    if root.quick.open && root.quick-side == 1: QuickPane {
+                        data: root.quick;
+                        lines: root.quick-lines;
+                    }
+                }
+                Rectangle {
+                    x: root.stacked ? 0px : parent.first;
+                    y: root.stacked ? parent.first : 0px;
+                    width: root.stacked ? parent.width : parent.gap;
+                    height: root.stacked ? parent.gap : parent.height;
+                    Rectangle {
+                        width: root.stacked ? 40px : 3px;
+                        height: root.stacked ? 3px : 40px;
+                        border-radius: 1.5px;
+                        background: split-touch.pressed ? Theme.accent : Theme.text-tertiary;
+                        opacity: split-touch.has-hover || split-touch.pressed ? 1 : 0;
+                        animate opacity { duration: 120ms; }
+                    }
+                    split-touch := TouchArea {
+                        mouse-cursor: root.stacked ? row-resize : col-resize;
+                        moved => {
+                            if (self.pressed) {
+                                let pos = root.stacked ? parent.y + self.mouse-y : parent.x + self.mouse-x;
+                                root.split = max(0.1, min(0.9, pos / panels.total));
+                            }
+                        }
+                        double-clicked => { root.split = 0.5; root.split-changed(); }
+                    }
+                }
+            }
+
+            // Command line
+            if-command := HorizontalLayout {
+                visible: root.show-command-line;
+                height: root.show-command-line ? 38px : 6px;
+                padding-left: 10px;
+                padding-right: 8px;
+                padding-top: 6px;
+                spacing: 8px;
+                Text {
+                    text: root.prompt;
+                    font-family: Theme.mono;
+                    font-size: 12px;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    max-width: 460px;
+                }
+                command-edit := LineEdit {
+                    font-size: 13px;
+                    placeholder-text: @tr("Command");
+                    changed has-focus => { if (self.has-focus) { Panels.editing = -1; } }
+                    accepted(t) => { root.run-command(t); }
+                    key-pressed(e) => {
+                        return root.command-key(e.text, e.modifiers.control) ? accept : reject;
+                    }
+                }
+            }
+
+            // Function keys
+            if root.show-function-keys: HorizontalLayout {
+                padding: 6px;
+                padding-top: 6px;
+                spacing: 4px;
+                FunctionKey { key: "F3"; text: @tr("View"); clicked => { root.command("View"); } }
+                FunctionKey { key: "F4"; text: @tr("Edit"); clicked => { root.command("Edit"); } }
+                FunctionKey { key: "F5"; text: @tr("Copy"); clicked => { root.command("Copy"); } }
+                FunctionKey { key: "F6"; text: @tr("Move"); clicked => { root.command("Rename"); } }
+                FunctionKey { key: "F7"; text: @tr("New folder"); clicked => { root.command("MakeDir"); } }
+                FunctionKey { key: "F8"; text: @tr("Delete"); clicked => { root.command("Delete"); } }
+                FunctionKey { key: "F9"; text: @tr("Terminal"); clicked => { root.command("RunTerm"); } }
+                FunctionKey { key: "Alt+X"; text: @tr("Exit"); clicked => { root.command("Exit"); } }
+            }
+        }
+    }
+
+    // Running operations
+    VerticalLayout {
+        x: root.width - self.width - 16px;
+        y: root.height - self.height - 88px;
+        width: min(420px, root.width - 32px);
+        height: self.preferred-height;
+        spacing: 8px;
+        for op[i] in root.operations: OpCard {
+            info: op;
+            pause => { root.op-pause(i); }
+            stop => { root.op-stop(i); }
+        }
+    }
+
+    if root.toast != "": Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 96px;
+        width: min(parent.width - 32px, toast-text.preferred-width + 48px);
+        height: 40px;
+        border-radius: 8px;
+        background: Theme.flyout;
+        border-width: 1px;
+        border-color: Theme.flyout-border;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: Theme.shadow;
+        toast-text := Text {
+            text: root.toast;
+            color: Theme.text;
+            width: min(self.preferred-width, parent.width - 24px);
+            overflow: elide;
+        }
+    }
+
+    if root.flyout.open: Flyout {
+        // The menu bar stays alive while its menu is open.
+        top: root.open-menu >= 0 ? 40px : 0px;
+        state: root.flyout;
+        items: root.flyout-items;
+        current <=> root.flyout-current;
+        picked(i) => { root.flyout-picked(i); }
+        closed => { root.flyout-closed(); }
+        removed(i) => { root.flyout-removed(i); }
+        typed(t) => { root.flyout-typed(t); }
+        sideways(d) => { root.flyout-sideways(d); }
+    }
+
+    // Recreated for every dialog, which also resets the focus.
+    for g in root.dialog.open ? [root.dialog.generation] : []: ContentDialog {
+        width: root.width;
+        height: root.height;
+        state: root.dialog;
+        fields: root.dialog-fields;
+        edited(i, t) => { root.dialog-edited(i, t); }
+        toggled(i, on) => { root.dialog-toggled(i, on); }
+        chosen(i, n) => { root.dialog-chosen(i, n); }
+        pressed(i) => { root.dialog-pressed(i); }
+    }
+}

@@ -1,0 +1,30 @@
+//! Shared engine of the file manager: everything that does not depend on
+//! whether the program runs in a window or in a terminal.
+
+pub mod archive;
+pub mod checksum;
+pub mod clip;
+pub mod compare;
+pub mod config;
+pub mod drives;
+pub mod entry;
+pub mod format;
+pub mod fsutil;
+pub mod i18n;
+pub mod json;
+pub mod keyboard;
+pub mod lines;
+pub mod markdown;
+pub mod mask;
+pub mod ops;
+pub mod panel;
+pub mod rename;
+pub mod search;
+pub mod sort;
+pub mod vfs;
+pub mod view;
+pub mod watch;
+
+pub use entry::{Entry, Kind};
+pub use i18n::tr;
+pub use vfs::Location;

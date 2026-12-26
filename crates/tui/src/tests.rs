@@ -1,0 +1,370 @@
+//! The whole program driven by keys, drawn into memory instead of a console.
+
+use crate::app::App;
+use crate::draw::Canvas;
+use commander_core::config::ViewMode;
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::{buffer::Buffer, layout::Rect};
+use std::path::{Path, PathBuf};
+use std::sync::Once;
+use std::time::{Duration, Instant};
+
+struct Run {
+    app: App,
+    dir: tempfile::TempDir,
+}
+
+fn code(name: &str) -> KeyCode {
+    match name {
+        "Enter" => KeyCode::Enter,
+        "Esc" => KeyCode::Esc,
+        "Tab" => KeyCode::Tab,
+        "Ins" => KeyCode::Insert,
+        "Up" => KeyCode::Up,
+        "Down" => KeyCode::Down,
+        "Left" => KeyCode::Left,
+        "Right" => KeyCode::Right,
+        "Home" => KeyCode::Home,
+        "End" => KeyCode::End,
+        "PgDn" => KeyCode::PageDown,
+        "PgUp" => KeyCode::PageUp,
+        "Space" => KeyCode::Char(' '),
+        "Backspace" => KeyCode::Backspace,
+        n if n.chars().count() > 1 => KeyCode::F(n[1..].parse().expect("a function key")),
+        n => KeyCode::Char(n.chars().next().unwrap()),
+    }
+}
+
+impl Run {
+    fn new() -> Run {
+        static SETUP: Once = Once::new();
+        SETUP.call_once(|| {
+            // The settings of the user must not be touched.
+            let dir = tempfile::tempdir().unwrap().keep();
+            std::fs::write(dir.join("config.json"), r#"{"settings":{"language":"en"}}"#).unwrap();
+            std::env::set_var("COMMANDER_CONFIG_DIR", dir);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (l, r) = (dir.path().join("left"), dir.path().join("right"));
+        std::fs::create_dir_all(l.join("sub")).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+        for (name, text) in [("a.txt", "alpha"), ("b.txt", "beta\n\tline two\n"), ("c.md", "#")] {
+            std::fs::write(l.join(name), text).unwrap();
+        }
+        std::fs::write(l.join("sub/deep.txt"), "deep").unwrap();
+        let mut run = Run { app: App::new(vec![l, r]), dir };
+        run.wait_for("b.txt");
+        run
+    }
+
+    fn left(&self) -> PathBuf {
+        self.dir.path().join("left")
+    }
+
+    fn right(&self) -> PathBuf {
+        self.dir.path().join("right")
+    }
+
+    fn screen(&mut self) -> String {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 100, 30));
+        self.app.paint(&mut Canvas { buf: &mut buf });
+        let row = |y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        (0..30).map(row).collect::<Vec<_>>().join("\n")
+    }
+
+    fn wait(&mut self, what: &str, done: impl Fn(&mut Run) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.app.tick();
+            if done(self) {
+                return;
+            }
+            let screen = if Instant::now() > end { self.screen() } else { String::new() };
+            assert!(screen.is_empty(), "no {what} on the screen:\n{screen}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_for(&mut self, text: &str) {
+        self.wait(text, |r| r.screen().contains(text));
+    }
+
+    fn wait_file(&mut self, path: &Path) {
+        self.wait(&path.display().to_string(), |r| path.exists() && r.app.ops.is_empty());
+    }
+
+    fn keys(&mut self, names: &str) {
+        for name in names.split(' ') {
+            let mut m = KeyModifiers::NONE;
+            let mut rest = name;
+            for (prefix, flag) in [
+                ("Ctrl+", KeyModifiers::CONTROL),
+                ("Alt+", KeyModifiers::ALT),
+                ("Shift+", KeyModifiers::SHIFT),
+            ] {
+                if let Some(r) = rest.strip_prefix(prefix) {
+                    (rest, m) = (r, m | flag);
+                }
+            }
+            self.app.event(Event::Key(KeyEvent::new(code(rest), m)));
+            self.app.tick();
+        }
+    }
+
+    fn text(&mut self, text: &str) {
+        for c in text.chars() {
+            self.app.event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+    }
+
+    fn cursor_on(&mut self, name: &str) {
+        let side = self.app.active;
+        assert!(self.app.panels[side].tab_mut().focus(name), "{name}");
+    }
+
+    fn click(&mut self, x: u16, y: u16, button: MouseButton) {
+        let kind = MouseEventKind::Down(button);
+        let e = MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE };
+        self.app.event(Event::Mouse(e));
+        self.app.tick();
+    }
+}
+
+#[test]
+fn copying_and_a_conflict() {
+    let mut r = Run::new();
+    r.cursor_on("a.txt");
+    r.keys("Ins Ins F5");
+    r.wait_for("Items: 2");
+    r.keys("Enter");
+    let b = r.right().join("b.txt");
+    r.wait_file(&b);
+    assert!(r.right().join("a.txt").exists());
+    // The copied files are not marked any more.
+    assert!(!r.app.tab(0).has_selection());
+
+    std::fs::write(&b, "other").unwrap();
+    r.cursor_on("b.txt");
+    r.keys("F5 Enter");
+    r.wait_for("The file already exists");
+    // Skip.
+    r.keys("Tab Right Enter");
+    r.wait("end of the copying", |r| r.app.ops.is_empty());
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "other");
+}
+
+#[test]
+fn folders_renaming_and_moving() {
+    let mut r = Run::new();
+    r.keys("F7");
+    r.text("new/inner");
+    r.keys("Enter");
+    r.wait("new folder", |r| r.app.current().is_some_and(|e| e.name == "new"));
+    assert!(r.left().join("new/inner").is_dir());
+
+    r.cursor_on("c.md");
+    r.keys("Shift+F6");
+    r.text("d.md");
+    r.keys("Enter");
+    r.wait("d.md", |r| r.app.current().is_some_and(|e| e.name == "d.md"));
+
+    r.keys("F6 Enter");
+    let there = r.right().join("d.md");
+    r.wait_file(&there);
+    assert!(!r.left().join("d.md").exists());
+}
+
+#[test]
+fn walking_and_archives() {
+    let mut r = Run::new();
+    r.cursor_on("sub");
+    r.keys("Enter");
+    r.wait_for("deep.txt");
+    r.keys("Backspace");
+    r.wait("sub", |r| r.app.current().is_some_and(|e| e.name == "sub"));
+
+    r.keys("Alt+F5");
+    r.wait_for("Pack files");
+    r.keys("Enter");
+    let zip = r.right().join("sub.zip");
+    r.wait_file(&zip);
+    r.keys("Tab");
+    r.wait("sub.zip", |r| r.app.panels[1].tab_mut().focus("sub.zip"));
+    r.keys("Enter");
+    r.wait("inside", |r| {
+        r.app.tab(1).location.is_archive() && r.app.panels[1].tab_mut().focus("sub")
+    });
+    r.keys("Enter");
+    r.wait("deep.txt", |r| r.app.panels[1].tab_mut().focus("deep.txt"));
+    r.keys("F3");
+    r.wait("viewer", |r| r.app.pages.len() == 1 && r.screen().contains("deep"));
+}
+
+#[test]
+fn viewer_and_editor() {
+    let mut r = Run::new();
+    r.cursor_on("b.txt");
+    r.keys("F3");
+    r.wait_for("        line two");
+    r.keys("F4");
+    assert!(r.screen().contains("62 65 74 61"));
+    r.keys("Esc F4");
+    r.text("X");
+    r.keys("F2 F10");
+    assert!(r.app.pages.is_empty());
+    let text = std::fs::read_to_string(r.left().join("b.txt")).unwrap();
+    assert_eq!(text, "Xbeta\n\tline two\n");
+
+    // Leaving with changes asks; "Discard" keeps the file.
+    r.keys("F4");
+    r.text("Y");
+    r.keys("Esc");
+    r.wait_for("unsaved changes");
+    r.keys("Right Enter");
+    assert!(r.app.pages.is_empty());
+    assert_eq!(std::fs::read_to_string(r.left().join("b.txt")).unwrap(), text);
+}
+
+#[test]
+fn search_for_files() {
+    let mut r = Run::new();
+    r.keys("Alt+F7 Tab");
+    r.text("*.txt");
+    r.keys("Tab");
+    r.text("deep");
+    r.keys("Enter");
+    r.wait_for("Found: 1");
+    r.keys("Enter");
+    r.wait("deep.txt", |r| r.app.current().is_some_and(|e| e.name == "deep.txt"));
+}
+
+#[test]
+fn menu_mouse_and_command_line() {
+    let mut r = Run::new();
+    r.screen();
+    r.keys("F9 Right");
+    assert!(r.screen().contains("Properties"));
+    r.keys("Esc");
+    // The second row of the left panel is "sub", the third is a.txt.
+    let y = r.app.layout.lists[0].y;
+    r.click(5, y + 2, MouseButton::Left);
+    assert_eq!(r.app.current().unwrap().name, "a.txt");
+    r.click(5, y + 2, MouseButton::Right);
+    assert!(r.app.tab(0).has_selection());
+    r.click(60, y, MouseButton::Left);
+    assert_eq!(r.app.active, 1);
+
+    r.text("cd ../left/sub");
+    r.keys("Enter");
+    r.wait("sub", |r| r.app.tab(1).location.work_dir().ends_with("sub"));
+    r.keys("Ctrl+Up");
+    assert_eq!(r.app.command.string(), "cd ../left/sub");
+}
+
+#[test]
+fn left_and_right_go_to_the_ends_of_a_table() {
+    let mut r = Run::new();
+    r.screen();
+    assert!(r.app.panels[0].view == ViewMode::Columns);
+    r.cursor_on("a.txt");
+    r.keys("Right");
+    assert_eq!(r.app.current().unwrap().name, "c.md");
+    r.keys("Left");
+    assert_eq!(r.app.tab(0).cursor, 0);
+    // A text in the command line is edited as before.
+    r.text("ac");
+    r.keys("Left");
+    r.text("b");
+    assert_eq!((r.app.command.string().as_str(), r.app.tab(0).cursor), ("abc", 0));
+}
+
+#[test]
+fn hidden_files_come_and_go() {
+    let mut r = Run::new();
+    std::fs::write(r.left().join(".dot"), "").unwrap();
+    std::fs::write(r.left().join("new.txt"), "").unwrap();
+    r.keys("Ctrl+R");
+    r.wait_for("new.txt");
+    assert!(!r.screen().contains(".dot"));
+    r.keys("Ctrl+H");
+    assert!(r.screen().contains(".dot"));
+    r.keys("Ctrl+H");
+    assert!(!r.screen().contains(".dot"));
+}
+
+#[test]
+fn tabs_come_and_go_one_by_one() {
+    let mut r = Run::new();
+    assert!(!r.screen().contains("1:left"));
+    r.keys("Ctrl+T");
+    let s = r.screen();
+    assert!(s.contains("1:left") && !s.contains("2:left"));
+    r.keys("Ctrl+T");
+    assert!(r.screen().contains("2:left"));
+    r.keys("Ctrl+W");
+    let s = r.screen();
+    assert!(s.contains("1:left") && !s.contains("2:left"));
+    r.keys("Ctrl+W");
+    assert!(!r.screen().contains("1:left"));
+}
+
+#[test]
+fn a_letter_opens_a_drive_on_any_layout() {
+    use commander_core::drives::{Drive, DriveKind};
+    for key in ["d", "D", "в", "В"] {
+        let mut r = Run::new();
+        let drive = |label: &str, path: PathBuf| Drive {
+            path,
+            label: label.into(),
+            volume: "Soft".into(),
+            total: 0,
+            free: 0,
+            kind: DriveKind::Fixed,
+        };
+        // Whatever the computer has is replaced as soon as it is known.
+        r.wait("drives", |r| !r.app.drives.is_empty());
+        r.app.drives = vec![drive("C:", r.right()), drive("D:", r.left().join("sub"))];
+        r.keys("Alt+F1 х");
+        assert_eq!(r.app.dialogs.len(), 1, "no such drive");
+        r.keys(key);
+        r.wait("deep.txt", |r| r.app.tab(0).location.work_dir().ends_with("sub"));
+        assert!(r.app.dialogs.is_empty());
+    }
+}
+
+#[test]
+fn every_command_can_be_drawn() {
+    // Nothing here may start a program or leave the test folder.
+    let skip = ["Quit", "Screen", "Home", "Root"];
+    for c in crate::menu::COMMANDS.iter().filter(|c| !skip.contains(&c.name)) {
+        let mut r = Run::new();
+        r.cursor_on("a.txt");
+        r.app.command(c.name);
+        for _ in 0..3 {
+            r.app.tick();
+            r.screen();
+        }
+        // And in windows of any size.
+        for (w, h) in [(1, 1), (10, 3), (30, 8), (40, 12), (250, 70)] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+            r.app.paint(&mut Canvas { buf: &mut buf });
+        }
+        r.keys("Esc");
+    }
+}
+
+/// `cargo test -p commander-tui -- --ignored --nocapture pictures`
+#[test]
+#[ignore]
+fn pictures() {
+    let mut r = Run::new();
+    println!("{}", r.screen());
+    for keys in ["F1", "F2", "F9", "F5", "F8", "Alt+F7", "Alt+F5", "Alt+Enter", "Ctrl+Q"] {
+        r.cursor_on("b.txt");
+        r.keys(keys);
+        println!("{keys}\n{}", r.screen());
+        r.keys("Esc");
+    }
+}

@@ -1,0 +1,34 @@
+[package]
+name = "commander-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "commander"
+path = "src/main.rs"
+
+[features]
+# Drives the program from a text file (see src/script.rs); for checks only.
+script = ["slint/unstable-winit-030"]
+
+[dependencies]
+commander-core = { workspace = true }
+commander-ui = { workspace = true }
+regex = "1"
+slint = { workspace = true }
+unicode-segmentation = "1"
+unicode-width = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-link = "0.2"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+winresource = "0.1"

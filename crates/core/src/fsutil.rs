@@ -1,0 +1,430 @@
+//! Small platform-specific file system helpers.
+
+use crate::ops::{Ctx, PumpError};
+use std::fs::{self, Metadata};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Both paths lead to the same existing file.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Compared without following links, so a link is not "the same" as its
+        // target; hard links are.
+        match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (real_path(a), real_path(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+/// Canonical parent plus the name as stored on disk; does not follow the last
+/// component when it is a link.
+#[cfg(not(unix))]
+fn real_path(p: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(p).ok()?;
+    if meta.file_type().is_symlink() {
+        let name = p.file_name()?.to_string_lossy().to_lowercase();
+        return Some(p.parent()?.canonicalize().ok()?.join(name));
+    }
+    p.canonicalize().ok()
+}
+
+/// `path` (which may not exist yet) is `dir` itself or lies inside it.
+pub fn is_inside(path: &Path, dir: &Path) -> bool {
+    let Ok(dir) = dir.canonicalize() else { return false };
+    let mut p = Some(path);
+    // The nearest existing ancestor tells where the path really is.
+    while let Some(cur) = p {
+        if let Ok(real) = cur.canonicalize() {
+            return real.starts_with(&dir);
+        }
+        p = cur.parent();
+    }
+    false
+}
+
+/// Removes a file or a link, including directory links and read-only files.
+pub fn remove_file(path: &Path) -> io::Result<()> {
+    let first = match fs::remove_file(path) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    if cfg!(windows) {
+        make_writable(path);
+        // On Windows a link to a directory is removed like a directory.
+        let is_link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+        if fs::remove_file(path).is_ok() || (is_link && fs::remove_dir(path).is_ok()) {
+            return Ok(());
+        }
+    }
+    Err(first)
+}
+
+pub fn remove_dir(path: &Path) -> io::Result<()> {
+    match fs::remove_dir(path) {
+        Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied => {
+            make_writable(path);
+            fs::remove_dir(path)
+        }
+        r => r,
+    }
+}
+
+/// Clears the Windows read-only attribute. On Unix deleting and replacing
+/// depend on the directory, so nothing is done there.
+pub fn make_writable(path: &Path) {
+    #[cfg(windows)]
+    if let Ok(m) = fs::symlink_metadata(path) {
+        let mut p = m.permissions();
+        if p.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            let _ = fs::set_permissions(path, p);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
+pub fn symlink(target: &Path, link: &Path, is_dir: bool) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        if is_dir {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
+    #[cfg(unix)]
+    {
+        let _ = is_dir;
+        std::os::unix::fs::symlink(target, link)
+    }
+}
+
+#[cfg(windows)]
+mod sys {
+    use super::*;
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{ERROR_REQUEST_ABORTED, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CopyFileExW, GetDiskFreeSpaceExW, SetFileAttributesW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
+    };
+
+    /// UTF-16 path, with the `\\?\` prefix when it is too long for the plain API.
+    fn wide(path: &Path) -> Vec<u16> {
+        let s = path.as_os_str();
+        let long = s.len() >= 240 && path.is_absolute() && !path.starts_with(r"\\?\");
+        let mut out: Vec<u16> = Vec::new();
+        if long {
+            let text: Vec<u16> =
+                s.encode_wide().map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c }).collect();
+            if text.starts_with(&[b'\\' as u16, b'\\' as u16]) {
+                out.extend(r"\\?\UNC".encode_utf16());
+                out.extend(&text[1..]);
+            } else {
+                out.extend(r"\\?\".encode_utf16());
+                out.extend(text);
+            }
+        } else {
+            out.extend(s.encode_wide());
+        }
+        out.push(0);
+        out
+    }
+
+    struct Watch<'a> {
+        ctx: &'a mut Ctx,
+        done: u64,
+        cancelled: bool,
+    }
+
+    unsafe extern "system" fn on_progress(
+        _total: i64,
+        transferred: i64,
+        _stream_size: i64,
+        _stream_transferred: i64,
+        _stream: u32,
+        _reason: LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        _from: HANDLE,
+        _to: HANDLE,
+        data: *const c_void,
+    ) -> u32 {
+        const CONTINUE: u32 = 0;
+        const CANCEL: u32 = 1;
+        // SAFETY: `data` is the `Watch` passed to CopyFileExW below; the call
+        // is synchronous, so the value is alive and not used elsewhere.
+        let watch = unsafe { &mut *(data as *mut Watch) };
+        let now = transferred.max(0) as u64;
+        watch.ctx.add_bytes(now.saturating_sub(watch.done));
+        watch.done = watch.done.max(now);
+        if watch.ctx.check().is_err() {
+            watch.cancelled = true;
+            return CANCEL;
+        }
+        CONTINUE
+    }
+
+    /// CopyFileEx keeps attributes, times and alternate data streams, and
+    /// removes the target itself when it is cancelled.
+    pub fn copy_data(ctx: &mut Ctx, src: &Path, to: &Path, _: &Metadata) -> Result<(), PumpError> {
+        let (from_w, to_w) = (wide(src), wide(to));
+        let mut watch = Watch { ctx, done: 0, cancelled: false };
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        let ok = unsafe {
+            CopyFileExW(
+                from_w.as_ptr(),
+                to_w.as_ptr(),
+                Some(on_progress),
+                &mut watch as *mut Watch as *const c_void,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if watch.cancelled || e.raw_os_error() == Some(ERROR_REQUEST_ABORTED as i32) {
+            return Err(PumpError::Cancelled);
+        }
+        Err(PumpError::Io(e))
+    }
+
+    pub fn set_attrs(path: &Path, attrs: u32) -> io::Result<()> {
+        // Only the bits that SetFileAttributes accepts.
+        const SETTABLE: u32 = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x1000 | 0x2000;
+        const NORMAL: u32 = 0x80;
+        let a = attrs & SETTABLE;
+        let w = wide(path);
+        // SAFETY: NUL-terminated string that outlives the call.
+        if unsafe { SetFileAttributesW(w.as_ptr(), if a == 0 { NORMAL } else { a }) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn copy_attributes(_: &Path, to: &Path, meta: &Metadata) -> io::Result<()> {
+        if let Ok(t) = meta.modified() {
+            filetime::set_file_mtime(to, t.into())?;
+        }
+        set_attrs(to, crate::entry::raw_attrs(meta))
+    }
+
+    pub fn free_space(dir: &Path) -> Option<u64> {
+        let w = wide(dir);
+        let mut free = 0u64;
+        // SAFETY: valid string and out-pointer; the other two may be null.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(w.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        (ok != 0).then_some(free)
+    }
+}
+
+#[cfg(unix)]
+mod sys {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    pub fn copy_data(
+        ctx: &mut Ctx,
+        src: &Path,
+        to: &Path,
+        meta: &Metadata,
+    ) -> Result<(), PumpError> {
+        match crate::ops::copy_streams(ctx, src, to) {
+            Ok(out) => {
+                if let Ok(t) = meta.modified() {
+                    let _ = out.set_modified(t);
+                }
+                let _ = out.set_permissions(meta.permissions());
+                Ok(())
+            }
+            Err(e) => {
+                let _ = fs::remove_file(to);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn set_attrs(path: &Path, mode: u32) -> io::Result<()> {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))
+    }
+
+    pub fn copy_attributes(_: &Path, to: &Path, meta: &Metadata) -> io::Result<()> {
+        fs::set_permissions(to, meta.permissions())?;
+        filetime::set_file_mtime(to, meta.modified()?.into())
+    }
+
+    pub fn free_space(dir: &Path) -> Option<u64> {
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        // SAFETY: statvfs is plain data; the string is valid during the call.
+        unsafe {
+            let mut s: libc::statvfs = std::mem::zeroed();
+            (libc::statvfs(c.as_ptr(), &mut s) == 0)
+                .then(|| s.f_bavail as u64 * s.f_frsize as u64)
+        }
+    }
+}
+
+pub use sys::{copy_attributes, copy_data, free_space, set_attrs};
+
+/// Opens a file with the associated program.
+pub fn open_default(path: &Path) -> io::Result<()> {
+    open::that_detached(path)
+}
+
+/// Opens a terminal window in the directory. With a command, runs it there and
+/// keeps the window open.
+pub fn open_terminal(dir: &Path, command: Option<&str>) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x10;
+        if command.is_none()
+            && Command::new("wt.exe").arg("-d").arg(terminal_dir(dir)).spawn().is_ok()
+        {
+            return Ok(());
+        }
+        let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
+        let mut c = Command::new(shell);
+        c.current_dir(dir).creation_flags(CREATE_NEW_CONSOLE);
+        if let Some(cmd) = command {
+            // cmd.exe has its own quoting rules, so the line is passed as is.
+            c.raw_arg("/K").raw_arg(cmd);
+        }
+        c.spawn().map(|_| ())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut c = Command::new("osascript");
+        let line = match command {
+            Some(cmd) => format!("cd {} && {cmd}", quote_sh(&dir.display().to_string())),
+            None => format!("cd {}", quote_sh(&dir.display().to_string())),
+        };
+        let line = line.replace('\\', "\\\\").replace('"', "\\\"");
+        c.args(["-e", &format!("tell application \"Terminal\" to do script \"{line}\"")]);
+        c.args(["-e", "tell application \"Terminal\" to activate"]);
+        c.spawn().map(|_| ())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
+        let line = command.map(|c| format!("{c}; exec {shell}"));
+        let mut terminals: Vec<String> = std::env::var("TERMINAL").into_iter().collect();
+        for t in ["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "xterm"] {
+            terminals.push(t.into());
+        }
+        let mut last = io::ErrorKind::NotFound.into();
+        for t in terminals {
+            let mut c = Command::new(&t);
+            c.current_dir(dir);
+            if let Some(line) = &line {
+                c.arg(if t == "gnome-terminal" { "--" } else { "-e" });
+                c.args([&shell, "-c", line]);
+            }
+            match c.spawn() {
+                Ok(_) => return Ok(()),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+}
+
+/// `wt -d "C:\"` treats the backslash as an escape of the quote.
+#[cfg(windows)]
+fn terminal_dir(dir: &Path) -> PathBuf {
+    let s = dir.as_os_str().to_string_lossy();
+    if s.ends_with('\\') { dir.join(".") } else { dir.to_path_buf() }
+}
+
+#[cfg(target_os = "macos")]
+fn quote_sh(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Starts an external program with a file as the argument. `command` may have
+/// its own arguments and quotes: `"C:\Program Files\x.exe" -n`.
+pub fn run_with_file(command: &str, file: &Path) -> io::Result<()> {
+    let mut parts = split_command(command).into_iter();
+    let Some(program) = parts.next() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let mut c = Command::new(program);
+    c.args(parts).arg(file);
+    if let Some(dir) = file.parent() {
+        c.current_dir(dir);
+    }
+    c.spawn().map(|_| ())
+}
+
+fn split_command(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in s.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// A private directory for files extracted for viewing.
+pub fn temp_dir() -> io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "commander-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_lines() {
+        assert_eq!(
+            split_command(r#""C:\Program Files\n.exe" -n  x"#),
+            [r"C:\Program Files\n.exe", "-n", "x"]
+        );
+    }
+
+    #[test]
+    fn nesting() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("dir");
+        fs::create_dir(&d).unwrap();
+        assert!(is_inside(&d.join("new/deeper"), &d));
+        assert!(is_inside(&d, &d));
+        assert!(!is_inside(&t.path().join("dir2"), &d));
+    }
+}

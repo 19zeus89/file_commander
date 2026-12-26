@@ -1,0 +1,755 @@
+//! State of a file panel: tabs, cursor, selection, history. Loading is split
+//! into [`Tab::begin`], [`Load::run`] (any thread) and [`Tab::finish`].
+
+use crate::config::{SavedPanel, SavedTab, Settings, ViewMode};
+use crate::entry::Entry;
+use crate::mask::MaskList;
+use crate::sort::{self, Sort, SortKey};
+use crate::vfs::{self, Location};
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+pub struct Tab {
+    pub location: Location,
+    pub entries: Vec<Entry>,
+    /// Visible rows as indices into `entries`.
+    pub rows: Vec<usize>,
+    pub cursor: usize,
+    pub sort: Sort,
+    pub filter: String,
+    pub flat: bool,
+    /// The directory cannot be changed; navigation opens a new tab.
+    pub locked: bool,
+    history: Vec<Location>,
+    position: usize,
+    pending: u64,
+    cancel: Arc<AtomicBool>,
+    loaded: bool,
+    stored_selection: HashSet<String>,
+}
+
+/// A request to read a location.
+#[derive(Clone)]
+pub struct Load {
+    id: u64,
+    pub location: Location,
+    flat: bool,
+    focus: Option<String>,
+    refresh: bool,
+    history: Option<usize>,
+    cancel: Arc<AtomicBool>,
+}
+
+pub struct Loaded {
+    load: Load,
+    result: io::Result<Vec<Entry>>,
+}
+
+impl Load {
+    pub fn run(self) -> Loaded {
+        let result = vfs::list(&self.location, self.flat, &self.cancel);
+        Loaded { load: self, result }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Puts the cursor on this file when a refresh is done.
+    pub fn focus_on(&mut self, name: String) {
+        self.focus = Some(name);
+    }
+}
+
+impl Loaded {
+    pub fn id(&self) -> u64 {
+        self.load.id
+    }
+
+    pub fn location(&self) -> &Location {
+        &self.load.location
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Totals {
+    pub files: usize,
+    pub dirs: usize,
+    pub size: u64,
+    pub sel_files: usize,
+    pub sel_dirs: usize,
+    pub sel_size: u64,
+}
+
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+impl Tab {
+    pub fn new(location: Location) -> Tab {
+        Tab {
+            history: vec![location.clone()],
+            location,
+            entries: Vec::new(),
+            rows: Vec::new(),
+            cursor: 0,
+            sort: Sort::default(),
+            filter: String::new(),
+            flat: false,
+            locked: false,
+            position: 0,
+            pending: 0,
+            cancel: Arc::default(),
+            loaded: false,
+            stored_selection: HashSet::new(),
+        }
+    }
+
+    fn load(&mut self, location: Location) -> Load {
+        // A newer request makes the previous one useless.
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel = Arc::default();
+        self.pending = NEXT.fetch_add(1, Ordering::Relaxed);
+        Load {
+            id: self.pending,
+            location,
+            flat: false,
+            focus: None,
+            refresh: false,
+            history: None,
+            cancel: self.cancel.clone(),
+        }
+    }
+
+    /// Goes to another location; `focus` is the name to put the cursor on.
+    pub fn begin(&mut self, location: Location, focus: Option<String>) -> Load {
+        Load { focus, ..self.load(location) }
+    }
+
+    pub fn refresh(&mut self) -> Load {
+        let flat = self.flat;
+        Load { refresh: true, flat, ..self.load(self.location.clone()) }
+    }
+
+    pub fn toggle_flat(&mut self) -> Load {
+        let flat = !self.flat;
+        Load { flat, ..self.load(self.location.clone()) }
+    }
+
+    pub fn parent(&mut self) -> Option<Load> {
+        let (up, name) = self.location.parent()?;
+        Some(self.begin(up, Some(name)))
+    }
+
+    /// Moves through the history by `step` (-1 back, 1 forward).
+    pub fn travel(&mut self, step: isize) -> Option<Load> {
+        let to = self.position.checked_add_signed(step)?;
+        let location = self.history.get(to)?.clone();
+        Some(Load { history: Some(to), ..self.load(location) })
+    }
+
+    pub fn can_travel(&self, step: isize) -> bool {
+        self.position.checked_add_signed(step).is_some_and(|p| p < self.history.len())
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.pending != 0
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn owns(&self, id: u64) -> bool {
+        self.pending == id
+    }
+
+    /// Shows the result. On an error the panel stays where it was. Results of
+    /// outdated requests are ignored (`Ok(false)`).
+    pub fn finish(&mut self, loaded: Loaded, set: &Settings) -> io::Result<bool> {
+        let Loaded { load, result } = loaded;
+        if load.id != self.pending {
+            return Ok(false);
+        }
+        self.pending = 0;
+        let mut entries = result?;
+        let here = self.current().map(|e| e.name.clone());
+        let old_cursor = self.cursor;
+        if load.refresh {
+            let mut old: HashMap<PathBuf, (bool, Option<u64>)> = self
+                .entries
+                .drain(..)
+                .filter(|e| e.selected || e.dir_size.is_some())
+                .map(|e| (e.path, (e.selected, e.dir_size)))
+                .collect();
+            for e in &mut entries {
+                if let Some((s, d)) = old.remove(&e.path) {
+                    e.selected = s;
+                    e.dir_size = d;
+                }
+            }
+        } else {
+            self.filter.clear();
+            self.stored_selection.clear();
+        }
+        match load.history {
+            Some(p) => self.position = p,
+            None if load.location != self.location => {
+                self.history.truncate(self.position + 1);
+                self.history.push(load.location.clone());
+                self.position += 1;
+            }
+            None => {}
+        }
+        self.location = load.location;
+        self.flat = load.flat;
+        self.entries = entries;
+        // They point into the old list.
+        self.rows.clear();
+        self.loaded = true;
+        self.arrange(set);
+        let focus = if load.refresh { load.focus.or(here) } else { load.focus };
+        if !focus.is_some_and(|n| self.focus(&n)) {
+            let last = self.rows.len().saturating_sub(1);
+            self.cursor = if load.refresh { old_cursor.min(last) } else { 0 };
+        }
+        Ok(true)
+    }
+
+    /// Filters and sorts again, keeping the cursor on the same file.
+    pub fn arrange(&mut self, set: &Settings) {
+        let here = self.current().map(|e| e.path.clone());
+        let filter = self.filter.trim();
+        let masks = (!filter.is_empty()).then(|| {
+            let text = if filter.contains(['*', '?', ';', '|']) {
+                filter.to_string()
+            } else {
+                format!("*{filter}*")
+            };
+            MaskList::new(&text, false)
+        });
+        for e in &mut self.entries {
+            // What is not visible must not take part in operations.
+            if e.hidden && !set.show_hidden {
+                e.selected = false;
+            }
+        }
+        self.rows = (0..self.entries.len())
+            .filter(|&i| {
+                let e = &self.entries[i];
+                e.is_parent()
+                    || ((set.show_hidden || !e.hidden)
+                        && masks.as_ref().is_none_or(|m| m.matches(&e.name)))
+            })
+            .collect();
+        let (s, opt) = (self.sort, set.sort_options());
+        let entries = &self.entries;
+        self.rows.sort_by(|&a, &b| sort::compare(&entries[a], &entries[b], s, opt));
+        if let Some(p) = here {
+            if let Some(i) = self.rows.iter().position(|&r| self.entries[r].path == p) {
+                self.cursor = i;
+            }
+        }
+        self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+    }
+
+    /// Same key again reverses the order. Sizes and dates start from the
+    /// largest and the newest.
+    pub fn sort_by(&mut self, key: SortKey, set: &Settings) {
+        self.sort = if self.sort.key == key {
+            Sort { key, desc: !self.sort.desc }
+        } else {
+            Sort { key, desc: matches!(key, SortKey::Size | SortKey::Date) }
+        };
+        self.arrange(set);
+    }
+
+    pub fn row(&self, i: usize) -> Option<&Entry> {
+        self.rows.get(i).map(|&e| &self.entries[e])
+    }
+
+    pub fn row_mut(&mut self, i: usize) -> Option<&mut Entry> {
+        self.rows.get(i).map(|&e| &mut self.entries[e])
+    }
+
+    pub fn current(&self) -> Option<&Entry> {
+        self.row(self.cursor)
+    }
+
+    pub fn focus(&mut self, name: &str) -> bool {
+        match (0..self.rows.len()).find(|&i| self.row(i).is_some_and(|e| e.name == name)) {
+            Some(i) => {
+                self.cursor = i;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn move_cursor(&mut self, by: isize) {
+        let last = self.rows.len().saturating_sub(1);
+        self.cursor = self.cursor.saturating_add_signed(by).min(last);
+    }
+
+    pub fn set_selected(&mut self, row: usize, on: bool) {
+        if let Some(e) = self.row_mut(row) {
+            e.selected = on && !e.is_parent();
+        }
+    }
+
+    /// After an operation its files are no longer marked.
+    pub fn unselect(&mut self, paths: &[PathBuf]) {
+        let paths: HashSet<&PathBuf> = paths.iter().collect();
+        for e in &mut self.entries {
+            e.selected &= !paths.contains(&e.path);
+        }
+    }
+
+    pub fn toggle(&mut self, row: usize) {
+        let on = self.row(row).is_some_and(|e| !e.selected);
+        self.set_selected(row, on);
+    }
+
+    /// Selects exactly the rows between two positions.
+    pub fn select_range(&mut self, a: usize, b: usize) {
+        let (a, b) = (a.min(b), a.max(b));
+        for i in 0..self.rows.len() {
+            self.set_selected(i, (a..=b).contains(&i));
+        }
+    }
+
+    fn for_rows(&mut self, mut f: impl FnMut(&mut Entry)) {
+        for i in 0..self.rows.len() {
+            if let Some(e) = self.row_mut(i).filter(|e| !e.is_parent()) {
+                f(e);
+            }
+        }
+    }
+
+    pub fn select_all(&mut self, on: bool) {
+        self.for_rows(|e| e.selected = on);
+    }
+
+    pub fn invert(&mut self) {
+        // As in the original, directories take part only if one is selected.
+        let dirs = self.entries.iter().any(|e| e.selected && e.is_dir());
+        self.for_rows(|e| {
+            if dirs || !e.is_dir() {
+                e.selected = !e.selected;
+            }
+        });
+    }
+
+    pub fn select_mask(&mut self, mask: &str, on: bool) {
+        let m = MaskList::new(mask, false);
+        // "*" selects directories too, "*.*" and "*.txt" only files.
+        let dirs = mask.trim() == "*";
+        self.for_rows(|e| {
+            if (dirs || !e.is_dir()) && m.matches(&e.name) {
+                e.selected = on;
+            }
+        });
+    }
+
+    pub fn select_same_ext(&mut self, on: bool) {
+        let Some(ext) = self.current().filter(|e| !e.is_dir()).map(|e| e.ext().to_lowercase())
+        else {
+            return;
+        };
+        self.for_rows(|e| {
+            if !e.is_dir() && e.ext().to_lowercase() == ext {
+                e.selected = on;
+            }
+        });
+    }
+
+    pub fn store_selection(&mut self) {
+        self.stored_selection =
+            self.entries.iter().filter(|e| e.selected).map(|e| e.name.clone()).collect();
+    }
+
+    pub fn restore_selection(&mut self) {
+        let stored = std::mem::take(&mut self.stored_selection);
+        self.for_rows(|e| e.selected = stored.contains(&e.name));
+        self.stored_selection = stored;
+    }
+
+    /// Selected files in display order, or the one under the cursor.
+    pub fn targets(&self) -> Vec<&Entry> {
+        let marked: Vec<&Entry> =
+            self.rows.iter().map(|&i| &self.entries[i]).filter(|e| e.selected).collect();
+        if !marked.is_empty() {
+            return marked;
+        }
+        self.current().filter(|e| !e.is_parent()).into_iter().collect()
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.rows.iter().any(|&i| self.entries[i].selected)
+    }
+
+    pub fn target_paths(&self) -> Vec<PathBuf> {
+        self.targets().into_iter().map(|e| e.path.clone()).collect()
+    }
+
+    /// Paths inside the archive with `/` separators.
+    pub fn target_inner(&self) -> Vec<String> {
+        self.targets().iter().map(|e| e.path.to_string_lossy().replace('\\', "/")).collect()
+    }
+
+    pub fn totals(&self) -> Totals {
+        let mut t = Totals::default();
+        for &i in &self.rows {
+            let e = &self.entries[i];
+            if e.is_parent() {
+                continue;
+            }
+            let (n, sel) = if e.is_dir() {
+                (&mut t.dirs, &mut t.sel_dirs)
+            } else {
+                (&mut t.files, &mut t.sel_files)
+            };
+            *n += 1;
+            t.size += e.known_size();
+            if e.selected {
+                *sel += 1;
+                t.sel_size += e.known_size();
+            }
+        }
+        t
+    }
+
+    pub fn set_dir_sizes(&mut self, sizes: &[(PathBuf, u64)]) {
+        for (p, n) in sizes {
+            if let Some(e) = self.entries.iter_mut().find(|e| e.path == *p) {
+                e.dir_size = Some(*n);
+            }
+        }
+    }
+
+    /// Next row whose name starts with `text` (or contains it after `*`),
+    /// beginning at `from` and wrapping around.
+    pub fn quick_find(&self, text: &str, from: usize, back: bool) -> Option<usize> {
+        let n = self.rows.len();
+        if n == 0 || text.is_empty() {
+            return None;
+        }
+        let mask = crate::mask::Mask::new(&format!("{text}*"), false);
+        (0..n)
+            .map(|k| if back { (from + n - k % n) % n } else { (from + k) % n })
+            .find(|&i| self.row(i).is_some_and(|e| !e.is_parent() && mask.matches(&e.name)))
+    }
+
+    /// Marks files that are missing on the other side or are newer here.
+    pub fn compare_with(&mut self, other: &Tab) {
+        let theirs: HashMap<String, &Entry> = other
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir())
+            .map(|e| (e.name.to_lowercase(), e))
+            .collect();
+        self.for_rows(|e| {
+            e.selected = !e.is_dir()
+                && match theirs.get(&e.name.to_lowercase()) {
+                    None => true,
+                    Some(o) => match (e.modified, o.modified) {
+                        (Some(a), Some(b)) => {
+                            a.duration_since(b).is_ok_and(|d| d.as_secs() >= 2)
+                                || (a == b && e.size != o.size)
+                        }
+                        _ => e.size != o.size,
+                    },
+                };
+        });
+    }
+}
+
+pub struct Panel {
+    /// Never empty: without tabs it is the folder that the panel shows.
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    /// Whether the user has tabs, even if it is only one.
+    pub tabbed: bool,
+    pub view: ViewMode,
+}
+
+impl Panel {
+    pub fn restore(saved: &SavedPanel, view: ViewMode, fallback: PathBuf) -> Panel {
+        let mut tabs: Vec<Tab> = saved
+            .tabs
+            .iter()
+            .map(|s| {
+                let mut t = Tab::new(vfs::locate(&s.path));
+                t.sort = s.sort;
+                t.locked = s.locked;
+                t
+            })
+            .collect();
+        if tabs.is_empty() {
+            tabs.push(Tab::new(vfs::locate(&fallback)));
+        }
+        let active = saved.active.min(tabs.len() - 1);
+        let tabbed = saved.tabbed || tabs.len() > 1 || tabs[0].locked;
+        Panel { tabs, active, tabbed, view }
+    }
+
+    pub fn save(&self) -> SavedPanel {
+        SavedPanel {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|t| SavedTab { path: t.location.work_dir(), sort: t.sort, locked: t.locked })
+                .collect(),
+            active: self.active,
+            tabbed: self.tabbed,
+        }
+    }
+
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    pub fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    /// Adds a tab after the active one and switches to it.
+    pub fn open_tab(&mut self, location: Location) {
+        let first = !std::mem::replace(&mut self.tabbed, true);
+        let old = self.tab();
+        if first && old.location == location {
+            return;
+        }
+        let mut t = Tab::new(location);
+        t.sort = old.sort;
+        if first {
+            // It takes the place of the folder, which stays one step back.
+            t.history.splice(..0, old.history[..=old.position].iter().cloned());
+            t.position = t.history.len() - 1;
+            self.tabs[self.active] = t;
+        } else {
+            self.active += 1;
+            self.tabs.insert(self.active, t);
+        }
+    }
+
+    pub fn toggle_lock(&mut self) {
+        self.tabbed = true;
+        let t = self.tab_mut();
+        t.locked = !t.locked;
+    }
+
+    /// After the last one the panel shows its folder without any tabs.
+    pub fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            self.tabbed = false;
+            self.tabs[0].locked = false;
+            return;
+        }
+        self.tabs.remove(i);
+        if self.active > i || self.active == self.tabs.len() {
+            self.active -= 1;
+        }
+    }
+
+    pub fn close_others(&mut self) {
+        let keep = self.active;
+        let mut i = 0;
+        let mut active = 0;
+        self.tabs.retain(|t| {
+            let stay = i == keep || t.locked;
+            if stay && i < keep {
+                active += 1;
+            }
+            i += 1;
+            stay
+        });
+        self.active = active;
+    }
+
+    pub fn next_tab(&mut self, step: isize) {
+        let n = self.tabs.len() as isize;
+        self.active = (self.active as isize + step).rem_euclid(n) as usize;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn set() -> Settings {
+        Settings::default()
+    }
+
+    fn open(dir: &std::path::Path) -> Tab {
+        let mut t = Tab::new(Location::Local(dir.to_path_buf()));
+        let l = t.refresh().run();
+        t.finish(l, &set()).unwrap();
+        t
+    }
+
+    fn names(t: &Tab) -> Vec<&str> {
+        (0..t.rows.len()).map(|i| t.row(i).unwrap().name.as_str()).collect()
+    }
+
+    fn fixture() -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        for d in ["beta", "alpha"] {
+            fs::create_dir(t.path().join(d)).unwrap();
+        }
+        for (n, len) in [("b.txt", 10), ("a.txt", 30), ("c.log", 20)] {
+            fs::write(t.path().join(n), vec![0; len]).unwrap();
+        }
+        fs::write(t.path().join("alpha/deep.txt"), "x").unwrap();
+        t
+    }
+
+    #[test]
+    fn order_filter_selection() {
+        let dir = fixture();
+        let mut t = open(dir.path());
+        assert_eq!(names(&t), ["..", "alpha", "beta", "a.txt", "b.txt", "c.log"]);
+        t.sort_by(SortKey::Size, &set());
+        assert_eq!(names(&t)[3..], ["a.txt", "c.log", "b.txt"]);
+        t.select_mask("*.txt", true);
+        assert_eq!(t.totals().sel_files, 2);
+        assert_eq!(t.totals().sel_size, 40);
+        t.invert();
+        assert_eq!(t.target_paths(), [dir.path().join("c.log")]);
+        t.filter = "txt".into();
+        t.arrange(&set());
+        assert_eq!(names(&t), ["..", "a.txt", "b.txt"]);
+        // The filtered c.log stays selected but does not take part, and the
+        // cursor is on "..".
+        assert!(t.targets().is_empty());
+        assert!(!t.has_selection());
+        assert_eq!(t.quick_find("b", 0, false), Some(2));
+    }
+
+    #[test]
+    fn hidden_files() {
+        let dir = fixture();
+        fs::create_dir_all(dir.path().join("beta/.git")).unwrap();
+        for n in [".dot", "beta/.git/config", "beta/seen.txt"] {
+            fs::write(dir.path().join(n), "x").unwrap();
+        }
+        if cfg!(windows) {
+            // The attributes "hidden" and "system" one by one.
+            crate::fsutil::set_attrs(&dir.path().join("a.txt"), 0x2).unwrap();
+            crate::fsutil::set_attrs(&dir.path().join("b.txt"), 0x4).unwrap();
+        } else {
+            fs::rename(dir.path().join("a.txt"), dir.path().join(".a.txt")).unwrap();
+        }
+        let shown = Settings { show_hidden: true, ..set() };
+        let mut t = open(dir.path());
+        t.arrange(&set());
+        assert_eq!(names(&t), ["..", "alpha", "beta", "b.txt", "c.log"]);
+        t.arrange(&shown);
+        assert_eq!(t.rows.len(), 7);
+
+        // Without directories: the insides of a hidden one do not appear.
+        let l = t.toggle_flat().run();
+        t.finish(l, &set()).unwrap();
+        let flat = names(&t).join(" ");
+        assert!(flat.contains("seen.txt") && flat.contains("deep.txt"), "{flat}");
+        assert!(!flat.contains("config") && !flat.contains(".dot"), "{flat}");
+        t.arrange(&shown);
+        assert!(names(&t).join(" ").contains("config"));
+    }
+
+    #[test]
+    fn navigation() {
+        let dir = fixture();
+        let mut t = open(dir.path());
+        let l = t.begin(Location::Local(dir.path().join("beta")), None).run();
+        t.finish(l, &set()).unwrap();
+        let l = t.parent().unwrap().run();
+        t.finish(l, &set()).unwrap();
+        assert_eq!(t.current().unwrap().name, "beta");
+        assert!(t.can_travel(-1) && !t.can_travel(1));
+        let l = t.travel(-1).unwrap().run();
+        t.finish(l, &set()).unwrap();
+        assert!(t.location == Location::Local(dir.path().join("beta")));
+        assert!(t.can_travel(1));
+
+        // A failure leaves the panel usable.
+        let l = t.begin(Location::Local(dir.path().join("missing")), None).run();
+        assert!(t.finish(l, &set()).is_err());
+        assert!(t.location == Location::Local(dir.path().join("beta")));
+        // An outdated answer is dropped.
+        let old = t.begin(Location::Local(dir.path().to_path_buf()), None);
+        let new = t.refresh();
+        assert!(!t.finish(old.run(), &set()).unwrap());
+        assert!(t.finish(new.run(), &set()).unwrap());
+    }
+
+    #[test]
+    fn refresh_keeps_state() {
+        let dir = fixture();
+        let mut t = open(dir.path());
+        t.focus("b.txt");
+        t.toggle(t.cursor);
+        fs::write(dir.path().join("aaa.txt"), "").unwrap();
+        let l = t.refresh().run();
+        t.finish(l, &set()).unwrap();
+        assert_eq!(t.current().unwrap().name, "b.txt");
+        assert!(t.current().unwrap().selected);
+        fs::remove_file(dir.path().join("b.txt")).unwrap();
+        let l = t.refresh().run();
+        t.finish(l, &set()).unwrap();
+        assert_eq!(t.current().unwrap().name, "c.log");
+    }
+
+    #[test]
+    fn flat_and_tabs() {
+        let dir = fixture();
+        let mut t = open(dir.path());
+        let l = t.toggle_flat().run();
+        t.finish(l, &set()).unwrap();
+        let deep = format!("alpha{}deep.txt", std::path::MAIN_SEPARATOR);
+        assert!(names(&t).contains(&deep.as_str()));
+
+        // Tabs are opened and closed one by one, starting from none at all.
+        let at = |name: &str| Location::Local(dir.path().join(name));
+        let mut p =
+            Panel { tabs: vec![t], active: 0, tabbed: false, view: ViewMode::Columns };
+        p.open_tab(p.tab().location.clone());
+        assert_eq!((p.tabbed, p.tabs.len()), (true, 1));
+        assert!(names(p.tab()).contains(&deep.as_str()));
+        p.open_tab(at("beta"));
+        p.open_tab(at("alpha"));
+        assert_eq!((p.active, p.tabs.len()), (2, 3));
+        p.close_tab(0);
+        assert_eq!((p.active, p.tabs.len()), (1, 2));
+        p.close_tab(1);
+        assert_eq!((p.tabbed, p.active, p.tabs.len()), (true, 0, 1));
+        assert!(p.save().tabbed);
+        p.close_tab(0);
+        assert_eq!((p.tabbed, p.tabs.len()), (false, 1));
+        assert!(p.tab().location == at("beta") && !p.save().tabbed);
+
+        // Another folder is opened in one tab as well, the old one is a step back.
+        p.open_tab(at("alpha"));
+        assert_eq!((p.tabbed, p.tabs.len()), (true, 1));
+        assert!(p.tab().location == at("alpha") && p.tab().can_travel(-1));
+        assert!(p.tab_mut().travel(-1).unwrap().location == at("beta"));
+        p.close_tab(0);
+
+        // A lock is a tab too. It saves only from being closed with the others.
+        p.toggle_lock();
+        assert!(p.tabbed && p.tab().locked);
+        p.open_tab(at("beta"));
+        p.close_others();
+        assert_eq!((p.active, p.tabs.len()), (1, 2));
+        p.close_tab(0);
+        assert_eq!((p.active, p.tabs.len()), (0, 1));
+        p.toggle_lock();
+        p.close_tab(0);
+        assert!(!p.tabbed && !p.tab().locked);
+    }
+}
