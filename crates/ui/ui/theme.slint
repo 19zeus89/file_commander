@@ -7,7 +7,10 @@ export global Theme {
     in property <length> font-size: 13px;
     // Empty: the default font of the system.
     in property <string> font;
-    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    // The scheme is unknown when it follows the system. Only the colours tell then
+    // what the standard widgets have found out, and everything has to match them.
+    property <color> ground: Palette.background;
+    out property <bool> dark: ground.to-hsv().value < 0.5;
 
     public function set-scheme(scheme: int) {
         Palette.color-scheme = scheme == 1 ? ColorScheme.light : scheme == 2 ? ColorScheme.dark : ColorScheme.unknown;

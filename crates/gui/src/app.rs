@@ -116,17 +116,21 @@ macro_rules! dress {
             commander_core::config::Theme::Light => 1,
             commander_core::config::Theme::Dark => 2,
         });
-        $crate::app::style(&$win, theme.get_dark(), 100, |w| {
-            w.global::<commander_ui::Theme>().set_mica(false)
-        });
+        $crate::app::style(
+            &$win,
+            |w| w.global::<commander_ui::Theme>().get_dark(),
+            100,
+            |w| w.global::<commander_ui::Theme>().set_mica(false),
+        );
     }};
 }
 
 /// A window appears some time after `show`, and only then it can get its title bar
 /// and backdrop. `opaque` is called if the system does not draw the backdrop:
-/// otherwise the window would stay transparent.
-pub fn style<W: ComponentHandle + 'static>(win: &W, dark: bool, tries: u32, opaque: fn(&W)) {
-    match crate::platform::style_window(win.window(), dark) {
+/// otherwise the window would stay transparent. The theme of the system is not
+/// known before the window exists, so `dark` is asked every time.
+pub fn style<W: ComponentHandle + 'static>(win: &W, dark: fn(&W) -> bool, tries: u32, opaque: fn(&W)) {
+    match crate::platform::style_window(win.window(), dark(win)) {
         Some(true) => {}
         None if tries > 0 => {
             let win = win.as_weak();

@@ -23,13 +23,18 @@ use std::time::{Duration, Instant};
 
 /// Must be called before the first window is created.
 pub fn prepare() -> Result<(), slint::PlatformError> {
-    use slint::winit_030::winit::dpi::PhysicalPosition;
+    use slint::winit_030::winit::{dpi::PhysicalPosition, window::Theme};
     if std::env::var_os("COMMANDER_SCRIPT").is_none() {
         return Ok(());
     }
     slint::BackendSelector::new()
         .with_winit_window_attributes_hook(|a| {
-            a.with_active(false).with_position(PhysicalPosition::new(-20000, 0))
+            // The windows believe that the system is dark or light.
+            let theme = std::env::var("COMMANDER_SYSTEM_THEME").ok().map(|t| match t.as_str() {
+                "dark" => Theme::Dark,
+                _ => Theme::Light,
+            });
+            a.with_active(false).with_position(PhysicalPosition::new(-20000, 0)).with_theme(theme)
         })
         .select()
 }
