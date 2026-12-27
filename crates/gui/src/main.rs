@@ -9,6 +9,7 @@ mod files;
 mod grid;
 mod icons;
 mod page;
+mod pages;
 mod platform;
 mod rows;
 #[cfg(feature = "script")]

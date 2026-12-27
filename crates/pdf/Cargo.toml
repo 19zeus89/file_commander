@@ -1,0 +1,10 @@
+[package]
+name = "commander-pdf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+commander-core = { workspace = true }
+hayro = "0.10"

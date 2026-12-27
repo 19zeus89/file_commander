@@ -1320,3 +1320,51 @@ msgstr "Выделено строк"
 
 msgid "Too much text is selected to be copied"
 msgstr "Выделено слишком много текста, чтобы его скопировать"
+
+msgid "Pages of the document"
+msgstr "Страницы документа"
+
+msgid "Smaller"
+msgstr "Мельче"
+
+msgid "Larger"
+msgstr "Крупнее"
+
+msgid "Fit the width of the page"
+msgstr "Страница по ширине"
+
+msgid "Fit the whole page"
+msgstr "Страница целиком"
+
+msgid "Page"
+msgstr "Страница"
+
+msgid "Opening…"
+msgstr "Открывается…"
+
+msgid "Selected pages"
+msgstr "Выделено страниц"
+
+msgid "Found on page"
+msgstr "Найдено на странице"
+
+msgid "The text is still being read, pages"
+msgstr "Текст ещё читается, страниц"
+
+msgid "There is no text in the document, only pictures"
+msgstr "В документе нет текста, только изображения"
+
+msgid "The document is protected by a password"
+msgstr "Документ защищён паролем"
+
+msgid "This is not a PDF document, or it is damaged"
+msgstr "Это не документ PDF, или он повреждён"
+
+msgid "The document is too large to be shown page by page"
+msgstr "Документ слишком большой, чтобы показать его постранично"
+
+msgid "The document cannot be read"
+msgstr "Не удалось прочитать документ"
+
+msgid "This page cannot be shown"
+msgstr "Эту страницу показать не удалось"

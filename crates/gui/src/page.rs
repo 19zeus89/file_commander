@@ -4,7 +4,8 @@
 
 use commander_core::lines::{Lines, Needle};
 use commander_ui::{PageBox, PagePicture, PageRun};
-use slint::{Model, VecModel};
+use slint::{Image, Model, VecModel};
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -40,10 +41,22 @@ pub struct Scene {
     pub runs: Vec<PageRun>,
     pub boxes: Vec<PageBox>,
     pub pictures: Vec<PagePicture>,
+    /// Pages of a document, and the sharper pictures of their parts.
+    pub sheets: Vec<Sheet>,
+    pub details: Vec<Sheet>,
     /// Numbers of the lines; they stay when the text is scrolled sideways.
     pub numbers: Vec<PageRun>,
     /// The width of the place for them.
     pub gutter: f32,
+}
+
+/// A large picture: a page or a part of it.
+pub struct Sheet {
+    /// Tells the picture from all the others.
+    pub key: u64,
+    pub image: Image,
+    /// The left and upper edge, the width and the height.
+    pub place: (f32, f32, f32, f32),
 }
 
 /// What stands out in the text.
@@ -68,6 +81,8 @@ pub mod tone {
     pub const FAINT: i32 = 9;
     pub const FUNCTION: i32 = 10;
     pub const TYPE: i32 = 11;
+    /// On white paper in the dark theme, too.
+    pub const PAPER: i32 = 12;
 }
 
 /// Kinds of the boxes, see `Page` in viewer.slint.
@@ -82,6 +97,8 @@ pub mod kind {
     pub const UNCHECKED: i32 = 7;
     pub const CHECKED: i32 = 8;
     pub const FOUND: i32 = 9;
+    pub const SELECTED_ON_PAPER: i32 = 10;
+    pub const FOUND_ON_PAPER: i32 = 11;
 }
 
 fn run(text: &str, x: f32, y: f32, face: Face, tone: i32) -> PageRun {
@@ -227,6 +244,45 @@ pub fn update<T: Clone + PartialEq + 'static>(model: &VecModel<T>, new: Vec<T>) 
     }
 }
 
+/// The large pictures in the window. Every picture keeps its row while it is
+/// seen, because the window takes much time to load it again.
+#[derive(Default)]
+pub struct Sheets {
+    keys: RefCell<Vec<Option<u64>>>,
+    pub images: Rc<VecModel<Image>>,
+    pub places: Rc<VecModel<PageBox>>,
+}
+
+impl Sheets {
+    pub fn update(&self, sheets: Vec<Sheet>) {
+        let mut keys = self.keys.borrow_mut();
+        let gone = |k: &Option<u64>| !sheets.iter().any(|s| Some(s.key) == *k);
+        let mut free: Vec<usize> = (0..keys.len()).filter(|i| gone(&keys[*i])).rev().collect();
+        let mut places = vec![PageBox::default(); keys.len()];
+        for Sheet { key, image, place: (x, y, width, height) } in sheets {
+            let row = keys.iter().position(|k| *k == Some(key)).unwrap_or_else(|| {
+                let row = free.pop().unwrap_or_else(|| {
+                    keys.push(None);
+                    places.push(PageBox::default());
+                    self.images.push(Image::default());
+                    keys.len() - 1
+                });
+                keys[row] = Some(key);
+                self.images.set_row_data(row, image);
+                row
+            });
+            places[row] = PageBox { x, y, width, height, kind: 0 };
+        }
+        // The rows stay, but the memory of the pictures is not needed any more.
+        for row in free {
+            if keys[row].take().is_some() {
+                self.images.set_row_data(row, Image::default());
+            }
+        }
+        update(&self.places, places);
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -252,6 +308,22 @@ pub mod tests {
         assert_eq!(word("a  b", 1), (1, 3));
         assert_eq!(word("end", 3), (0, 3));
         assert_eq!(word("", 0), (0, 0));
+    }
+
+    #[test]
+    fn sheets_keep_their_rows() {
+        let s = Sheets::default();
+        let sheet = |key, y| Sheet { key, image: Image::default(), place: (0.0, y, 10.0, 20.0) };
+        let rows = || s.places.iter().map(|p| (p.y, p.width)).collect::<Vec<_>>();
+        s.update(vec![sheet(1, 0.0), sheet(2, 30.0)]);
+        assert_eq!(rows(), [(0.0, 10.0), (30.0, 10.0)]);
+        // The first one is gone, the second one has moved, a new one has come.
+        s.update(vec![sheet(2, 5.0)]);
+        assert_eq!(rows(), [(0.0, 0.0), (5.0, 10.0)]);
+        s.update(vec![sheet(2, 1.0), sheet(3, 31.0), sheet(4, 61.0)]);
+        assert_eq!(rows(), [(31.0, 10.0), (1.0, 10.0), (61.0, 10.0)]);
+        assert_eq!(*s.keys.borrow(), [Some(3), Some(2), Some(4)]);
+        assert_eq!(s.images.row_count(), 3);
     }
 
     #[test]

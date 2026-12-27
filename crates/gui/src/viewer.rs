@@ -4,7 +4,8 @@ use crate::app::{later, App, Child};
 use crate::article::Article;
 use crate::commands::key_name;
 use crate::grid::{Grid, Source};
-use crate::page::{self, Content, Face, Fonts, Marks, Pos, Scene};
+use crate::page::{self, Content, Face, Fonts, Marks, Pos, Scene, Sheets};
+use crate::pages::{self, Fit, Pages};
 use crate::tabs::Tabs;
 use commander_core::highlight::Highlight;
 use commander_core::json::{self, is_json, Json};
@@ -12,6 +13,7 @@ use commander_core::lines::{search, Hit, Lines, Needle};
 use commander_core::markdown::{is_markdown, Doc, Target};
 use commander_core::view::{FileView, TextDoc, ENCODINGS};
 use commander_core::{clip, format, fsutil, tr};
+use commander_pdf::{is_pdf, Trouble};
 use commander_ui::{EditorWindow, MainWindow, PageBox, PagePicture, PageRun, View, ViewerWindow};
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -235,10 +237,12 @@ struct Selection {
 const NO_PREVIEW: i32 = 0;
 const MARKDOWN: i32 = 1;
 const JSON: i32 = 2;
+const PDF: i32 = 3;
 
 enum Preview {
     Markdown(Article),
     Json(Grid, Arc<Json>),
+    Pdf(Pages),
 }
 
 pub struct Viewer {
@@ -254,6 +258,8 @@ pub struct Viewer {
     boxes: Rc<VecModel<PageBox>>,
     pictures: Rc<VecModel<PagePicture>>,
     numbers: Rc<VecModel<PageRun>>,
+    sheets: Sheets,
+    details: Sheets,
     needle: RefCell<Option<Arc<Needle>>>,
     /// The text of the last search.
     sought: RefCell<String>,
@@ -263,9 +269,13 @@ pub struct Viewer {
     message: RefCell<String>,
     /// The end of the file was wanted before its lines had been counted.
     to_end: Cell<bool>,
+    /// Where the pointer was when it moved the page the last time.
+    pan: Cell<Option<(f32, f32)>>,
     timer: Timer,
     drag: Timer,
     colours: Timer,
+    /// Looks for pages that have been drawn.
+    shots: Timer,
 }
 
 impl Child for Viewer {
@@ -274,6 +284,7 @@ impl Child for Viewer {
         self.timer.stop();
         self.drag.stop();
         self.colours.stop();
+        self.shots.stop();
         if let Host::Window(w) = &self.host {
             let _ = w.hide();
         }
@@ -322,7 +333,10 @@ impl Viewer {
         let settings = app.cfg.borrow().settings.clone();
         // A list is walked through quickly, so nothing may take long there.
         let quick = !host.is_pane() || file.size <= PANE_LIMIT;
-        let (preview, formatted) = if file.binary {
+        let pdf = is_pdf(&path);
+        let (preview, formatted) = if pdf {
+            (PDF, true)
+        } else if file.binary {
             (NO_PREVIEW, false)
         } else if is_markdown(&path) && file.size <= MARKDOWN_LIMIT {
             (MARKDOWN, settings.markdown && quick)
@@ -331,7 +345,7 @@ impl Viewer {
         } else {
             (NO_PREVIEW, false)
         };
-        let mode = match (&picture, file.binary) {
+        let mode = match (&picture, file.binary && !pdf) {
             (Some(_), _) => 2,
             (None, true) => 1,
             _ => 0,
@@ -373,15 +387,19 @@ impl Viewer {
             boxes: Default::default(),
             pictures: Default::default(),
             numbers: Default::default(),
+            sheets: Default::default(),
+            details: Default::default(),
             needle: Default::default(),
             sought: Default::default(),
             searching: Default::default(),
             font_size: Cell::new(settings.font_size),
             message: Default::default(),
             to_end: Cell::new(false),
+            pan: Cell::new(None),
             timer: Timer::default(),
             drag: Timer::default(),
             colours: Timer::default(),
+            shots: Timer::default(),
             host,
         });
         let ui = v.ui();
@@ -389,9 +407,17 @@ impl Viewer {
         ui.set_boxes(v.boxes.clone().into());
         ui.set_pictures(v.pictures.clone().into());
         ui.set_numbers(v.numbers.clone().into());
+        ui.set_sheets(v.sheets.places.clone().into());
+        ui.set_sheet_images(v.sheets.images.clone().into());
+        ui.set_details(v.details.places.clone().into());
+        ui.set_detail_images(v.details.images.clone().into());
+        ui.set_hand(0);
         v.connect(app);
         v.watch_index();
         v.colour();
+        if pdf {
+            v.follow_pages();
+        }
         v
     }
 
@@ -428,6 +454,48 @@ impl Viewer {
         });
     }
 
+    /// Shows the pages of a document as soon as they are drawn.
+    fn follow_pages(self: &Rc<Self>) {
+        let v = Rc::downgrade(self);
+        self.shots.start(TimerMode::Repeated, Duration::from_millis(15), move || {
+            let Some(v) = v.upgrade() else { return };
+            let state = match v.preview.borrow_mut().as_mut() {
+                Some(Preview::Pdf(p)) => Some((p.refresh(), p.is_busy(), p.trouble())),
+                _ => None,
+            };
+            let (new, busy, trouble) = state.unwrap_or_default();
+            // The timer goes on when more pages are asked for.
+            if !busy {
+                v.shots.stop();
+            }
+            match trouble {
+                None | Some(Trouble::Password) if new && v.is_formatted() => v.paint(),
+                None | Some(Trouble::Password) => {}
+                Some(t) => v.give_up(t),
+            }
+        });
+    }
+
+    /// The document turned out to be none, so the file is shown as it is.
+    fn give_up(&self, trouble: Trouble) {
+        self.ui().set_preview(NO_PREVIEW);
+        *self.preview.borrow_mut() = None;
+        let mode = if self.file.borrow().binary { 1 } else { 0 };
+        self.set_mode(if self.ui().get_mode() == 0 { mode } else { self.ui().get_mode() });
+        self.say(pages::describe(trouble));
+    }
+
+    /// Does something with the pages if they are on the screen.
+    fn pages<R>(&self, f: impl FnOnce(&mut Pages) -> R) -> Option<R> {
+        if !self.is_formatted() {
+            return None;
+        }
+        match self.preview.borrow_mut().as_mut() {
+            Some(Preview::Pdf(pages)) => Some(f(pages)),
+            _ => None,
+        }
+    }
+
     fn is_formatted(&self) -> bool {
         self.ui().get_mode() == 0 && self.ui().get_preview() != NO_PREVIEW && self.ui().get_formatted()
     }
@@ -456,11 +524,15 @@ impl Viewer {
         match self.preview.borrow_mut().as_mut() {
             Some(Preview::Markdown(article)) => f(article),
             Some(Preview::Json(grid, _)) => f(grid),
+            Some(Preview::Pdf(pages)) => f(pages),
             None => f(&mut *self.grid.borrow_mut()),
         }
     }
 
     fn make_preview(&self) -> Option<Preview> {
+        if self.ui().get_preview() == PDF {
+            return Some(Preview::Pdf(Pages::open(&self.path)));
+        }
         if self.ui().get_preview() == JSON {
             let json = Arc::new(Json::new(&self.file.borrow().text())?);
             let grid = Grid::new(Source::Json(json.clone()), false, self.ui().get_wrap());
@@ -520,6 +592,7 @@ impl Viewer {
         // All the places are marked as long as the search bar is open.
         let needle = if self.ui().get_finding() { self.needle() } else { None };
         let mut scene = Scene::default();
+        self.pages(|p| p.set_density(self.host.window().scale_factor()));
         let (vertical, horizontal) = self.with(|c| {
             c.paint(Marks { selection, needle: needle.as_deref() }, &self.fonts, &mut scene);
             c.bars()
@@ -528,6 +601,19 @@ impl Viewer {
         page::update(&self.pictures, scene.pictures);
         page::update(&self.runs, scene.runs);
         page::update(&self.numbers, scene.numbers);
+        self.sheets.update(scene.sheets);
+        self.details.update(scene.details);
+        let (busy, picture, fit) =
+            self.pages(|p| (p.is_busy(), p.is_picture(), p.fit())).unwrap_or((false, false, Fit::Width));
+        if busy && !self.shots.running() {
+            self.shots.restart();
+        }
+        self.ui().set_fit(match fit {
+            Fit::Width => 0,
+            Fit::Page => 1,
+            Fit::Scale(_) => 2,
+        });
+        self.ui().set_hand(if self.pan.get().is_some() { 2 } else { picture as i32 });
         self.ui().set_gutter(scene.gutter);
         self.ui().set_bar_at(vertical.at);
         self.ui().set_bar_size(vertical.size);
@@ -564,6 +650,15 @@ impl Viewer {
         if self.ui().get_mode() == 2 {
             let s = self.ui().get_picture().size();
             parts.push(format!("{} × {}", s.width, s.height));
+        } else if let Some((open, page, count, zoom)) =
+            self.pages(|p| (p.is_open(), p.page() + 1, p.count(), p.zoom()))
+        {
+            if open {
+                parts.push(format!("{}: {page} / {count}", tr("Page")));
+                parts.push(format!("{:.0} %", zoom * 100.0));
+            } else if self.pages(|p| p.trouble()).flatten().is_none() {
+                parts.push(tr("Opening…"));
+            }
         } else {
             let last = |l: &dyn Lines| l.number(l.count().saturating_sub(1));
             let count = json.as_deref().map_or_else(|| last(&*f), |j| last(j));
@@ -586,7 +681,8 @@ impl Viewer {
                 let text = self.with(|c| page::text(c, (a, b), COPY_LIMIT));
                 (tr("Selected"), text.chars().count())
             } else {
-                (tr("Selected lines"), self.with(|c| c.number(b.line) - c.number(a.line) + 1))
+                let what = if self.pages(|_| ()).is_some() { "Selected pages" } else { "Selected lines" };
+                (tr(what), self.with(|c| c.number(b.line) - c.number(a.line) + 1))
             };
             parts.push(format!("{what}: {}", format::grouped(count as u64)));
         }
@@ -631,8 +727,12 @@ impl Viewer {
         let on = !self.is_formatted();
         self.ui().set_formatted(on);
         let settings = &mut app.cfg.borrow_mut().settings;
-        let kept = if preview == JSON { &mut settings.json } else { &mut settings.markdown };
-        *kept = on;
+        match preview {
+            JSON => settings.json = on,
+            MARKDOWN => settings.markdown = on,
+            // Pages are always what a document is opened for.
+            _ => {}
+        }
         self.set_mode(0);
     }
 
@@ -669,6 +769,33 @@ impl Viewer {
         self.select(Pos::default(), end);
         self.message.borrow_mut().clear();
         self.paint();
+        if let Some((read, count)) = self.pages(|p| (p.text().pages(), p.count())).filter(|(a, b)| a < b) {
+            self.say(format!("{}: {read} / {count}", tr("The text is still being read, pages")));
+        }
+    }
+
+    fn rescale(&self, kind: i32) {
+        self.pages(|p| match kind {
+            1 => p.zoom_by(1.25, None),
+            -1 => p.zoom_by(0.8, None),
+            2 => p.set_fit(Fit::Page),
+            _ => p.set_fit(Fit::Width),
+        });
+        self.paint();
+    }
+
+    /// Zooms with the wheel; the place under the pointer stays there.
+    fn zoom_at(&self, delta: f32, x: f32, y: f32) {
+        self.pages(|p| p.zoom_by(1.2f64.powf(delta as f64 / 60.0), Some((x, y))));
+        self.paint();
+    }
+
+    fn turn(&self, forward: bool) {
+        if self.pages(|p| p.turn(forward)).is_some() {
+            return self.paint();
+        }
+        let page = self.host.page_height() - 24.0;
+        self.scroll(0.0, if forward { page } else { -page });
     }
 
     fn scroll(&self, dx: f32, dy: f32) {
@@ -678,9 +805,9 @@ impl Viewer {
     }
 
     fn key(&self, app: &Rc<App>, name: &str) -> bool {
-        let page = self.host.page_height() - 24.0;
         let zoom = self.ui().get_zoom();
         let is_image = self.ui().get_mode() == 2;
+        let is_paged = self.pages(|_| ()).is_some();
         match name {
             "Ctrl+F" | "F7" | "/" => self.ui().invoke_open_search(),
             "Ctrl+C" | "Ctrl+Ins" => self.copy(),
@@ -698,12 +825,16 @@ impl Viewer {
                 self.ui().set_zoom(if zoom == 0.0 { 0.8 } else { (zoom * 0.8).max(0.05) });
             }
             "0" if is_image => self.ui().set_zoom(0.0),
+            "+" | "=" if is_paged => self.rescale(1),
+            "-" if is_paged => self.rescale(-1),
+            "0" if is_paged => self.rescale(0),
+            "9" if is_paged => self.rescale(2),
             "Down" => self.scroll(0.0, 48.0),
             "Up" => self.scroll(0.0, -48.0),
             "Left" => self.scroll(-48.0, 0.0),
             "Right" => self.scroll(48.0, 0.0),
-            "PgDn" | "Space" => self.scroll(0.0, page),
-            "PgUp" | "Backspace" => self.scroll(0.0, -page),
+            "PgDn" | "Space" => self.turn(true),
+            "PgUp" | "Backspace" => self.turn(false),
             "Home" | "Ctrl+Home" => self.slide(true, 0.0),
             "End" | "Ctrl+End" => self.slide(true, 1.0),
             _ => return false,
@@ -712,13 +843,32 @@ impl Viewer {
     }
 
     fn slide(&self, vertical: bool, at: f32) {
-        self.to_end.set(vertical && at == 1.0 && !self.file.borrow().is_indexed());
+        let counted = self.pages(|_| ()).is_some() || self.file.borrow().is_indexed();
+        self.to_end.set(vertical && at == 1.0 && !counted);
         self.with(|c| c.scroll_to(vertical, at));
         self.paint();
     }
 
     fn pointer(self: &Rc<Self>, app: &Rc<App>, kind: i32, x: f32, y: f32, shift: bool) {
         let hit = || self.with(|c| c.hit(x, y, &self.fonts));
+        // The page is moved with the middle button, and with the left one where
+        // there is nothing to select.
+        let grabs = kind == 5 || kind == 0 && self.pages(|p| p.is_picture()) == Some(true);
+        match (kind, self.pan.get()) {
+            _ if grabs => {
+                self.pan.set(Some((x, y)));
+                return self.ui().set_hand(2);
+            }
+            (1, Some((px, py))) => {
+                self.pan.set(Some((x, y)));
+                return self.scroll(px - x, py - y);
+            }
+            (2 | 4, Some(_)) => {
+                self.pan.set(None);
+                return self.paint();
+            }
+            _ => {}
+        }
         match kind {
             // Pressed.
             0 => {
@@ -866,6 +1016,8 @@ impl Viewer {
         on!(on_edit, |v, app| edit(&app, &v.path));
         on!(on_resized, |v, app, _w, _h| v.resize());
         on!(on_wheel, |v, app, x, y| v.scroll(x, y));
+        on!(on_rescale, |v, app, kind| v.rescale(kind));
+        on!(on_zoom_at, |v, app, delta, x, y| v.zoom_at(delta, x, y));
         on!(on_slide, |v, app, vertical, at| v.slide(vertical, at));
         on!(on_pointer, |v, app, kind, x, y, shift| v.pointer(&app, kind, x, y, shift));
         if self.host.is_pane() {
@@ -910,6 +1062,10 @@ impl Viewer {
 
     fn found(&self, needle: &str, hit: Option<Hit>) {
         let Some(hit) = hit else {
+            let empty = |p: &mut Pages| p.text().is_complete() && p.text().count() == 0;
+            if self.pages(empty) == Some(true) {
+                return self.say(tr("There is no text in the document, only pictures"));
+            }
             return self.say(format!("{}: {needle}", tr("Not found")));
         };
         let place = |(line, at)| Pos::new(line, at);
@@ -921,9 +1077,10 @@ impl Viewer {
         });
         // Paragraphs of a document have no numbers anybody knows.
         let numbered = !self.is_formatted() || self.json().is_some();
-        *self.message.borrow_mut() = match numbered {
-            true => format!("{}: {}", tr("Line"), format::grouped(number as u64)),
-            false => String::new(),
+        *self.message.borrow_mut() = match self.pages(|_| ()) {
+            Some(()) => format!("{}: {number}", tr("Found on page")),
+            None if numbered => format!("{}: {}", tr("Line"), format::grouped(number as u64)),
+            None => String::new(),
         };
         self.paint();
     }
@@ -951,7 +1108,8 @@ impl Viewer {
         let stop = Arc::new(AtomicBool::new(false));
         self.searching.replace(stop.clone()).store(true, Ordering::Relaxed);
         let json = self.json();
-        if self.is_formatted() && json.is_none() {
+        let pages = self.pages(|p| p.text().clone());
+        if self.is_formatted() && json.is_none() && pages.is_none() {
             let hit = match &*self.preview.borrow() {
                 Some(Preview::Markdown(article)) => search(article, &needle, from, back, &stop),
                 _ => None,
@@ -966,9 +1124,10 @@ impl Viewer {
         let (send, answer) = std::sync::mpsc::channel();
         let text = needle.text.clone();
         std::thread::spawn(move || {
-            let hit = match json {
-                Some(json) => search(&*json, &needle, from, back, &stop),
-                None => search(&file, &needle, from, back, &stop),
+            let hit = match (json, pages) {
+                (Some(json), _) => search(&*json, &needle, from, back, &stop),
+                (_, Some(text)) => search(&*text, &needle, from, back, &stop),
+                _ => search(&file, &needle, from, back, &stop),
             };
             if !stop.load(Ordering::Relaxed) {
                 let _ = send.send(hit);

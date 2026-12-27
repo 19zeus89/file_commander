@@ -14,7 +14,7 @@ export struct PageRun {
     mono: bool,
     // 0: normal, 1: secondary, 2: link; in JSON and code 3: key, 4: string,
     // 5: number, 6: word, 7: comment, 8: mistake; 9: number of a line; in code
-    // 10: function, 11: type
+    // 10: function, 11: type; 12: on white paper
     tone: int,
 }
 
@@ -24,7 +24,8 @@ export struct PageBox {
     width: length,
     height: length,
     // 0: selection, 1: code, 2: quotation, 3: line, 4: header of a table,
-    // 5: strikethrough, 6: dot, 7: empty check box, 8: checked one, 9: found
+    // 5: strikethrough, 6: dot, 7: empty check box, 8: checked one, 9: found;
+    // on white paper 10: selection, 11: found
     kind: int,
 }
 
@@ -96,7 +97,37 @@ component RunText inherits Text {
         : run.tone == 7 ? Theme.syntax-comment
         : run.tone == 8 ? Theme.danger
         : run.tone == 10 ? Theme.syntax-function
-        : run.tone == 11 ? Theme.syntax-type : Theme.text-tertiary;
+        : run.tone == 11 ? Theme.syntax-type
+        : run.tone == 12 ? #5c5c5c : Theme.text-tertiary;
+}
+
+// Pages of a document, or sharper pictures of their parts. Every picture stays
+// in its row, as loading it takes time.
+component Sheets inherits Rectangle {
+    in property <[PageBox]> places;
+    in property <[image]> images;
+    in property <bool> paper;
+    for place[i] in root.places: Rectangle {
+        visible: place.width > 0px;
+        x: place.x;
+        y: place.y;
+        width: place.width;
+        height: place.height;
+        background: root.paper ? white : transparent;
+        if root.paper: Rectangle {
+            x: -1px;
+            y: -1px;
+            width: parent.width + 2px;
+            height: parent.height + 2px;
+            border-width: 1px;
+            border-color: Theme.control-border;
+        }
+        Image {
+            width: 100%;
+            height: 100%;
+            source: root.images[i];
+        }
+    }
 }
 
 // Draws what the program has laid out and tells it where the mouse is.
@@ -104,6 +135,14 @@ component Page inherits Rectangle {
     in property <[PageRun]> runs;
     in property <[PageBox]> boxes;
     in property <[PagePicture]> pictures;
+    in property <[PageBox]> sheets;
+    in property <[image]> sheet-images;
+    in property <[PageBox]> details;
+    in property <[image]> detail-images;
+    // The wheel zooms while Ctrl is held down.
+    in property <bool> zooms;
+    // 0: text is selected, 1: the page can be moved, 2: it is being moved
+    in property <int> hand;
     in property <[PageRun]> numbers;
     // The place for the numbers; the text disappears behind it.
     in property <length> gutter;
@@ -112,9 +151,11 @@ component Page inherits Rectangle {
     in property <float> bar-size: 1;
     in property <float> side-at;
     in property <float> side-size: 1;
-    // 0: pressed, 1: dragged, 2: released, 3: moved, 4: cancelled
+    // 0: pressed, 1: dragged, 2: released, 3: moved, 4: cancelled, 5: the middle
+    // button pressed
     callback pointer(int, length, length, bool);
     callback wheel(length, length);
+    callback zoom(length, length, length);
     callback slide(bool, float);
     callback resized(length, length);
     callback menu(length, length);
@@ -135,6 +176,8 @@ component Page inherits Rectangle {
             x: root.gutter;
             width: parent.width - self.x;
             clip: true;
+            Sheets { width: 100%; height: 100%; paper: true; places: root.sheets; images: root.sheet-images; }
+            Sheets { width: 100%; height: 100%; places: root.details; images: root.detail-images; }
             for box in root.boxes: Rectangle {
                 x: box.x - root.gutter;
                 y: box.y;
@@ -151,7 +194,9 @@ component Page inherits Rectangle {
                     : box.kind == 5 ? Theme.text
                     : box.kind == 6 ? Theme.text-secondary
                     : box.kind == 8 ? Theme.accent
-                    : box.kind == 9 ? Theme.found : transparent;
+                    : box.kind == 9 ? Theme.found
+                    : box.kind == 10 ? #0067c04d
+                    : box.kind == 11 ? #ffb90066 : transparent;
                 if box.kind == 8: Icon { size: 11px; source: Icons.check; tint: Theme.on-accent; }
             }
             for picture in root.pictures: Image {
@@ -167,12 +212,20 @@ component Page inherits Rectangle {
             }
         }
         TouchArea {
-            mouse-cursor: root.over-link ? MouseCursor.pointer : MouseCursor.text;
+            // The middle button is held down.
+            property <bool> middle;
+            mouse-cursor: root.over-link ? MouseCursor.pointer
+                : root.hand == 2 ? MouseCursor.grabbing
+                : root.hand == 1 ? MouseCursor.grab : MouseCursor.text;
             pointer-event(e) => {
                 if (e.kind == PointerEventKind.move) {
-                    root.pointer(self.pressed ? 1 : 3, self.mouse-x, self.mouse-y, e.modifiers.shift);
+                    root.pointer(self.pressed || self.middle ? 1 : 3, self.mouse-x, self.mouse-y, e.modifiers.shift);
                 } else if (e.kind == PointerEventKind.cancel) {
+                    self.middle = false;
                     root.pointer(4, self.mouse-x, self.mouse-y, false);
+                } else if (e.button == PointerEventButton.middle) {
+                    self.middle = e.kind == PointerEventKind.down;
+                    root.pointer(self.middle ? 5 : 2, self.mouse-x, self.mouse-y, false);
                 } else if (e.button == PointerEventButton.left) {
                     root.pointer(e.kind == PointerEventKind.down ? 0 : 2, self.mouse-x, self.mouse-y, e.modifiers.shift);
                 } else if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
@@ -180,7 +233,8 @@ component Page inherits Rectangle {
                 }
             }
             scroll-event(e) => {
-                if (e.modifiers.shift && e.delta-x == 0px) { root.wheel(-e.delta-y, 0px); }
+                if (e.modifiers.control && root.zooms) { root.zoom(e.delta-y, self.mouse-x, self.mouse-y); }
+                else if (e.modifiers.shift && e.delta-x == 0px) { root.wheel(-e.delta-y, 0px); }
                 else { root.wheel(-e.delta-x, -e.delta-y); }
                 return accept;
             }
@@ -216,10 +270,14 @@ export global View {
     // 0: text, 1: hex, 2: image
     in property <int> mode;
     in property <bool> has-image;
-    // What can be shown formatted (0: nothing, 1: Markdown, 2: JSON) and whether
-    // it is.
+    // What can be shown formatted (0: nothing, 1: Markdown, 2: JSON, 3: pages of
+    // a PDF document) and whether it is.
     in property <int> preview;
     in property <bool> formatted;
+    out property <bool> paged: root.preview == 3 && root.formatted && root.mode == 0;
+    // How the pages fill the window: 0: by the width, 1: as a whole, 2: neither
+    in property <int> fit;
+    in property <int> hand;
     in property <bool> wrap: true;
     in property <image> picture;
     in property <[string]> encodings;
@@ -232,6 +290,10 @@ export global View {
     in property <[PageRun]> runs;
     in property <[PageBox]> boxes;
     in property <[PagePicture]> pictures;
+    in property <[PageBox]> sheets;
+    in property <[image]> sheet-images;
+    in property <[PageBox]> details;
+    in property <[image]> detail-images;
     in property <[PageRun]> numbers;
     in property <length> gutter;
     in property <bool> over-link;
@@ -258,6 +320,9 @@ export global View {
     callback edit();
     callback pointer(int, length, length, bool);
     callback wheel(length, length);
+    // Pages: 1: larger, -1: smaller, 0: as wide as the window, 2: whole pages
+    callback rescale(int);
+    callback zoom-at(length, length, length);
     callback slide(bool, float);
     callback resized(length, length);
 
@@ -364,15 +429,22 @@ export component ViewPane inherits Rectangle {
                     icon: Icons.eye;
                     checked: View.mode == 0 && View.formatted;
                     tint: self.checked ? Theme.accent-text : Theme.text;
-                    tip: (View.preview == 2 ? @tr("Formatted JSON") : @tr("Formatted Markdown")) + " (M)";
+                    tip: (View.preview == 3 ? @tr("Pages of the document") : View.preview == 2 ? @tr("Formatted JSON") : @tr("Formatted Markdown")) + " (M)";
                     clicked => { View.toggle-formatted(); }
                 }
-                if root.ready && View.mode == 0 && !(View.preview == 1 && View.formatted): ToolButton { text: root.compact ? "" : @tr("Wrap"); icon: Icons.flat; checked: View.wrap; tip: @tr("Wrap") + " (W)"; clicked => { View.toggle-wrap(); } }
+                if root.ready && View.paged: ToolButton { icon: Icons.zoomout; tip: @tr("Smaller") + " (-)"; clicked => { View.rescale(-1); } }
+                if root.ready && View.paged: ToolButton { icon: Icons.zoomin; tip: @tr("Larger") + " (+)"; clicked => { View.rescale(1); } }
+                if root.ready && View.paged: ToolButton {
+                    icon: View.fit == 1 ? Icons.fitwidth : Icons.fitpage;
+                    tip: View.fit == 1 ? @tr("Fit the width of the page") + " (0)" : @tr("Fit the whole page") + " (9)";
+                    clicked => { View.rescale(View.fit == 1 ? 0 : 2); }
+                }
+                if root.ready && View.mode == 0 && !View.paged && !(View.preview == 1 && View.formatted): ToolButton { text: root.compact ? "" : @tr("Wrap"); icon: Icons.flat; checked: View.wrap; tip: @tr("Wrap") + " (W)"; clicked => { View.toggle-wrap(); } }
                 if root.ready: ToolButton { icon: Icons.search; tip: @tr("Search") + " (Ctrl+F)"; clicked => { View.open-search(); } }
                 if root.ready && View.mode != 2: ToolButton { icon: Icons.copy; tip: @tr("Copy the selection") + " (Ctrl+C)"; clicked => { View.copy(); } }
                 if root.ready: ToolButton { icon: Icons.edit; tip: @tr("Edit") + " (F4)"; clicked => { View.edit(); } }
                 if !root.compact: Rectangle { horizontal-stretch: 1; }
-                if root.ready && View.mode != 2 && root.roomy: ComboBox {
+                if root.ready && View.mode != 2 && !View.paged && root.roomy: ComboBox {
                     width: root.compact ? 130px : 160px;
                     model: View.encodings;
                     current-index <=> View.encoding;
@@ -412,6 +484,12 @@ export component ViewPane inherits Rectangle {
                     runs: View.runs;
                     boxes: View.boxes;
                     pictures: View.pictures;
+                    sheets: View.sheets;
+                    sheet-images: View.sheet-images;
+                    details: View.details;
+                    detail-images: View.detail-images;
+                    zooms: View.paged;
+                    hand: View.hand;
                     numbers: View.numbers;
                     gutter: View.gutter;
                     over-link: View.over-link;
@@ -424,6 +502,7 @@ export component ViewPane inherits Rectangle {
                         View.pointer(kind, x, y, shift);
                     }
                     wheel(x, y) => { View.wheel(x, y); }
+                    zoom(delta, x, y) => { View.zoom-at(delta, x, y); }
                     slide(vertical, at) => { View.slide(vertical, at); }
                     resized(w, h) => { View.resized(w, h); }
                     menu(x, y) => {

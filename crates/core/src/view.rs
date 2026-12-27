@@ -62,6 +62,17 @@ pub fn is_binary(head: &[u8]) -> bool {
     e != encoding_rs::UTF_16LE && e != encoding_rs::UTF_16BE && head.contains(&0)
 }
 
+/// Whether the beginning of a file is not a text that somebody could read: there
+/// are zero bytes or many of the signs that no text has.
+fn is_unreadable(head: &[u8]) -> bool {
+    let e = guess_encoding(head, false);
+    if e == encoding_rs::UTF_16LE || e == encoding_rs::UTF_16BE {
+        return false;
+    }
+    let strange = |b: &&u8| matches!(**b, 1..=8 | 14..=26 | 28..=31);
+    is_binary(head) || head.iter().filter(strange).count() * 50 > head.len()
+}
+
 /// The place of every such line is remembered; the others are found from it.
 /// So the index of a file of many gigabytes takes only a few megabytes.
 const STEP: usize = 64;
@@ -126,7 +137,7 @@ impl FileView {
         let mut v = FileView {
             path: path.to_path_buf(),
             size,
-            binary: is_binary(&head),
+            binary: is_unreadable(&head),
             encoding: guess_encoding(&head, head.len() as u64 == size),
             file: Mutex::new(file),
             index: Arc::default(),
@@ -694,6 +705,11 @@ mod tests {
         assert_eq!((v.line(0), v.line(1), v.binary), ("ab".into(), "cd".into(), false));
         let (_t, v) = view(&[1, 0, 2, 0, 0, 0, 7, 255]);
         assert!(v.binary);
+        // Without zero bytes, too, but colours for a terminal are still a text.
+        let noise: Vec<u8> = (0..3000u32).map(|i| (i * 7919 % 255) as u8 + 1).collect();
+        assert!(view(&noise).1.binary);
+        assert!(!view("\x1b[32mok\x1b[0m\ttext\x0c\r\n".as_bytes()).1.binary);
+        assert!(!view(b"").1.binary);
     }
 
     #[test]
