@@ -1,0 +1,90 @@
+name: macOS
+
+# Run by hand from the Actions tab; a change of this file runs it too.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/macos.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Package
+        run: |
+          app=dist/Commander.app/Contents
+          mkdir -p "$app/MacOS" "$app/Resources"
+
+          # One file for both Apple silicon and Intel.
+          lipo -create -output "$app/MacOS/commander" \
+            target/{aarch64,x86_64}-apple-darwin/release/commander
+          lipo -create -output dist/commander-tui \
+            target/{aarch64,x86_64}-apple-darwin/release/commander-tui
+
+          # Without an icon the program still works.
+          if sips -s format png -z 512 512 assets/commander.ico --out icon.png; then
+            mkdir icon.iconset
+            for size in 16 32 128 256; do
+              sips -z $size $size icon.png --out icon.iconset/icon_${size}x${size}.png
+              sips -z $((size * 2)) $((size * 2)) icon.png --out icon.iconset/icon_${size}x${size}@2x.png
+            done
+            iconutil -c icns icon.iconset -o "$app/Resources/commander.icns"
+          else
+            echo "::warning::no icon"
+          fi
+
+          cat > "$app/Info.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Commander</string>
+            <key>CFBundleIdentifier</key><string>io.github.19zeus89.commander</string>
+            <key>CFBundleExecutable</key><string>commander</string>
+            <key>CFBundleIconFile</key><string>commander</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.1.0</string>
+            <key>CFBundleVersion</key><string>0.1.0</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$app/Info.plist"
+
+          # Ad hoc signature: not notarized, but Apple silicon runs it.
+          codesign --force --sign - dist/commander-tui
+          codesign --force --deep --sign - dist/Commander.app
+          cp LICENSE dist/
+
+          # ditto keeps the executable bits, which the artifact upload would lose.
+          ditto -c -k dist Commander-macos.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Commander-macos
+          path: Commander-macos.zip
+
+      # After the upload: a failing test still leaves a program to try.
+      - name: Test
+        run: cargo test --release --locked --workspace --target aarch64-apple-darwin
