@@ -12,8 +12,9 @@ export struct PageRun {
     weight: int,
     italic: bool,
     mono: bool,
-    // 0: normal, 1: secondary, 2: link; in JSON 3: key, 4: string, 5: number,
-    // 6: word, 7: comment, 8: mistake; 9: number of a line
+    // 0: normal, 1: secondary, 2: link; in JSON and code 3: key, 4: string,
+    // 5: number, 6: word, 7: comment, 8: mistake; 9: number of a line; in code
+    // 10: function, 11: type
     tone: int,
 }
 
@@ -93,7 +94,9 @@ component RunText inherits Text {
         : run.tone == 5 ? Theme.syntax-number
         : run.tone == 6 ? Theme.syntax-word
         : run.tone == 7 ? Theme.syntax-comment
-        : run.tone == 8 ? Theme.danger : Theme.text-tertiary;
+        : run.tone == 8 ? Theme.danger
+        : run.tone == 10 ? Theme.syntax-function
+        : run.tone == 11 ? Theme.syntax-type : Theme.text-tertiary;
 }
 
 // Draws what the program has laid out and tells it where the mouse is.
@@ -204,18 +207,12 @@ component Page inherits Rectangle {
     }
 }
 
-export component ViewerWindow inherits Window {
-    in property <string> caption;
-    title: root.caption;
-    preferred-width: 920px;
-    preferred-height: 680px;
-    min-width: 580px;
-    min-height: 260px;
-    icon: Icons.app;
-    background: Theme.window;
-    default-font-size: 13px;
-    default-font-family: Theme.font;
-
+// What the viewer shows. Every window has its own copy of a global, so the same
+// program code serves the window of the viewer and the quick view of the main one.
+export global View {
+    in property <string> title;
+    // Shown instead of a file if it is not empty.
+    in property <string> empty;
     // 0: text, 1: hex, 2: image
     in property <int> mode;
     in property <bool> has-image;
@@ -244,10 +241,9 @@ export component ViewerWindow inherits Window {
     in property <float> side-at;
     in property <float> side-size: 1;
 
-    private property <bool> menu-open;
-    private property <length> menu-x;
-    private property <length> menu-y;
-    private property <int> menu-item: -1;
+    in-out property <bool> menu-open;
+    in-out property <length> menu-x;
+    in-out property <length> menu-y;
 
     callback key(string, bool, bool, bool) -> bool;
     callback set-mode(int);
@@ -265,31 +261,28 @@ export component ViewerWindow inherits Window {
     callback slide(bool, float);
     callback resized(length, length);
 
-    out property <length> page-width: page.view-width;
-    out property <length> page-height: page.view-height;
-
     // Counts the requests to search, so that the bar gets the focus every time.
-    private property <int> asked;
+    out property <int> asked;
     public function open-search() {
         root.finding = true;
         root.asked += 1;
     }
-    changed needle => { root.sought(); }
-    changed finding => {
-        if (!root.finding) { keys.focus(); }
-        root.sought();
-    }
+    // The same for the page.
+    out property <int> wanted;
+    public function focus-page() { root.wanted += 1; }
+}
 
-    public function focus-page() { keys.focus(); }
-
-    // Text is measured by the same means that draw it.
+// Text is measured by the same means that draw it.
+export component Probe inherits Rectangle {
+    visible: false;
+    width: 0px;
+    height: 0px;
     private property <string> probe-text;
     private property <length> probe-size: 13px;
     private property <int> probe-weight: 400;
     private property <bool> probe-italic;
     private property <bool> probe-mono;
     probe := Text {
-        visible: false;
         text: root.probe-text;
         font-size: root.probe-size;
         font-weight: root.probe-weight;
@@ -318,104 +311,144 @@ export component ViewerWindow inherits Window {
         let letters = probe.font-metrics.ascent - probe.font-metrics.descent;
         return (probe.preferred-height - letters) / 2 + probe.font-metrics.ascent;
     }
+}
+
+// The viewer itself, in a window of its own or (compact) over a panel.
+export component ViewPane inherits Rectangle {
+    in property <bool> compact;
+    // There is room for the choice of the encoding.
+    in property <bool> roomy: true;
+    callback focused();
+    out property <length> page-width: page.view-width;
+    out property <length> page-height: page.view-height;
+    private property <bool> ready: View.empty == "";
+
+    private property <string> needle: View.needle;
+    changed needle => { View.sought(); }
+    private property <bool> finding: View.finding;
+    changed finding => {
+        // The quick view that is being closed leaves the focus to the list.
+        if (!View.finding && root.visible) { keys.focus(); }
+        View.sought();
+    }
+    private property <int> wanted: View.wanted;
+    changed wanted => { keys.focus(); }
 
     keys := FocusScope {
-        init => { self.focus(); }
+        init => { if (!root.compact) { self.focus(); } }
+        focus-gained => { root.focused(); }
         key-pressed(e) => {
-            return root.key(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+            return View.key(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
         }
 
         VerticalLayout {
             HorizontalLayout {
-                height: 44px;
-                padding: 6px;
+                height: root.compact ? 36px : 44px;
+                padding: root.compact ? 2px : 6px;
+                padding-left: root.compact ? 14px : 6px;
                 spacing: 2px;
-                ToolButton { text: @tr("Text"); icon: Icons.brief; checked: root.mode == 0; tip: "1"; clicked => { root.set-mode(0); } }
-                ToolButton { text: @tr("Hex"); icon: Icons.hash; checked: root.mode == 1; tip: "3"; clicked => { root.set-mode(1); } }
-                if root.has-image: ToolButton { text: @tr("Image"); icon: Icons.quickview; checked: root.mode == 2; tip: "6"; clicked => { root.set-mode(2); } }
-                VerticalLayout { alignment: center; padding-left: 4px; padding-right: 4px; VLine { } }
-                if root.preview != 0: ToolButton {
-                    icon: Icons.eye;
-                    checked: root.mode == 0 && root.formatted;
-                    tint: self.checked ? Theme.accent-text : Theme.text;
-                    tip: (root.preview == 2 ? @tr("Formatted JSON") : @tr("Formatted Markdown")) + " (M)";
-                    clicked => { root.toggle-formatted(); }
+                if root.compact: Text {
+                    text: View.title;
+                    font-weight: 600;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    min-width: 40px;
                 }
-                if root.mode == 0 && !(root.preview == 1 && root.formatted): ToolButton { text: @tr("Wrap"); icon: Icons.flat; checked: root.wrap; tip: "W"; clicked => { root.toggle-wrap(); } }
-                ToolButton { icon: Icons.search; tip: @tr("Search") + " (Ctrl+F)"; clicked => { root.open-search(); } }
-                if root.mode != 2: ToolButton { icon: Icons.copy; tip: @tr("Copy the selection") + " (Ctrl+C)"; clicked => { root.copy(); } }
-                ToolButton { icon: Icons.edit; tip: @tr("Edit") + " (F4)"; clicked => { root.edit(); } }
-                Rectangle { horizontal-stretch: 1; }
-                if root.mode != 2: ComboBox {
-                    width: 160px;
-                    model: root.encodings;
-                    current-index <=> root.encoding;
-                    selected => { root.set-encoding(self.current-index); keys.focus(); }
+                if root.ready: ToolButton { text: root.compact ? "" : @tr("Text"); icon: Icons.brief; checked: View.mode == 0; tip: @tr("Text") + " (1)"; clicked => { View.set-mode(0); } }
+                if root.ready: ToolButton { text: root.compact ? "" : @tr("Hex"); icon: Icons.hash; checked: View.mode == 1; tip: @tr("Hex") + " (3)"; clicked => { View.set-mode(1); } }
+                if root.ready && View.has-image: ToolButton { text: root.compact ? "" : @tr("Image"); icon: Icons.quickview; checked: View.mode == 2; tip: @tr("Image") + " (6)"; clicked => { View.set-mode(2); } }
+                if root.ready: VerticalLayout { alignment: center; padding-left: 4px; padding-right: 4px; VLine { } }
+                if root.ready && View.preview != 0: ToolButton {
+                    icon: Icons.eye;
+                    checked: View.mode == 0 && View.formatted;
+                    tint: self.checked ? Theme.accent-text : Theme.text;
+                    tip: (View.preview == 2 ? @tr("Formatted JSON") : @tr("Formatted Markdown")) + " (M)";
+                    clicked => { View.toggle-formatted(); }
+                }
+                if root.ready && View.mode == 0 && !(View.preview == 1 && View.formatted): ToolButton { text: root.compact ? "" : @tr("Wrap"); icon: Icons.flat; checked: View.wrap; tip: @tr("Wrap") + " (W)"; clicked => { View.toggle-wrap(); } }
+                if root.ready: ToolButton { icon: Icons.search; tip: @tr("Search") + " (Ctrl+F)"; clicked => { View.open-search(); } }
+                if root.ready && View.mode != 2: ToolButton { icon: Icons.copy; tip: @tr("Copy the selection") + " (Ctrl+C)"; clicked => { View.copy(); } }
+                if root.ready: ToolButton { icon: Icons.edit; tip: @tr("Edit") + " (F4)"; clicked => { View.edit(); } }
+                if !root.compact: Rectangle { horizontal-stretch: 1; }
+                if root.ready && View.mode != 2 && root.roomy: ComboBox {
+                    width: root.compact ? 130px : 160px;
+                    model: View.encodings;
+                    current-index <=> View.encoding;
+                    selected => { View.set-encoding(self.current-index); keys.focus(); }
                 }
             }
-            if root.finding: HorizontalLayout {
+            if View.finding && root.ready: HorizontalLayout {
                 padding: 6px;
                 padding-top: 0px;
                 spacing: 4px;
                 LineEdit {
-                    text <=> root.needle;
+                    text <=> View.needle;
                     placeholder-text: @tr("Search");
                     init => { self.focus(); self.select-all(); }
-                    property <int> asked: root.asked;
+                    property <int> asked: View.asked;
                     changed asked => { self.focus(); self.select-all(); }
-                    accepted => { root.find(false); }
+                    accepted => { View.find(false); }
                     key-pressed(e) => {
-                        if (e.text == Key.Escape) { root.finding = false; return accept; }
-                        if (e.text == Key.F3) { root.find(e.modifiers.shift); return accept; }
-                        if (e.modifiers.control && (e.text == "f" || e.text == "а")) { root.open-search(); return accept; }
+                        if (e.text == Key.Escape) { View.finding = false; return accept; }
+                        if (e.text == Key.F3) { View.find(e.modifiers.shift); return accept; }
+                        if (e.modifiers.control && (e.text == "f" || e.text == "а")) { View.open-search(); return accept; }
                         return reject;
                     }
                 }
-                ToolButton { icon: Icons.up; tip: "Shift+F3"; clicked => { root.find(true); } }
-                ToolButton { icon: Icons.down; tip: "F3"; clicked => { root.find(false); } }
-                ToolButton { icon: Icons.close; icon-size: 12px; clicked => { root.finding = false; } }
+                ToolButton { icon: Icons.up; tip: "Shift+F3"; clicked => { View.find(true); } }
+                ToolButton { icon: Icons.down; tip: "F3"; clicked => { View.find(false); } }
+                ToolButton { icon: Icons.close; icon-size: 12px; clicked => { View.finding = false; } }
             }
             Rectangle {
                 vertical-stretch: 1;
-                background: Theme.card;
-                border-width: 1px;
+                background: root.compact ? transparent : Theme.card;
+                border-width: root.compact ? 0px : 1px;
                 border-color: Theme.card-border;
                 clip: true;
                 page := Page {
-                    visible: root.mode != 2;
-                    runs: root.runs;
-                    boxes: root.boxes;
-                    pictures: root.pictures;
-                    numbers: root.numbers;
-                    gutter: root.gutter;
-                    over-link: root.over-link;
-                    bar-at: root.bar-at;
-                    bar-size: root.bar-size;
-                    side-at: root.side-at;
-                    side-size: root.side-size;
+                    visible: View.mode != 2 && root.ready;
+                    runs: View.runs;
+                    boxes: View.boxes;
+                    pictures: View.pictures;
+                    numbers: View.numbers;
+                    gutter: View.gutter;
+                    over-link: View.over-link;
+                    bar-at: View.bar-at;
+                    bar-size: View.bar-size;
+                    side-at: View.side-at;
+                    side-size: View.side-size;
                     pointer(kind, x, y, shift) => {
                         if (kind == 0) { keys.focus(); }
-                        root.pointer(kind, x, y, shift);
+                        View.pointer(kind, x, y, shift);
                     }
-                    wheel(x, y) => { root.wheel(x, y); }
-                    slide(vertical, at) => { root.slide(vertical, at); }
-                    resized(w, h) => { root.resized(w, h); }
+                    wheel(x, y) => { View.wheel(x, y); }
+                    slide(vertical, at) => { View.slide(vertical, at); }
+                    resized(w, h) => { View.resized(w, h); }
                     menu(x, y) => {
-                        root.menu-x = x;
-                        root.menu-y = y;
-                        root.menu-item = -1;
-                        root.menu-open = true;
+                        View.menu-x = x;
+                        View.menu-y = y;
+                        View.menu-open = true;
                     }
                 }
-                if root.mode == 2: ScrollView {
-                    property <float> fit: min(1, min(self.visible-width / max(1, root.picture.width) / 1px, self.visible-height / max(1, root.picture.height) / 1px));
-                    property <float> scale: root.zoom == 0 ? self.fit : root.zoom;
-                    content-width: max(self.visible-width, root.picture.width * self.scale * 1px);
-                    content-height: max(self.visible-height, root.picture.height * self.scale * 1px);
+                if !root.ready: Text {
+                    text: View.empty;
+                    width: parent.width - 32px;
+                    wrap: word-wrap;
+                    color: Theme.text-tertiary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                if View.mode == 2 && root.ready: ScrollView {
+                    property <float> fit: min(1, min(self.visible-width / max(1, View.picture.width) / 1px, self.visible-height / max(1, View.picture.height) / 1px));
+                    property <float> scale: View.zoom == 0 ? self.fit : View.zoom;
+                    content-width: max(self.visible-width, View.picture.width * self.scale * 1px);
+                    content-height: max(self.visible-height, View.picture.height * self.scale * 1px);
                     Image {
-                        source: root.picture;
-                        width: root.picture.width * parent.scale * 1px;
-                        height: root.picture.height * parent.scale * 1px;
+                        source: View.picture;
+                        width: View.picture.width * parent.scale * 1px;
+                        height: View.picture.height * parent.scale * 1px;
                         x: (parent.content-width - self.width) / 2;
                         y: (parent.content-height - self.height) / 2;
                     }
@@ -423,27 +456,62 @@ export component ViewerWindow inherits Window {
             }
             HorizontalLayout {
                 height: 28px;
-                padding-left: 14px;
+                padding-left: root.compact ? 8px : 14px;
                 padding-right: 14px;
-                Text { text: root.status; font-size: 12px; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; }
+                Text { text: root.ready ? View.status : ""; font-size: 12px; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; }
             }
         }
     }
+}
 
-    if root.menu-open: Flyout {
-        state: { open: true, x: root.menu-x, y: root.menu-y, width: 220px };
+// Belongs to the top of a window, as it covers all of it.
+export component ViewMenu inherits Rectangle {
+    private property <int> item: -1;
+    if View.menu-open: Flyout {
+        init => { root.item = -1; }
+        state: { open: true, x: View.menu-x, y: View.menu-y, width: 220px };
         items: [
-            { title: @tr("Copy"), detail: "Ctrl+C", enabled: root.has-selection },
+            { title: @tr("Copy"), detail: "Ctrl+C", enabled: View.has-selection },
             { title: @tr("Select all"), detail: "Ctrl+A", enabled: true },
         ];
-        current <=> root.menu-item;
-        closed => { root.menu-open = false; keys.focus(); }
+        current <=> root.item;
+        closed => { View.menu-open = false; View.focus-page(); }
         picked(i) => {
-            root.menu-open = false;
-            keys.focus();
-            if (i == 0) { root.copy(); } else { root.select-all(); }
+            View.menu-open = false;
+            View.focus-page();
+            if (i == 0) { View.copy(); } else { View.select-all(); }
         }
     }
+}
+
+export component ViewerWindow inherits Window {
+    title: View.title;
+    preferred-width: 920px;
+    preferred-height: 680px;
+    min-width: 580px;
+    min-height: 260px;
+    icon: Icons.app;
+    background: Theme.window;
+    default-font-size: 13px;
+    default-font-family: Theme.font;
+
+    out property <length> page-width: pane.page-width;
+    out property <length> page-height: pane.page-height;
+    probe := Probe { }
+    public function measure(text: string, size: length, weight: int, italic: bool, mono: bool) -> length {
+        return probe.measure(text, size, weight, italic, mono);
+    }
+    public function line-height(size: length, weight: int, italic: bool, mono: bool) -> length {
+        return probe.line-height(size, weight, italic, mono);
+    }
+    public function line-ascent(size: length, weight: int, italic: bool, mono: bool) -> length {
+        return probe.line-ascent(size, weight, italic, mono);
+    }
+
+    VerticalLayout {
+        pane := ViewPane { }
+    }
+    ViewMenu { width: root.width; height: root.height; }
 }
 
 export component EditorWindow inherits Window {

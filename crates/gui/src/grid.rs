@@ -2,6 +2,7 @@
 //! Only the lines on the screen are read, so the size of the file does not matter.
 
 use crate::page::{covered, found, kind, tone, Bar, Content, Face, Fonts, Marks, Pos, Scene};
+use commander_core::highlight::{self, Highlight};
 use commander_core::json::{Json, Tone};
 use commander_core::lines::{marks, Lines};
 use commander_core::view::FileView;
@@ -188,6 +189,10 @@ pub struct Grid {
     /// The longest line seen so far, in cells.
     widest: cell::Cell<usize>,
     lines: RefCell<HashMap<usize, Rc<Shaped>>>,
+    /// The colours of source code.
+    code: Option<Highlight>,
+    /// Something was drawn before its colours were known.
+    pale: cell::Cell<bool>,
 }
 
 impl Grid {
@@ -206,7 +211,24 @@ impl Grid {
             gutter: 0.0,
             widest: Default::default(),
             lines: Default::default(),
+            code: None,
+            pale: Default::default(),
         }
+    }
+
+    pub fn set_code(&mut self, code: Option<Highlight>) {
+        self.code = code;
+        self.lines.borrow_mut().clear();
+    }
+
+    /// Whether there are colours that were not there the last time.
+    pub fn is_pale(&self) -> bool {
+        self.pale.get()
+    }
+
+    /// Whether there may be more colours later.
+    pub fn is_colouring(&self) -> bool {
+        self.code.as_ref().is_some_and(|c| !c.is_done())
     }
 
     /// Stays at about the same part of the file.
@@ -273,6 +295,12 @@ impl Grid {
         let mut s = Shaped::new(self.line(n), self.columns());
         if let Source::Json(json) = &self.source {
             s.tones = json.tones(n, &s.text).into_iter().map(|(at, t)| (at, colour(t))).collect();
+        }
+        if let Some(code) = self.code.as_ref().filter(|_| !self.hex) {
+            if !code.is_known(n) {
+                return Rc::new(s);
+            }
+            s.tones = code.tones(n).into_iter().map(|(at, t)| (at, code_colour(t))).collect();
         }
         let s = Rc::new(s);
         let mut lines = self.lines.borrow_mut();
@@ -359,7 +387,11 @@ impl Content for Grid {
         // Hex is not what is searched.
         let needle = needle.filter(|_| !self.hex);
         let mut places = (usize::MAX, Vec::new());
+        self.pale.set(false);
         self.visible(|line, s, row, y| {
+            if !self.hex && self.code.as_ref().is_some_and(|c| !c.is_known(line)) {
+                self.pale.set(true);
+            }
             self.widest.set(self.widest.get().max(s.width()));
             let (start, end) = s.range(row);
             let first = row == 0 && (line == 0 || !self.is_continued(line - 1));
@@ -569,6 +601,21 @@ fn colour(tone: Tone) -> i32 {
     }
 }
 
+fn code_colour(tone: highlight::Tone) -> i32 {
+    use highlight::Tone::*;
+    match tone {
+        Normal => tone::NORMAL,
+        Comment => tone::COMMENT,
+        Text => tone::STRING,
+        Number => tone::NUMBER,
+        Keyword => tone::WORD,
+        Function => tone::FUNCTION,
+        Type => tone::TYPE,
+        Name => tone::KEY,
+        Wrong => tone::WRONG,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +764,28 @@ mod tests {
         let now = (Pos::new(0, 2), Pos::new(0, 5));
         assert_eq!(boxes(now)[0], (kind::SELECTION, 2.0, 0.0, 3.0));
         assert_eq!(boxes(now).iter().filter(|b| b.0 == f).count(), 2);
+    }
+
+    #[test]
+    fn colours_of_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rs");
+        std::fs::write(&path, "let x = 1; // one").unwrap();
+        let file = FileView::open(&path).unwrap();
+        let code = Highlight::start(&file);
+        let mut g = Grid::new(Source::File(Rc::new(RefCell::new(file))), false, true);
+        g.set_code(code);
+        g.resize(400.0, 300.0, 10.0, &Fake);
+        while g.is_colouring() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let mut scene = Scene::default();
+        g.paint(NONE, &Fake, &mut scene);
+        assert!(!g.is_pale());
+        let runs: Vec<_> = scene.runs.iter().map(|r| (r.text.trim(), r.tone)).collect();
+        assert_eq!(runs[0], ("let", tone::WORD));
+        assert!(runs.contains(&("1", tone::NUMBER)));
+        assert_eq!(runs.last(), Some(&("// one", tone::COMMENT)));
     }
 
     #[test]

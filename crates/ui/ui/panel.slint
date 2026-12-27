@@ -227,6 +227,11 @@ export component FilePanel inherits Rectangle {
     in property <bool> show-attributes: true;
     // Shown instead of the list (quick view of the other panel's file).
     in property <bool> covered;
+    // The place of the list in the panel.
+    out property <length> list-x: area.absolute-position.x - root.absolute-position.x;
+    out property <length> list-y: area.absolute-position.y - root.absolute-position.y;
+    out property <length> list-width: area.width;
+    out property <length> list-height: area.height;
 
     property <bool> attributes: root.show-attributes && self.width > 520px;
     property <length> row-height: Metrics.row;
@@ -753,7 +758,6 @@ export component FilePanel inherits Rectangle {
                             }
                         }
                     }
-                    @children
                 }
 
                 if root.state.filter-open: HorizontalLayout {

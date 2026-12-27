@@ -66,6 +66,8 @@ pub mod tone {
     pub const COMMENT: i32 = 7;
     pub const WRONG: i32 = 8;
     pub const FAINT: i32 = 9;
+    pub const FUNCTION: i32 = 10;
+    pub const TYPE: i32 = 11;
 }
 
 /// Kinds of the boxes, see `Page` in viewer.slint.

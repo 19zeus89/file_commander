@@ -6,12 +6,13 @@ use crate::commands::key_name;
 use crate::grid::{Grid, Source};
 use crate::page::{self, Content, Face, Fonts, Marks, Pos, Scene};
 use crate::tabs::Tabs;
+use commander_core::highlight::Highlight;
 use commander_core::json::{self, is_json, Json};
 use commander_core::lines::{search, Hit, Lines, Needle};
 use commander_core::markdown::{is_markdown, Doc, Target};
 use commander_core::view::{FileView, TextDoc, ENCODINGS};
 use commander_core::{clip, format, fsutil, tr};
-use commander_ui::{EditorWindow, PageBox, PagePicture, PageRun, ViewerWindow};
+use commander_ui::{EditorWindow, MainWindow, PageBox, PagePicture, PageRun, View, ViewerWindow};
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
@@ -93,10 +94,70 @@ pub fn edit(app: &Rc<App>, path: &Path) {
 const MARKDOWN_LIMIT: u64 = 8 << 20;
 /// More than this is not put into the clipboard.
 const COPY_LIMIT: usize = 64 << 20;
+/// Larger documents are not formatted by themselves in the quick view.
+const PANE_LIMIT: u64 = 2 << 20;
+
+/// Where the viewer is shown.
+enum Host {
+    Window(ViewerWindow),
+    /// The quick view over a panel of the main window.
+    Pane(MainWindow),
+}
+
+/// Both windows have the same properties and functions for the viewer.
+macro_rules! both {
+    ($host:expr, $win:ident => $body:expr) => {
+        match $host {
+            Host::Window($win) => $body,
+            Host::Pane($win) => $body,
+        }
+    };
+}
+
+impl Host {
+    fn share(&self) -> Host {
+        match self {
+            Host::Window(w) => Host::Window(w.clone_strong()),
+            Host::Pane(w) => Host::Pane(w.clone_strong()),
+        }
+    }
+
+    fn is_pane(&self) -> bool {
+        matches!(self, Host::Pane(_))
+    }
+
+    fn view(&self) -> View<'_> {
+        both!(self, w => w.global::<View>())
+    }
+
+    fn window(&self) -> &slint::Window {
+        both!(self, w => w.window())
+    }
+
+    fn page_width(&self) -> f32 {
+        both!(self, w => w.get_page_width())
+    }
+
+    fn page_height(&self) -> f32 {
+        both!(self, w => w.get_page_height())
+    }
+
+    fn measure(&self, text: &str, size: f32, weight: i32, italic: bool, mono: bool) -> f32 {
+        both!(self, w => w.invoke_measure(text.into(), size, weight, italic, mono))
+    }
+
+    fn line_height(&self, size: f32, weight: i32, italic: bool, mono: bool) -> f32 {
+        both!(self, w => w.invoke_line_height(size, weight, italic, mono))
+    }
+
+    fn line_ascent(&self, size: f32, weight: i32, italic: bool, mono: bool) -> f32 {
+        both!(self, w => w.invoke_line_ascent(size, weight, italic, mono))
+    }
+}
 
 /// Measures text by means of the window. Words repeat, so the results are kept.
 struct WindowFonts {
-    win: slint::Weak<ViewerWindow>,
+    host: Host,
     widths: RefCell<HashMap<(u32, u8), HashMap<Box<str>, f32>>>,
     heights: RefCell<HashMap<(u32, u8), (f32, f32)>>,
 }
@@ -125,10 +186,9 @@ impl Fonts for WindowFonts {
         if let Some(w) = self.widths.borrow().get(&key).and_then(|m| m.get(text)) {
             return *w;
         }
-        let Some(win) = self.win.upgrade() else { return 0.0 };
         let weight = if f.bold { 600 } else { 400 };
         let size = f.size * Self::SCALE;
-        let w = win.invoke_measure(text.into(), size, weight, f.italic, f.mono) / Self::SCALE;
+        let w = self.host.measure(text, size, weight, f.italic, f.mono) / Self::SCALE;
         let mut widths = self.widths.borrow_mut();
         let known = widths.entry(key).or_default();
         if known.len() > 100_000 {
@@ -143,11 +203,10 @@ impl Fonts for WindowFonts {
         if let Some(h) = self.heights.borrow().get(&key) {
             return *h;
         }
-        let Some(win) = self.win.upgrade() else { return (f.size, f.size) };
         let weight = if f.bold { 600 } else { 400 };
         let size = f.size * Self::SCALE;
-        let height = win.invoke_line_height(size, weight, f.italic, f.mono) / Self::SCALE;
-        let ascent = win.invoke_line_ascent(size, weight, f.italic, f.mono) / Self::SCALE;
+        let height = self.host.line_height(size, weight, f.italic, f.mono) / Self::SCALE;
+        let ascent = self.host.line_ascent(size, weight, f.italic, f.mono) / Self::SCALE;
         self.heights.borrow_mut().insert(key, (height, ascent));
         (height, ascent)
     }
@@ -182,8 +241,8 @@ enum Preview {
     Json(Grid, Arc<Json>),
 }
 
-struct Viewer {
-    win: ViewerWindow,
+pub struct Viewer {
+    host: Host,
     path: PathBuf,
     file: Rc<RefCell<FileView>>,
     grid: RefCell<Grid>,
@@ -206,6 +265,7 @@ struct Viewer {
     to_end: Cell<bool>,
     timer: Timer,
     drag: Timer,
+    colours: Timer,
 }
 
 impl Child for Viewer {
@@ -213,15 +273,21 @@ impl Child for Viewer {
         self.searching.borrow().store(true, Ordering::Relaxed);
         self.timer.stop();
         self.drag.stop();
-        let _ = self.win.hide();
+        self.colours.stop();
+        if let Host::Window(w) = &self.host {
+            let _ = w.hide();
+        }
     }
 
     fn window(&self) -> &slint::Window {
-        self.win.window()
+        self.host.window()
     }
 
     fn restyle(&self, app: &App) {
-        crate::dress!(app, self.win);
+        // The main window has been dressed already.
+        if let Host::Window(w) = &self.host {
+            crate::dress!(app, *w);
+        }
         self.font_size.set(app.cfg.borrow().settings.font_size);
         self.fonts.forget();
         self.resize();
@@ -234,40 +300,64 @@ impl Viewer {
             Ok(w) => w,
             Err(e) => return app.error(e.to_string()),
         };
+        let title = format!("{} — {}", file.path.display(), tr("View"));
+        let v = Viewer::new(app, file, Host::Window(win.clone_strong()), &title);
+        crate::dress!(app, win);
+        let _ = win.show();
+        crate::dress!(app, win);
+        v.resize();
+        keep(app, v);
+    }
+
+    /// Shows a file in the main window.
+    pub fn open_pane(app: &Rc<App>, file: FileView, name: &str) -> Rc<Viewer> {
+        let v = Viewer::new(app, file, Host::Pane(app.win.clone_strong()), name);
+        v.resize();
+        v
+    }
+
+    fn new(app: &Rc<App>, file: FileView, host: Host, title: &str) -> Rc<Viewer> {
         let path = file.path.clone();
         let picture = load_picture(&path, file.size);
         let settings = app.cfg.borrow().settings.clone();
+        // A list is walked through quickly, so nothing may take long there.
+        let quick = !host.is_pane() || file.size <= PANE_LIMIT;
         let (preview, formatted) = if file.binary {
             (NO_PREVIEW, false)
         } else if is_markdown(&path) && file.size <= MARKDOWN_LIMIT {
-            (MARKDOWN, settings.markdown)
+            (MARKDOWN, settings.markdown && quick)
         } else if is_json(&path) && file.size <= json::LIMIT {
-            (JSON, settings.json)
+            (JSON, settings.json && quick)
         } else {
             (NO_PREVIEW, false)
         };
-        win.set_caption(format!("{} — {}", path.display(), tr("View")).into());
-        win.set_encodings(encodings());
-        win.set_encoding(encoding_index(file.encoding()));
-        win.set_has_image(picture.is_some());
-        win.set_preview(preview);
-        win.set_formatted(formatted);
         let mode = match (&picture, file.binary) {
             (Some(_), _) => 2,
             (None, true) => 1,
             _ => 0,
         };
-        win.set_picture(picture.unwrap_or_default());
-        win.set_mode(mode);
+        let ui = host.view();
+        ui.set_title(title.into());
+        ui.set_empty(SharedString::new());
+        ui.set_encodings(encodings());
+        ui.set_encoding(encoding_index(file.encoding()));
+        ui.set_has_image(picture.is_some());
+        ui.set_preview(preview);
+        ui.set_formatted(formatted);
+        ui.set_picture(picture.unwrap_or_default());
+        ui.set_zoom(0.0);
+        ui.set_over_link(false);
+        ui.set_mode(mode);
+        let wrap = ui.get_wrap();
         let file = Rc::new(RefCell::new(file));
         let fonts = WindowFonts {
-            win: win.as_weak(),
+            host: host.share(),
             widths: Default::default(),
             heights: Default::default(),
         };
         let v = Rc::new(Viewer {
             path,
-            grid: RefCell::new(Grid::new(Source::File(file.clone()), mode == 1, win.get_wrap())),
+            grid: RefCell::new(Grid::new(Source::File(file.clone()), mode == 1, wrap)),
             file,
             preview: Default::default(),
             fonts,
@@ -291,23 +381,55 @@ impl Viewer {
             to_end: Cell::new(false),
             timer: Timer::default(),
             drag: Timer::default(),
-            win,
+            colours: Timer::default(),
+            host,
         });
-        v.win.set_runs(v.runs.clone().into());
-        v.win.set_boxes(v.boxes.clone().into());
-        v.win.set_pictures(v.pictures.clone().into());
-        v.win.set_numbers(v.numbers.clone().into());
+        let ui = v.ui();
+        ui.set_runs(v.runs.clone().into());
+        ui.set_boxes(v.boxes.clone().into());
+        ui.set_pictures(v.pictures.clone().into());
+        ui.set_numbers(v.numbers.clone().into());
         v.connect(app);
         v.watch_index();
-        crate::dress!(app, v.win);
-        let _ = v.win.show();
-        crate::dress!(app, v.win);
-        v.resize();
-        keep(app, v);
+        v.colour();
+        v
+    }
+
+    fn ui(&self) -> View<'_> {
+        self.host.view()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// How far the page is scrolled, from 0 to 1.
+    pub fn place(&self) -> f32 {
+        self.with(|c| c.bars().0.at)
+    }
+
+    pub fn go_to(&self, at: f32) {
+        self.slide(true, at);
+    }
+
+    /// Finds the colours of source code in the background.
+    fn colour(self: &Rc<Self>) {
+        self.grid.borrow_mut().set_code(Highlight::start(&self.file.borrow()));
+        let v = Rc::downgrade(self);
+        self.colours.start(TimerMode::Repeated, Duration::from_millis(30), move || {
+            let Some(v) = v.upgrade() else { return };
+            let (pale, more) = (v.grid.borrow().is_pale(), v.grid.borrow().is_colouring());
+            if !more {
+                v.colours.stop();
+            }
+            if pale && !v.is_formatted() {
+                v.paint();
+            }
+        });
     }
 
     fn is_formatted(&self) -> bool {
-        self.win.get_mode() == 0 && self.win.get_preview() != NO_PREVIEW && self.win.get_formatted()
+        self.ui().get_mode() == 0 && self.ui().get_preview() != NO_PREVIEW && self.ui().get_formatted()
     }
 
     /// The formatted JSON if it is on the screen.
@@ -323,7 +445,7 @@ impl Viewer {
         if self.is_formatted() && self.preview.borrow().is_none() {
             let made = self.make_preview();
             if made.is_none() {
-                self.win.set_preview(NO_PREVIEW);
+                self.ui().set_preview(NO_PREVIEW);
                 *self.message.borrow_mut() = tr("The document is too long to be formatted");
             }
             *self.preview.borrow_mut() = made;
@@ -339,9 +461,9 @@ impl Viewer {
     }
 
     fn make_preview(&self) -> Option<Preview> {
-        if self.win.get_preview() == JSON {
+        if self.ui().get_preview() == JSON {
             let json = Arc::new(Json::new(&self.file.borrow().text())?);
-            let grid = Grid::new(Source::Json(json.clone()), false, self.win.get_wrap());
+            let grid = Grid::new(Source::Json(json.clone()), false, self.ui().get_wrap());
             return Some(Preview::Json(grid, json));
         }
         let encoding = self.file.borrow().encoding();
@@ -356,7 +478,7 @@ impl Viewer {
 
     /// What is being looked for: the text in the search bar.
     fn needle(&self) -> Option<Arc<Needle>> {
-        let text = self.win.get_needle();
+        let text = self.ui().get_needle();
         let mut known = self.needle.borrow_mut();
         if known.as_ref().is_none_or(|n| n.text != text.as_str()) {
             *known = Needle::new(&text).map(Arc::new);
@@ -365,7 +487,7 @@ impl Viewer {
     }
 
     fn resize(&self) {
-        let (w, h) = (self.win.get_page_width(), self.win.get_page_height());
+        let (w, h) = (self.host.page_width(), self.host.page_height());
         if w > 1.0 && h > 1.0 {
             self.with(|c| c.resize(w, h, self.font_size.get(), &self.fonts));
             self.paint();
@@ -396,7 +518,7 @@ impl Viewer {
     fn paint(&self) {
         let selection = self.selected();
         // All the places are marked as long as the search bar is open.
-        let needle = if self.win.get_finding() { self.needle() } else { None };
+        let needle = if self.ui().get_finding() { self.needle() } else { None };
         let mut scene = Scene::default();
         let (vertical, horizontal) = self.with(|c| {
             c.paint(Marks { selection, needle: needle.as_deref() }, &self.fonts, &mut scene);
@@ -406,11 +528,11 @@ impl Viewer {
         page::update(&self.pictures, scene.pictures);
         page::update(&self.runs, scene.runs);
         page::update(&self.numbers, scene.numbers);
-        self.win.set_gutter(scene.gutter);
-        self.win.set_bar_at(vertical.at);
-        self.win.set_bar_size(vertical.size);
-        self.win.set_side_at(horizontal.at);
-        self.win.set_side_size(horizontal.size);
+        self.ui().set_gutter(scene.gutter);
+        self.ui().set_bar_at(vertical.at);
+        self.ui().set_bar_size(vertical.size);
+        self.ui().set_side_at(horizontal.at);
+        self.ui().set_side_size(horizontal.size);
         self.status();
     }
 
@@ -439,8 +561,8 @@ impl Viewer {
         let json = self.json();
         let f = self.file.borrow();
         let mut parts = vec![format!("{} {}", format::grouped(f.size), tr("bytes"))];
-        if self.win.get_mode() == 2 {
-            let s = self.win.get_picture().size();
+        if self.ui().get_mode() == 2 {
+            let s = self.ui().get_picture().size();
             parts.push(format!("{} × {}", s.width, s.height));
         } else {
             let last = |l: &dyn Lines| l.number(l.count().saturating_sub(1));
@@ -457,8 +579,8 @@ impl Viewer {
             parts.push(format!("{}: {line}", tr("Mistake in the JSON, line of the file")));
         }
         let (a, b) = self.selected();
-        self.win.set_has_selection(a != b);
-        if a != b && self.win.get_mode() != 2 {
+        self.ui().set_has_selection(a != b);
+        if a != b && self.ui().get_mode() != 2 {
             // A long selection is not read only to be counted.
             let (what, count) = if b.line - a.line < 300 {
                 let text = self.with(|c| page::text(c, (a, b), COPY_LIMIT));
@@ -472,7 +594,7 @@ impl Viewer {
         if !message.is_empty() {
             parts.push(message.clone());
         }
-        self.win.set_status(parts.join("   ").into());
+        self.ui().set_status(parts.join("   ").into());
     }
 
     fn say(&self, text: impl Into<String>) {
@@ -481,10 +603,10 @@ impl Viewer {
     }
 
     fn set_mode(&self, mode: i32) {
-        if mode == 2 && !self.win.get_has_image() {
+        if mode == 2 && !self.ui().get_has_image() {
             return;
         }
-        self.win.set_mode(mode);
+        self.ui().set_mode(mode);
         if mode != 2 {
             self.grid.borrow_mut().set_hex(mode == 1);
         }
@@ -495,19 +617,19 @@ impl Viewer {
     fn changed(&self) {
         self.select(Pos::default(), Pos::default());
         self.message.borrow_mut().clear();
-        self.win.set_over_link(false);
+        self.ui().set_over_link(false);
         self.resize();
         self.status();
     }
 
     fn toggle_formatted(&self, app: &App) {
-        let preview = self.win.get_preview();
+        let preview = self.ui().get_preview();
         if preview == NO_PREVIEW {
             return;
         }
         // The eye also leads from hex to the document.
         let on = !self.is_formatted();
-        self.win.set_formatted(on);
+        self.ui().set_formatted(on);
         let settings = &mut app.cfg.borrow_mut().settings;
         let kept = if preview == JSON { &mut settings.json } else { &mut settings.markdown };
         *kept = on;
@@ -515,8 +637,8 @@ impl Viewer {
     }
 
     fn toggle_wrap(&self) {
-        let on = !self.win.get_wrap();
-        self.win.set_wrap(on);
+        let on = !self.ui().get_wrap();
+        self.ui().set_wrap(on);
         self.grid.borrow_mut().set_wrap(on);
         if let Some(Preview::Json(grid, _)) = self.preview.borrow_mut().as_mut() {
             grid.set_wrap(on);
@@ -556,11 +678,11 @@ impl Viewer {
     }
 
     fn key(&self, app: &Rc<App>, name: &str) -> bool {
-        let page = self.win.get_page_height() - 24.0;
-        let zoom = self.win.get_zoom();
-        let is_image = self.win.get_mode() == 2;
+        let page = self.host.page_height() - 24.0;
+        let zoom = self.ui().get_zoom();
+        let is_image = self.ui().get_mode() == 2;
         match name {
-            "Ctrl+F" | "F7" | "/" => self.win.invoke_open_search(),
+            "Ctrl+F" | "F7" | "/" => self.ui().invoke_open_search(),
             "Ctrl+C" | "Ctrl+Ins" => self.copy(),
             "Ctrl+A" => self.select_all(),
             "F4" => edit(app, &self.path),
@@ -570,12 +692,12 @@ impl Viewer {
             "M" => self.toggle_formatted(app),
             "W" => self.toggle_wrap(),
             "+" | "=" if is_image => {
-                self.win.set_zoom(if zoom == 0.0 { 1.25 } else { (zoom * 1.25).min(16.0) });
+                self.ui().set_zoom(if zoom == 0.0 { 1.25 } else { (zoom * 1.25).min(16.0) });
             }
             "-" if is_image => {
-                self.win.set_zoom(if zoom == 0.0 { 0.8 } else { (zoom * 0.8).max(0.05) });
+                self.ui().set_zoom(if zoom == 0.0 { 0.8 } else { (zoom * 0.8).max(0.05) });
             }
-            "0" if is_image => self.win.set_zoom(0.0),
+            "0" if is_image => self.ui().set_zoom(0.0),
             "Down" => self.scroll(0.0, 48.0),
             "Up" => self.scroll(0.0, -48.0),
             "Left" => self.scroll(-48.0, 0.0),
@@ -630,14 +752,14 @@ impl Viewer {
                 }
                 self.selection.borrow_mut().at = (x, y);
                 self.extend();
-                let outside = y < 0.0 || y > self.win.get_page_height();
+                let outside = y < 0.0 || y > self.host.page_height();
                 if outside && !self.drag.running() {
                     // The page moves as long as the pointer is held outside.
                     let v = Rc::downgrade(self);
                     self.drag.start(TimerMode::Repeated, Duration::from_millis(30), move || {
                         if let Some(v) = v.upgrade() {
                             let y = v.selection.borrow().at.1;
-                            let height = v.win.get_page_height();
+                            let height = v.host.page_height();
                             let over = if y < 0.0 { y } else { (y - height).max(0.0) };
                             v.with(|c| c.scroll(0.0, (over * 0.5).clamp(-200.0, 200.0)));
                             v.extend();
@@ -662,8 +784,8 @@ impl Viewer {
             _ => {
                 let link = self.with(|c| c.link(x, y));
                 let over = link.is_some();
-                if over || self.win.get_over_link() {
-                    self.win.set_over_link(over);
+                if over || self.ui().get_over_link() {
+                    self.ui().set_over_link(over);
                     let text = link.as_deref().unwrap_or_default();
                     if *self.message.borrow() != text {
                         self.say(text);
@@ -677,7 +799,7 @@ impl Viewer {
     fn extend(&self) {
         let (x, y) = self.selection.borrow().at;
         // Outside of the page the first and the last visible line count.
-        let y = y.clamp(0.0, self.win.get_page_height() - 1.0);
+        let y = y.clamp(0.0, self.host.page_height() - 1.0);
         let head = self.with(|c| c.hit(x, y, &self.fonts));
         self.selection.borrow_mut().head = head;
         self.paint();
@@ -713,8 +835,11 @@ impl Viewer {
         macro_rules! on {
             ($method:ident, |$v:ident, $app:ident $(, $arg:ident)*| $body:expr) => {{
                 let (v, a) = (Rc::downgrade(self), Rc::downgrade(app));
-                self.win.$method(move |$($arg),*| {
-                    let ($v, $app) = (v.upgrade().unwrap(), a.upgrade().unwrap());
+                self.ui().$method(move |$($arg),*| {
+                    // The quick view may be closed already.
+                    let (Some($v), Some($app)) = (v.upgrade(), a.upgrade()) else {
+                        return Default::default();
+                    };
                     let _ = &$app;
                     let result = $body;
                     result
@@ -731,6 +856,7 @@ impl Viewer {
                 *v.preview.borrow_mut() = None;
                 v.changed();
                 v.watch_index();
+                v.colour();
             }
         });
         on!(on_find, |v, app, back| v.find(back));
@@ -742,6 +868,22 @@ impl Viewer {
         on!(on_wheel, |v, app, x, y| v.scroll(x, y));
         on!(on_slide, |v, app, vertical, at| v.slide(vertical, at));
         on!(on_pointer, |v, app, kind, x, y, shift| v.pointer(&app, kind, x, y, shift));
+        if self.host.is_pane() {
+            on!(on_key, |v, app, text, ctrl, alt, shift| {
+                let finding = v.ui().get_finding();
+                match key_name(&text, ctrl, alt, shift).as_deref() {
+                    Some("Esc") if finding => v.ui().set_finding(false),
+                    Some("Esc" | "Tab") => app.win.invoke_focus_list(),
+                    Some("F3") if finding => v.find(false),
+                    Some("Shift+F3") if finding => v.find(true),
+                    // These mean the same as in the list.
+                    Some("F3" | "Shift+F3" | "F4" | "F7") | None => return false,
+                    Some(name) => return v.key(&app, name),
+                }
+                true
+            });
+            return;
+        }
         let (v, a) = (Rc::downgrade(self), Rc::downgrade(app));
         let leave = Rc::new(move || {
             if let (Some(v), Some(app)) = (v.upgrade(), a.upgrade()) {
@@ -751,7 +893,7 @@ impl Viewer {
         let l = leave.clone();
         on!(on_key, |v, app, text, ctrl, alt, shift| {
             match key_name(&text, ctrl, alt, shift).as_deref() {
-                Some("Esc") if v.win.get_finding() => v.win.set_finding(false),
+                Some("Esc") if v.ui().get_finding() => v.ui().set_finding(false),
                 Some("Esc" | "Q" | "F10") => l(),
                 Some("F3") => v.find(false),
                 Some("Shift+F3") => v.find(true),
@@ -760,7 +902,7 @@ impl Viewer {
             }
             true
         });
-        self.win.window().on_close_requested(move || {
+        self.host.window().on_close_requested(move || {
             leave();
             slint::CloseRequestResponse::HideWindow
         });
@@ -788,10 +930,10 @@ impl Viewer {
 
     fn find(self: &Rc<Self>, back: bool) {
         let Some(needle) = self.needle() else {
-            self.win.invoke_open_search();
+            self.ui().invoke_open_search();
             return;
         };
-        if self.win.get_mode() != 0 {
+        if self.ui().get_mode() != 0 {
             // The text is searched for as text.
             self.set_mode(0);
         }

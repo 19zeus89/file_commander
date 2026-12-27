@@ -1,22 +1,23 @@
 //! State of the main window and everything that connects it to the engine.
 
 use crate::dialogs::{Dialog, Menu};
+use crate::viewer::Viewer;
 use crate::rows::{brief_columns, widest_names, Rows};
 use commander_core::config::{Config, Theme as ThemeSetting, ViewMode};
 use commander_core::drives::{Drive, DriveKind};
 use commander_core::ops::{Answer, Job, Op, Phase, Progress};
 use commander_core::panel::{Load, Loaded, Panel, Tab};
 use commander_core::watch::Watcher;
-use commander_core::{archive, format, fsutil, tr, vfs, Location};
+use commander_core::{archive, format, fsutil, tr, vfs, Entry, Location};
 use commander_ui::{
-    DriveInfo, FieldKind, FileRow, MainWindow, OpInfo, PanelState, Panels, QuickView, TabInfo,
+    DriveInfo, FieldKind, FileRow, MainWindow, OpInfo, PanelState, Panels, TabInfo, View,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type After = Box<dyn FnOnce(&Rc<App>, &Progress)>;
 
@@ -44,7 +45,11 @@ pub struct App {
     pub page: [Cell<usize>; 2],
     pub column: [Cell<usize>; 2],
     pub quick: Cell<bool>,
-    quick_file: RefCell<Option<PathBuf>>,
+    quick_file: RefCell<Option<Entry>>,
+    quick_timer: Timer,
+    /// When the file of the quick view was changed the last time.
+    quick_since: Cell<Option<Instant>>,
+    pane: RefCell<Option<Rc<Viewer>>>,
     /// Windows of the viewer, the editor and the tools.
     pub windows: RefCell<Vec<Rc<dyn Child>>>,
     rows: RefCell<[Option<Rc<Rows>>; 2]>,
@@ -169,6 +174,9 @@ impl App {
             column: [Cell::new(20), Cell::new(20)],
             quick: Default::default(),
             quick_file: Default::default(),
+            quick_timer: Timer::default(),
+            quick_since: Default::default(),
+            pane: Default::default(),
             windows: Default::default(),
             rows: Default::default(),
             free: Default::default(),
@@ -215,6 +223,7 @@ impl App {
         for w in self.windows.take() {
             w.close();
         }
+        self.close_pane();
         for r in self.ops.borrow().iter() {
             r.op.cancel();
         }
@@ -264,6 +273,10 @@ impl App {
         self.rearrange();
         for w in self.windows.borrow().iter() {
             w.restyle(self);
+        }
+        let pane = self.pane.borrow().clone();
+        if let Some(pane) = pane {
+            pane.restyle(self);
         }
     }
 
@@ -858,40 +871,72 @@ impl App {
         let entry = self.with_tab(side, |t| {
             t.current().filter(|_| !t.location.is_archive()).cloned()
         });
-        let path = entry.as_ref().map(|e| e.path.clone());
-        if *self.quick_file.borrow() == path && self.win.get_quick().open {
+        let key = |e: &Option<Entry>| e.as_ref().map(|e| (e.path.clone(), e.size, e.modified));
+        if key(&self.quick_file.borrow()) == key(&entry) && self.win.get_quick_open() {
             return;
         }
-        *self.quick_file.borrow_mut() = path;
-        let mut q = QuickView { open: true, ..Default::default() };
-        let mut lines: Vec<SharedString> = Vec::new();
-        if let Some(e) = entry.filter(|e| !e.is_dir()) {
-            q.title = e.name.as_str().into();
-            q.note = format!("{} {}", format::grouped(e.size), tr("bytes")).into();
-            if let Some(image) = crate::viewer::load_picture(&e.path, e.size) {
-                q.kind = 2;
-                q.image = image;
-            } else if let Ok(v) = commander_core::view::FileView::open(&e.path) {
-                q.kind = 1;
-                // The beginning is enough for a look; F3 shows everything.
-                let row = |i| if v.binary { v.hex_row(i) } else { v.line(i) };
-                let count = if v.binary { v.hex_count() } else { v.line_count() };
-                lines = (0..count.min(500)).map(|i| row(i).replace('\t', "    ").into()).collect();
-            }
+        *self.quick_file.borrow_mut() = entry;
+        // While a key is held down in the list, files are not opened.
+        let last = self.quick_since.replace(Some(Instant::now()));
+        if last.is_none_or(|t| t.elapsed() > Duration::from_millis(200)) {
+            self.quick_timer.stop();
+            return self.show_quick_file();
         }
-        self.win.set_quick_lines(ModelRc::new(VecModel::from(lines)));
-        self.win.set_quick(q);
+        let app = Rc::downgrade(self);
+        self.quick_timer.start(TimerMode::SingleShot, Duration::from_millis(120), move || {
+            if let Some(app) = app.upgrade() {
+                app.show_quick_file();
+            }
+        });
+    }
+
+    fn show_quick_file(self: &Rc<Self>) {
+        let entry = self.quick_file.borrow().clone();
+        let empty = match entry.as_ref().filter(|e| !e.is_dir()) {
+            None => tr("Nothing to show"),
+            Some(e) => match commander_core::view::FileView::open(&e.path) {
+                Ok(file) => {
+                    // A file that was changed stays at the same place.
+                    let old = self.pane.borrow().clone().filter(|p| p.path() == e.path);
+                    let place = old.map(|p| p.place());
+                    self.close_pane();
+                    let pane = Viewer::open_pane(self, file, &e.name);
+                    if let Some(at) = place {
+                        pane.go_to(at);
+                    }
+                    *self.pane.borrow_mut() = Some(pane);
+                    return self.win.set_quick_open(true);
+                }
+                Err(err) => commander_core::ops::describe(&err),
+            },
+        };
+        self.close_pane();
+        let view = self.win.global::<View>();
+        view.set_title(entry.map(|e| e.name).unwrap_or_default().into());
+        view.set_empty(empty.into());
+        self.win.set_quick_open(true);
+    }
+
+    fn close_pane(&self) {
+        let pane = self.pane.borrow_mut().take();
+        if let Some(pane) = pane {
+            pane.close();
+        }
     }
 
     pub fn toggle_quick_view(self: &Rc<Self>) {
         let on = !self.quick.get();
         self.quick.set(on);
         *self.quick_file.borrow_mut() = None;
+        self.quick_since.set(None);
         if on {
             self.update_quick_view();
         } else {
-            self.win.set_quick(QuickView::default());
-            self.win.set_quick_lines(ModelRc::default());
+            self.quick_timer.stop();
+            self.close_pane();
+            self.win.set_quick_open(false);
+            self.win.global::<View>().set_finding(false);
+            self.win.invoke_focus_list();
         }
     }
 

@@ -10,6 +10,7 @@ pub mod drives;
 pub mod entry;
 pub mod format;
 pub mod fsutil;
+pub mod highlight;
 pub mod i18n;
 pub mod json;
 pub mod keyboard;
