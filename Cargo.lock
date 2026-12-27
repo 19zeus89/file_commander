@@ -1023,6 +1023,7 @@ name = "commander-gui"
 version = "0.1.0"
 dependencies = [
  "commander-core",
+ "commander-icons",
  "commander-ui",
  "raw-window-handle",
  "regex",
@@ -1034,6 +1035,10 @@ dependencies = [
  "windows-sys 0.61.2",
  "winresource",
 ]
+
+[[package]]
+name = "commander-icons"
+version = "0.1.0"
 
 [[package]]
 name = "commander-tui"

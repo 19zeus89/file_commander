@@ -9,11 +9,16 @@ export struct FileRow {
     size: string,
     date: string,
     attr: string,
-    icon: int,
+    // What the program knows the picture by, see `Panels.icon`.
+    icon: string,
+    folder: bool,
+    // The row "..".
+    up: bool,
     selected: bool,
     hidden: bool,
 }
 
+export struct FileIcon { image: image, side: length }
 export struct TabInfo { title: string, locked: bool }
 export struct DriveInfo { label: string, tip: string, removable: bool, active: bool }
 export struct BriefColumn { first: int, rows: [FileRow] }
@@ -64,6 +69,22 @@ export global Panels {
     pure callback drag-data(side: int, row: int) -> data-transfer;
     callback drop(side: int, row: int, data: data-transfer, move: bool) -> bool;
     callback focus-list();
+    // The second number only makes the pictures be asked for again.
+    pure callback icon(key: string, turn: int) -> FileIcon;
+    in-out property <int> icons;
+}
+
+component EntryIcon inherits Rectangle {
+    in property <string> key;
+    private property <FileIcon> icon: Panels.icon(root.key, Panels.icons);
+    width: 18px;
+    height: 18px;
+    Image {
+        width: root.icon.side;
+        height: root.icon.side;
+        source: root.icon.image;
+        image-fit: contain;
+    }
 }
 
 global Metrics {
@@ -160,7 +181,7 @@ component TabHeader inherits Rectangle {
         spacing: 6px;
         VerticalLayout {
             alignment: center;
-            Image { width: 16px; height: 16px; source: Icons.file[1]; }
+            Image { width: 16px; height: 16px; source: Icons.folder; }
         }
         Text {
             text: root.info.title;
@@ -541,12 +562,7 @@ export component FilePanel inherits Rectangle {
                                 padding-right: 18px;
                                 VerticalLayout {
                                     alignment: center;
-                                    Image {
-                                        width: 18px;
-                                        height: 18px;
-                                        source: Icons.file[row.icon];
-                                        image-fit: contain;
-                                    }
+                                    EntryIcon { key: row.icon; }
                                 }
                                 Rectangle { width: 7px; }
                                 Text {
@@ -594,13 +610,13 @@ export component FilePanel inherits Rectangle {
                                 }
                             }
                             drop := DropArea {
-                                // Only directories (icons 0..2) take files themselves.
+                                // Only directories take files themselves.
                                 can-drop(e) => { return e.proposed-action; }
                                 dropped(e) => {
-                                    return Panels.drop(root.side, row.icon <= 2 ? i : -1, e.data,
+                                    return Panels.drop(root.side, row.folder ? i : -1, e.data,
                                         e.proposed-action == DragAction.move) ? e.proposed-action : DragAction.none;
                                 }
-                                if drop.has-drag && row.icon <= 2: Rectangle {
+                                if drop.has-drag && row.folder: Rectangle {
                                     x: 4px;
                                     width: parent.width - 18px;
                                     border-radius: 4px;
@@ -608,7 +624,7 @@ export component FilePanel inherits Rectangle {
                                     border-color: Theme.accent;
                                 }
                                 DragArea {
-                                    enabled: row.icon != 0;
+                                    enabled: !row.up;
                                     allow-copy: true;
                                     allow-move: true;
                                     data: Panels.drag-data(root.side, i);
@@ -685,7 +701,7 @@ export component FilePanel inherits Rectangle {
                                         spacing: 7px;
                                         VerticalLayout {
                                             alignment: center;
-                                            Image { width: 18px; height: 18px; source: Icons.file[row.icon]; }
+                                            EntryIcon { key: row.icon; }
                                         }
                                         Text {
                                             text: row.ext == "" ? row.name : row.name + "." + row.ext;

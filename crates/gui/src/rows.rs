@@ -8,42 +8,7 @@ use slint::{Model, ModelNotify, ModelRc, ModelTracker, SharedString};
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
 
-/// Index in `Icons.file` of icons.slint.
-pub fn file_icon(e: &Entry) -> i32 {
-    use commander_core::Kind;
-    match e.kind {
-        Kind::Parent => return 0,
-        Kind::Dir => return 1,
-        Kind::LinkDir => return 2,
-        Kind::LinkBroken => return 17,
-        _ => {}
-    }
-    let ext = e.ext().to_ascii_lowercase();
-    match ext.as_str() {
-        "txt" | "md" | "log" | "nfo" | "ini" | "cfg" | "conf" | "rst" | "srt" | "diz" => 4,
-        "rs" | "c" | "h" | "cpp" | "hpp" | "cc" | "cs" | "java" | "kt" | "py" | "js" | "ts"
-        | "jsx" | "tsx" | "go" | "rb" | "php" | "pas" | "lpr" | "pp" | "inc" | "lua" | "pl"
-        | "swift" | "html" | "htm" | "css" | "scss" | "xml" | "json" | "yaml" | "yml" | "toml"
-        | "sql" | "sh" | "vue" | "slint" | "xaml" | "po" => 5,
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "ico" | "tif" | "tiff"
-        | "psd" | "raw" | "cr2" | "heic" | "avif" => 6,
-        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "wma" | "opus" | "mid" | "ape" => 7,
-        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "flv" | "m4v" | "mpg" | "mpeg" => 8,
-        "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "cab" | "iso"
-        | "jar" | "lz" | "lzma" => 9,
-        "pdf" | "djvu" | "epub" | "fb2" => 10,
-        "doc" | "docx" | "odt" | "rtf" => 11,
-        "xls" | "xlsx" | "ods" | "csv" => 12,
-        "ppt" | "pptx" | "odp" => 13,
-        "ttf" | "otf" | "woff" | "woff2" | "fon" => 15,
-        "dll" | "sys" | "drv" | "so" | "dylib" | "lib" | "ocx" => 16,
-        "exe" | "com" | "bat" | "cmd" | "ps1" | "msi" => 14,
-        _ if e.is_executable() => 14,
-        _ => 3,
-    }
-}
-
-fn make_row(app: &App, e: &Entry) -> FileRow {
+fn make_row(app: &App, e: &Entry, on_disk: bool) -> FileRow {
     let set = &app.cfg.borrow().settings;
     let size = match e.is_dir() {
         true => e.dir_size.map(|n| set.size(n)).unwrap_or_default(),
@@ -55,7 +20,9 @@ fn make_row(app: &App, e: &Entry) -> FileRow {
         size: size.into(),
         date: if e.is_parent() { SharedString::new() } else { format::date(e.modified).into() },
         attr: if e.is_parent() { SharedString::new() } else { format::attrs(e.attrs).into() },
-        icon: file_icon(e),
+        icon: crate::icons::key(e, on_disk).into(),
+        folder: e.is_dir(),
+        up: e.is_parent(),
         selected: e.selected,
         hidden: e.hidden,
     }
@@ -104,8 +71,9 @@ impl Model for Rows {
         let app = self.app.upgrade()?;
         let panels = app.panels.borrow();
         let tab = panels[self.side].tab();
+        let on_disk = !tab.location.is_archive();
         // The list may be shorter already: the notification comes next.
-        Some(tab.row(self.first + row).map(|e| make_row(&app, e)).unwrap_or_default())
+        Some(tab.row(self.first + row).map(|e| make_row(&app, e, on_disk)).unwrap_or_default())
     }
 
     fn model_tracker(&self) -> &dyn ModelTracker {

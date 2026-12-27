@@ -1,0 +1,52 @@
+# Which picture from the folder "svg" belongs to which files.
+#
+#   picture: extensions and =whole-names, all in lower case
+#
+# A picture may have several lines. A new one is put into the folder "svg" and
+# into the list in src/lib.rs.
+
+text: txt log nfo rst diz lst =readme =license =copying =authors =changelog
+markdown: md markdown mdown mkd mkdn mdwn mdx
+code: rs c h cpp hpp cc cxx hxx cs java kt kts py pyw js mjs cjs ts jsx tsx go rb php pas
+code: lpr pp dpr dfm lfm inc lua pl pm swift css scss sass less vue svelte slint xaml qml
+code: po asm s f90 f95 vb vbs r m mm dart zig nim hs ml scala groovy clj ex exs erl jl
+code: v sv vhd vhdl ino glsl hlsl shader wgsl ipynb tcl
+script: sh bash zsh fish bat cmd ps1 psm1 psd1 ahk au3
+web: html htm xhtml mht mhtml php5 asp aspx jsp
+data: json jsonc jsonl ndjson json5 geojson xml xsd xsl xslt har proto
+settings: ini cfg conf toml yaml yml reg env properties editorconfig plist prefs theme
+settings: =.env =.editorconfig =.npmrc =.clang-format
+git: patch diff rej =.gitignore =.gitattributes =.gitmodules =.gitkeep =.dockerignore
+build: mk cmake gradle sln slnx vcxproj csproj fsproj vbproj props targets pro pri lpi lpk
+build: ninja bazel =makefile =gnumakefile =cmakelists.txt =dockerfile =jenkinsfile =build.xml
+lock: lock =package-lock.json =yarn.lock =cargo.lock
+image: png jpg jpeg jfif gif bmp webp ico cur tif tiff tga psd xcf heic heif avif jxl qoi pcx dds
+photo: raw cr2 cr3 nef arw dng orf rw2 raf pef srw
+vector: svg svgz ai eps cdr wmf emf sketch fig
+audio: mp3 flac wav ogg oga m4a aac wma opus mid midi ape wv aiff aif amr cue m3u m3u8
+video: mp4 mkv avi mov wmv webm flv m4v mpg mpeg mts m2ts vob 3gp ogv
+subtitle: srt ass ssa sub vtt idx
+archive: zip 7z rar tar gz tgz bz2 tbz tbz2 xz txz zst tzst cab lz lz4 lzma lzh arj z br
+package: deb rpm apk aab msi msix appx appxbundle jar war whl nupkg vsix crate snap flatpak xpi crx gem
+disk: iso img vhdx vmdk vdi qcow2 dmg nrg mdf mds wim
+pdf: pdf xps oxps ps
+book: epub fb2 djvu djv mobi azw azw3 chm cbz cbr
+document: doc docx docm dot dotx odt ott rtf pages wps
+sheet: xls xlsx xlsm xlsb ods ots csv tsv numbers
+slides: ppt pptx pptm pps ppsx odp
+mail: eml msg pst ost mbox vcf ics
+model: stl step stp iges igs obj 3mf amf ply fbx gltf glb dae blend 3ds max x_t x_b sat brep
+model: sldprt sldasm prtdot asmdot ipt iam f3d f3z catpart catproduct prt jt skp scad fcstd
+model: gcode gco nc cnc tap ngc
+drawing: dwg dxf dwt slddrw drwdot idw vsd vsdx drawio dgn
+circuit: kicad_pcb kicad_sch kicad_pro kicad_mod kicad_sym sch brd pcbdoc schdoc prjpcb schlib pcblib
+circuit: gbr gtl gbl gts gbs gto gbo gko gm1 gml drl dsn net dip dch lay lay6
+database: db db3 sqlite sqlite3 mdb accdb dbf sql fdb gdb ldf frm ibd
+key: pem crt cer der p12 pfx csr asc gpg pub kdbx ppk jks
+font: ttf otf ttc woff woff2 fon eot pfb
+program: exe com scr appimage app
+system: dll sys drv so dylib ocx cpl inf cat mui ko efi
+binary: bin hex elf o a lib rlib rmeta pdb dat uf2 rom fw dfu class pyc pyd wasm dump dmp map
+shortcut: lnk url website desktop webloc
+download: torrent part crdownload download aria2 !ut
+temporary: tmp temp bak old orig swp swo cache

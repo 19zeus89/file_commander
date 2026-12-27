@@ -741,6 +741,7 @@ impl App {
             }
             "Refresh" => {
                 self.load_drives();
+                self.icons.forget_files();
                 self.refresh(0);
                 self.refresh(1);
             }

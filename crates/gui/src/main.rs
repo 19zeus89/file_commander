@@ -7,11 +7,14 @@ mod commands;
 mod dialogs;
 mod files;
 mod grid;
+mod icons;
 mod page;
 mod platform;
 mod rows;
 #[cfg(feature = "script")]
 mod script;
+#[cfg(windows)]
+mod shell;
 mod tabs;
 mod tools;
 mod viewer;

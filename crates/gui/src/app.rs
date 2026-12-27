@@ -2,6 +2,7 @@
 
 use crate::dialogs::{Dialog, Menu};
 use crate::viewer::Viewer;
+use crate::icons::Icons;
 use crate::rows::{brief_columns, widest_names, Rows};
 use commander_core::config::{Config, Theme as ThemeSetting, ViewMode};
 use commander_core::drives::{Drive, DriveKind};
@@ -52,6 +53,7 @@ pub struct App {
     pane: RefCell<Option<Rc<Viewer>>>,
     /// Windows of the viewer, the editor and the tools.
     pub windows: RefCell<Vec<Rc<dyn Child>>>,
+    pub icons: Icons,
     rows: RefCell<[Option<Rc<Rows>>; 2]>,
     free: RefCell<[Option<u64>; 2]>,
     list_generation: Cell<i32>,
@@ -174,6 +176,7 @@ impl App {
             column: [Cell::new(20), Cell::new(20)],
             quick: Default::default(),
             quick_file: Default::default(),
+            icons: Default::default(),
             quick_timer: Timer::default(),
             quick_since: Default::default(),
             pane: Default::default(),
@@ -960,6 +963,9 @@ impl App {
         }
         let panels = win.global::<Panels>();
         on!(panels, on_activate, |app, side| app.activate(side as usize));
+        on!(panels, on_icon, |app, key, _turn| {
+            app.icons.get(&key, app.win.window().scale_factor())
+        });
         on!(panels, on_focus_list, |app| app.win.invoke_focus_list());
         on!(panels, on_click, |app, side, row, ctrl, shift| {
             app.click(side as usize, row as usize, ctrl, shift)
