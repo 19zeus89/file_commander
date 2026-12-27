@@ -406,6 +406,9 @@ impl Op {
     }
 
     pub fn answer(&self, answer: Answer) {
+        // Cleared before the thread can wake up, so a question seen afterwards
+        // is a new one, even when it reads the same (a wrong password).
+        self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).question = None;
         *self.shared.answer.lock().unwrap() = Some(answer);
         self.shared.wake.notify_all();
     }

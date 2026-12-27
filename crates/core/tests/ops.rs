@@ -57,9 +57,6 @@ fn talk(job: Job, answers: &[Answer]) -> Progress {
         }
         if s.question.is_some() {
             op.answer(answers.next().unwrap_or_else(|| panic!("{:?}", s.question)).clone());
-            while op.snapshot().question == s.question && !op.is_finished() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
         }
         std::thread::sleep(Duration::from_millis(1));
     }
