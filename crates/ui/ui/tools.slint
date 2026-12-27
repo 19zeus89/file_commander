@@ -1,5 +1,5 @@
 import { Button, CheckBox, ComboBox, LineEdit, ListView, SpinBox, Switch, ScrollView, Spinner } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Keys, Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Card, Heading, Icon, SettingRow, ToolButton } from "widgets.slint";
 
@@ -57,6 +57,9 @@ export component SearchWindow inherits Window {
     callback leave();
 
     FocusScope {
+        capture-key-pressed(e) => {
+            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+        }
         key-pressed(e) => {
             if (e.text == Key.Escape) { if (root.running) { root.stop(); } else { root.leave(); } return accept; }
             if (e.text == Key.F3) { root.view(root.current); return accept; }
@@ -202,6 +205,9 @@ export component RenameWindow inherits Window {
     property <[string]> cases: [@tr("Unchanged"), @tr("UPPERCASE"), @tr("lowercase"), @tr("First letter"), @tr("Every Word")];
 
     FocusScope {
+        capture-key-pressed(e) => {
+            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+        }
         key-pressed(e) => {
             if (e.text == Key.Escape) { root.leave(); return accept; }
             if (e.text == Key.F9) { root.run(); return accept; }
@@ -374,6 +380,9 @@ export component SyncWindow inherits Window {
     callback leave();
 
     FocusScope {
+        capture-key-pressed(e) => {
+            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+        }
         init => { self.focus(); }
         key-pressed(e) => {
             if (e.text == Key.Escape) { root.leave(); return accept; }
@@ -507,6 +516,9 @@ export component DiffWindow inherits Window {
     }
 
     FocusScope {
+        capture-key-pressed(e) => {
+            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+        }
         init => { self.focus(); }
         key-pressed(e) => {
             if (e.text == Key.Escape) { root.leave(); return accept; }
@@ -636,6 +648,9 @@ export component SettingsWindow inherits Window {
     callback leave();
 
     FocusScope {
+        capture-key-pressed(e) => {
+            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+        }
         init => { self.focus(); }
         key-pressed(e) => {
             if (e.text == Key.Escape) { root.leave(); return accept; }

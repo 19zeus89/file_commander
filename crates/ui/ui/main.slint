@@ -1,5 +1,5 @@
 import { LineEdit, ProgressIndicator } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Keys, Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Card, Icon, ToolButton, VLine } from "widgets.slint";
 import { BriefColumn, DriveInfo, FilePanel, FileRow, Panels, PanelState, TabInfo } from "panel.slint";
@@ -237,6 +237,9 @@ export component MainWindow inherits Window {
     public function open-menu-at(i: int) { root.open-menu = i; }
 
     keys := FocusScope {
+        capture-key-pressed(e) => {
+            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+        }
         init => { self.focus(); }
         focus-on-click: true;
         focus-gained => { Panels.editing = -1; }
@@ -411,6 +414,8 @@ export component MainWindow inherits Window {
                     changed has-focus => { if (self.has-focus) { Panels.editing = -1; } }
                     accepted(t) => { root.run-command(t); }
                     key-pressed(e) => {
+                        if (e.text == Key.Insert && e.modifiers.shift) { self.paste(); return accept; }
+                        if (e.text == Key.Insert && e.modifiers.control) { self.copy(); return accept; }
                         return root.command-key(e.text, e.modifiers.control) ? accept : reject;
                     }
                 }

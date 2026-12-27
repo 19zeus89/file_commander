@@ -1,5 +1,13 @@
 import { Palette } from "std-widgets.slint";
 
+// The text fields know their shortcuts only by Latin letters.
+export global Keys {
+    // Gives the window the same key with the Latin letter; false if it is one
+    // already or is not a shortcut of a text field. Every window asks this before
+    // its fields see the key.
+    callback other-layout(string, bool, bool, bool) -> bool;
+}
+
 // Design tokens of WinUI 3 (Windows 11), light and dark.
 export global Theme {
     // The window backdrop (Mica) is drawn by the system.

@@ -153,6 +153,16 @@ pub fn later(app: &Rc<App>, f: impl FnOnce(&Rc<App>) + 'static) {
 macro_rules! dress {
     ($app:expr, $win:expr) => {{
         use slint::ComponentHandle as _;
+        let weak = $win.as_weak();
+        $win.global::<commander_ui::Keys>().on_other_layout(move |text, ctrl, alt, shift| {
+            match (weak.upgrade(), $crate::commands::field_key(&text, ctrl, alt, shift)) {
+                (Some(w), Some(key)) => {
+                    let event = slint::platform::WindowEvent::KeyPressed { text: key.into() };
+                    w.window().dispatch_event_with_result(event).is_ok()
+                }
+                _ => false,
+            }
+        });
         let theme = $win.global::<commander_ui::Theme>();
         let cfg = $app.cfg.borrow();
         theme.set_font_size(cfg.settings.font_size);

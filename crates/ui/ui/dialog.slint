@@ -1,5 +1,5 @@
 import { Button, CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Keys, Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Icon } from "widgets.slint";
 
@@ -71,6 +71,9 @@ export component ContentDialog inherits Rectangle {
     TouchArea { scroll-event => { return accept; } }
 
     keys := FocusScope {
+        capture-key-pressed(e) => {
+            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+        }
         init => { self.focus(); }
         key-pressed(e) => {
             if (e.text == Key.Escape) {

@@ -342,6 +342,13 @@ export component FilePanel inherits Rectangle {
                         tip: @tr("Parent directory") + " (Ctrl+PgUp)";
                         clicked => { Panels.command(root.side, "ChangeDirToParent"); }
                     }
+                    ToolButton {
+                        icon: Icons.root;
+                        icon-size: 14px;
+                        enabled: root.state.crumbs.length > 1;
+                        tip: @tr("Root of the drive") + " (Ctrl+\\)";
+                        clicked => { Panels.command(root.side, "ChangeDirToRoot"); }
+                    }
                     Rectangle {
                         horizontal-stretch: 1;
                         height: 32px;
@@ -390,6 +397,8 @@ export component FilePanel inherits Rectangle {
                                     Panels.path-entered(root.side, t);
                                 }
                                 key-pressed(e) => {
+                                    if (e.text == Key.Insert && e.modifiers.shift) { self.paste(); return accept; }
+                                    if (e.text == Key.Insert && e.modifiers.control) { self.copy(); return accept; }
                                     if (e.text == Key.Escape || e.text == Key.Tab) {
                                         Panels.editing = -1;
                                         Panels.focus-list();
@@ -818,6 +827,8 @@ export component FilePanel inherits Rectangle {
                         edited(t) => { Panels.filter-changed(root.side, t); }
                         accepted => { Panels.focus-list(); }
                         key-pressed(e) => {
+                            if (e.text == Key.Insert && e.modifiers.shift) { self.paste(); return accept; }
+                            if (e.text == Key.Insert && e.modifiers.control) { self.copy(); return accept; }
                             if (e.text == Key.Escape) {
                                 Panels.command(root.side, "QuickFilter");
                                 return accept;

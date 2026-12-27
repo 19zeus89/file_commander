@@ -1,5 +1,5 @@
 import { ComboBox, LineEdit, ScrollView, TextEdit, Button } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Keys, Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Icon, ToolButton, VLine } from "widgets.slint";
 import { Flyout } from "flyout.slint";
@@ -441,6 +441,9 @@ export component ViewPane inherits Rectangle {
     changed wanted => { keys.focus(); }
 
     keys := FocusScope {
+        capture-key-pressed(e) => {
+            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+        }
         init => { if (!root.compact) { self.focus(); } }
         focus-gained => { root.focused(); }
         key-pressed(e) => {
@@ -707,6 +710,9 @@ export component EditorWindow inherits Window {
     public function select-range(a: int, b: int) { edit.set-selection-offsets(a, b); edit.focus(); }
 
     FocusScope {
+        capture-key-pressed(e) => {
+            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+        }
         key-pressed(e) => {
             if ((e.modifiers.control && (e.text == "s" || e.text == "ы")) || e.text == Key.F2) { root.save(); return accept; }
             if ((e.modifiers.control && (e.text == "f" || e.text == "а")) || e.text == Key.F7) { root.finding = true; return accept; }

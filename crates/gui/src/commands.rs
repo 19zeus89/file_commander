@@ -215,6 +215,16 @@ fn join(base: &str, ctrl: bool, alt: bool, shift: bool) -> String {
     s + base
 }
 
+/// The letter that a text field has to get with Ctrl instead of the typed one:
+/// the fields know "c", but neither "с" of the Russian layout nor "C".
+pub fn field_key(text: &str, ctrl: bool, alt: bool, shift: bool) -> Option<char> {
+    let mut chars = text.chars();
+    let (c, None) = (chars.next()?, chars.next()) else { return None };
+    // Ctrl+Alt is AltGr, which types characters.
+    let key = latin(c.to_lowercase().next().unwrap_or(c));
+    (ctrl && !alt && !shift && key != c && "acvxyz".contains(key)).then_some(key)
+}
+
 pub fn find_key(key: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.keys.contains(&key))
 }
@@ -1021,6 +1031,12 @@ mod tests {
         assert_eq!(key_name("с", true, false, false).as_deref(), Some("Ctrl+C"));
         assert_eq!(key_name("С", true, false, true).as_deref(), Some("Ctrl+Shift+C"));
         assert_eq!(key_name("і", true, false, false).as_deref(), Some("Ctrl+S"));
+        // The fields for text get what they know, and only once.
+        let field = |text| field_key(text, true, false, false);
+        assert_eq!(["с", "м", "ч", "ф", "я", "C"].map(field), ["c", "v", "x", "a", "z", "c"].map(|c| c.chars().next()));
+        assert_eq!(["c", "к", "\u{f727}", ""].map(field), [None; 4]);
+        assert_eq!(field_key("с", false, false, false), None);
+        assert_eq!(field_key("с", true, true, false), None);
         // Ctrl+H is on the same key in Russian.
         let key = key_name("р", true, false, false).unwrap();
         assert_eq!(find_key(&key).map(|c| c.name), Some("ShowSysFiles"));
