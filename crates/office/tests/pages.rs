@@ -153,6 +153,15 @@ fn slides() {
 }
 
 #[test]
+fn a_presentation_without_slides() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = br#"<p:presentation><p:sldSz cx="9144000" cy="6858000"/></p:presentation>"#;
+    let doc = open(zip(&dir, "a.pptx", &[("ppt/presentation.xml", main)]), Kind::Slides);
+    assert_eq!(doc.sizes().unwrap().unwrap(), [(720.0, 540.0)]);
+    assert_eq!(text(&doc, 0), "The presentation has no slides");
+}
+
+#[test]
 fn files_that_are_no_documents() {
     let dir = tempfile::tempdir().unwrap();
     let write = |name: &str, data: &[u8]| {
