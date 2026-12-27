@@ -6,6 +6,8 @@ with large pictures on every page took seconds per page:
 
 - `hayro-syntax`: AES decryption by the instructions of the processor (crate `aes`); JPEG pictures are
   decoded at 1/2, 1/4 or 1/8 of their size, if they are drawn that small (`ImageDecodeParams::reduction`).
+- `hayro-syntax` also takes pictures from outside of the document (`outside.rs`): the pages made of office
+  files refer to the pictures in these files, so they are read only when they are seen.
 - `hayro-interpret`: large pictures are made smaller before their colours are converted
   (`x_object/decode/reduce.rs`); colours that repeat are converted once (`x_object/decode/colors.rs`);
   a soft mask tells its area and can be drawn apart from the page (`SoftMask::area`, `interpret_moved`).

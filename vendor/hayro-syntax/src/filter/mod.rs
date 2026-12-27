@@ -40,9 +40,14 @@ pub enum Filter {
     DctDecode,
     /// JPEG 2000 compression.
     JpxDecode,
+    /// A picture that the program brings itself, see [`crate::outside`].
+    Outside,
     /// Encryption filter.
     Crypt,
 }
+
+#[cfg(feature = "images")]
+pub(crate) use dct::decode as decode_jpeg;
 
 impl Filter {
     pub(crate) fn from_name(name: Name<'_>) -> Option<Self> {
@@ -56,6 +61,7 @@ impl Filter {
             JBIG2_DECODE => Some(Self::Jbig2Decode),
             DCT_DECODE | DCT_DECODE_ABBREVIATION => Some(Self::DctDecode),
             JPX_DECODE => Some(Self::JpxDecode),
+            OUTSIDE => Some(Self::Outside),
             CRYPT => Some(Self::Crypt),
             _ => None,
         }
@@ -97,6 +103,10 @@ impl Filter {
             }
             #[cfg(feature = "images")]
             Self::JpxDecode => jpx::decode(data, image_params).ok_or(DecodeFailure::ImageDecode),
+            #[cfg(feature = "images")]
+            Self::Outside => {
+                crate::outside::decode(data, image_params).ok_or(DecodeFailure::ImageDecode)
+            }
             #[cfg(not(feature = "images"))]
             Self::DctDecode | Self::CcittFaxDecode | Self::Jbig2Decode | Self::JpxDecode => {
                 Err(DecodeFailure::ImageDecode)

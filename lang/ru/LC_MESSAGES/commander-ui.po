@@ -1357,8 +1357,23 @@ msgstr "В документе нет текста, только изображе
 msgid "The document is protected by a password"
 msgstr "Документ защищён паролем"
 
-msgid "This is not a PDF document, or it is damaged"
-msgstr "Это не документ PDF, или он повреждён"
+msgid "The document is damaged or has another format"
+msgstr "Документ повреждён или имеет другой формат"
+
+msgid "Documents of the old Word and PowerPoint are not shown, only those of 2007 and later"
+msgstr "Документы старых Word и PowerPoint не показываются, только версии 2007 и новее"
+
+msgid "Unrecognized object"
+msgstr "Нераспознанный объект"
+
+msgid "Table"
+msgstr "Таблица"
+
+msgid "Rows:"
+msgstr "Строк:"
+
+msgid "Columns:"
+msgstr "Столбцов:"
 
 msgid "The document is too large to be shown page by page"
 msgstr "Документ слишком большой, чтобы показать его постранично"

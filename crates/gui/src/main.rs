@@ -8,6 +8,7 @@ mod dialogs;
 mod files;
 mod grid;
 mod icons;
+mod office;
 mod page;
 mod pages;
 mod platform;
@@ -16,6 +17,7 @@ mod rows;
 mod script;
 #[cfg(windows)]
 mod shell;
+mod table;
 mod tabs;
 mod tools;
 mod viewer;

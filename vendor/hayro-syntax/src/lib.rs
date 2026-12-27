@@ -88,6 +88,8 @@ pub mod content;
 mod crypto;
 pub mod metadata;
 pub mod object;
+#[cfg(feature = "std")]
+pub mod outside;
 pub mod page;
 pub mod transform;
 pub mod xref;

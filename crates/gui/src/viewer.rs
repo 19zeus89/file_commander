@@ -4,8 +4,10 @@ use crate::app::{later, App, Child};
 use crate::article::Article;
 use crate::commands::key_name;
 use crate::grid::{Grid, Source};
+use crate::office::{document, office, Office};
 use crate::page::{self, Content, Face, Fonts, Marks, Pos, Scene, Sheets};
 use crate::pages::{self, Fit, Pages};
+use crate::table::Table;
 use crate::tabs::Tabs;
 use commander_core::highlight::Highlight;
 use commander_core::json::{self, is_json, Json};
@@ -13,10 +15,10 @@ use commander_core::lines::{search, Hit, Lines, Needle};
 use commander_core::markdown::{is_markdown, Doc, Target};
 use commander_core::view::{FileView, TextDoc, ENCODINGS};
 use commander_core::{clip, format, fsutil, tr};
-use commander_pdf::{is_pdf, Trouble};
+use commander_pdf::{is_pdf, Document, Trouble};
 use commander_ui::{EditorWindow, MainWindow, PageBox, PagePicture, PageRun, View, ViewerWindow};
 use slint::platform::WindowEvent;
-use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -237,12 +239,15 @@ struct Selection {
 const NO_PREVIEW: i32 = 0;
 const MARKDOWN: i32 = 1;
 const JSON: i32 = 2;
-const PDF: i32 = 3;
+/// Pages of PDF, Word and PowerPoint.
+const PAGES: i32 = 3;
+const TABLE: i32 = 4;
 
 enum Preview {
     Markdown(Article),
     Json(Grid, Arc<Json>),
-    Pdf(Pages),
+    Pages(Pages),
+    Table(Table),
 }
 
 pub struct Viewer {
@@ -258,6 +263,8 @@ pub struct Viewer {
     boxes: Rc<VecModel<PageBox>>,
     pictures: Rc<VecModel<PagePicture>>,
     numbers: Rc<VecModel<PageRun>>,
+    /// The names of the sheets of a workbook.
+    tabs: Rc<VecModel<SharedString>>,
     sheets: Sheets,
     details: Sheets,
     needle: RefCell<Option<Arc<Needle>>>,
@@ -333,9 +340,11 @@ impl Viewer {
         let settings = app.cfg.borrow().settings.clone();
         // A list is walked through quickly, so nothing may take long there.
         let quick = !host.is_pane() || file.size <= PANE_LIMIT;
-        let pdf = is_pdf(&path);
-        let (preview, formatted) = if pdf {
-            (PDF, true)
+        let known = office(&path);
+        let (preview, formatted) = if is_pdf(&path) || matches!(known, Some(Office::Pages(_))) {
+            (PAGES, true)
+        } else if known == Some(Office::Table) {
+            (TABLE, true)
         } else if file.binary {
             (NO_PREVIEW, false)
         } else if is_markdown(&path) && file.size <= MARKDOWN_LIMIT {
@@ -345,7 +354,7 @@ impl Viewer {
         } else {
             (NO_PREVIEW, false)
         };
-        let mode = match (&picture, file.binary && !pdf) {
+        let mode = match (&picture, file.binary && !matches!(preview, PAGES | TABLE)) {
             (Some(_), _) => 2,
             (None, true) => 1,
             _ => 0,
@@ -387,6 +396,7 @@ impl Viewer {
             boxes: Default::default(),
             pictures: Default::default(),
             numbers: Default::default(),
+            tabs: Default::default(),
             sheets: Default::default(),
             details: Default::default(),
             needle: Default::default(),
@@ -407,6 +417,7 @@ impl Viewer {
         ui.set_boxes(v.boxes.clone().into());
         ui.set_pictures(v.pictures.clone().into());
         ui.set_numbers(v.numbers.clone().into());
+        ui.set_tabs(v.tabs.clone().into());
         ui.set_sheets(v.sheets.places.clone().into());
         ui.set_sheet_images(v.sheets.images.clone().into());
         ui.set_details(v.details.places.clone().into());
@@ -415,8 +426,11 @@ impl Viewer {
         v.connect(app);
         v.watch_index();
         v.colour();
-        if pdf {
+        if matches!(preview, PAGES | TABLE) {
             v.follow_pages();
+        }
+        if known == Some(Office::Old) && mode == 1 {
+            v.say(pages::describe(Trouble::Unsupported));
         }
         v
     }
@@ -459,8 +473,13 @@ impl Viewer {
         let v = Rc::downgrade(self);
         self.shots.start(TimerMode::Repeated, Duration::from_millis(15), move || {
             let Some(v) = v.upgrade() else { return };
+            // Asked before, so that nothing is missed that becomes ready now.
             let state = match v.preview.borrow_mut().as_mut() {
-                Some(Preview::Pdf(p)) => Some((p.refresh(), p.is_busy(), p.trouble())),
+                Some(Preview::Pages(p)) => Some((p.refresh(), p.is_busy(), p.trouble())),
+                Some(Preview::Table(t)) => {
+                    let busy = t.is_busy();
+                    Some((t.refresh(&v.fonts), busy, t.trouble()))
+                }
                 _ => None,
             };
             let (new, busy, trouble) = state.unwrap_or_default();
@@ -491,8 +510,28 @@ impl Viewer {
             return None;
         }
         match self.preview.borrow_mut().as_mut() {
-            Some(Preview::Pdf(pages)) => Some(f(pages)),
+            Some(Preview::Pages(pages)) => Some(f(pages)),
             _ => None,
+        }
+    }
+
+    /// The same for the sheets of a workbook.
+    fn table<R>(&self, f: impl FnOnce(&mut Table) -> R) -> Option<R> {
+        if !self.is_formatted() {
+            return None;
+        }
+        match self.preview.borrow_mut().as_mut() {
+            Some(Preview::Table(table)) => Some(f(table)),
+            _ => None,
+        }
+    }
+
+    fn choose_tab(&self, number: usize) {
+        if self.table(|t| t.choose(number, &self.fonts)).is_some() {
+            if !self.shots.running() {
+                self.shots.restart();
+            }
+            self.changed();
         }
     }
 
@@ -524,14 +563,18 @@ impl Viewer {
         match self.preview.borrow_mut().as_mut() {
             Some(Preview::Markdown(article)) => f(article),
             Some(Preview::Json(grid, _)) => f(grid),
-            Some(Preview::Pdf(pages)) => f(pages),
+            Some(Preview::Pages(pages)) => f(pages),
+            Some(Preview::Table(table)) => f(table),
             None => f(&mut *self.grid.borrow_mut()),
         }
     }
 
     fn make_preview(&self) -> Option<Preview> {
-        if self.ui().get_preview() == PDF {
-            return Some(Preview::Pdf(Pages::open(&self.path)));
+        match (self.ui().get_preview(), office(&self.path)) {
+            (PAGES, Some(Office::Pages(kind))) => return Some(Preview::Pages(Pages::new(document(&self.path, kind)))),
+            (PAGES, _) => return Some(Preview::Pages(Pages::new(Document::open(&self.path)))),
+            (TABLE, _) => return Some(Preview::Table(Table::open(&self.path))),
+            _ => {}
         }
         if self.ui().get_preview() == JSON {
             let json = Arc::new(Json::new(&self.file.borrow().text())?);
@@ -577,7 +620,7 @@ impl Viewer {
             return (p, p);
         }
         let line = self.with(|c| c.line(p.line));
-        let (a, b) = if unit == Unit::Word { page::word(&line, p.at) } else { (0, line.len()) };
+        let (a, b) = if unit == Unit::Word { self.with(|c| c.word(&line, p.at)) } else { (0, line.len()) };
         (Pos::new(p.line, a), Pos::new(p.line, b))
     }
 
@@ -608,6 +651,11 @@ impl Viewer {
         if busy && !self.shots.running() {
             self.shots.restart();
         }
+        let (names, current) = self.table(|t| (t.names().to_vec(), t.current())).unwrap_or_default();
+        if self.tabs.iter().ne(names.iter().map(|n| SharedString::from(n))) {
+            self.tabs.set_vec(names.iter().map(SharedString::from).collect::<Vec<_>>());
+        }
+        self.ui().set_tab(current as i32);
         self.ui().set_fit(match fit {
             Fit::Width => 0,
             Fit::Page => 1,
@@ -659,6 +707,15 @@ impl Viewer {
             } else if self.pages(|p| p.trouble()).flatten().is_none() {
                 parts.push(tr("Opening…"));
             }
+        } else if let Some((ready, rows, columns, trouble)) =
+            self.table(|t| (t.is_ready(), t.rows().count(), t.columns(), t.trouble()))
+        {
+            if ready {
+                parts.push(format!("{} {}", tr("Rows:"), format::grouped(rows as u64)));
+                parts.push(format!("{} {}", tr("Columns:"), format::grouped(columns as u64)));
+            } else if trouble.is_none() {
+                parts.push(tr("Opening…"));
+            }
         } else {
             let last = |l: &dyn Lines| l.number(l.count().saturating_sub(1));
             let count = json.as_deref().map_or_else(|| last(&*f), |j| last(j));
@@ -675,7 +732,9 @@ impl Viewer {
         }
         let (a, b) = self.selected();
         self.ui().set_has_selection(a != b);
-        if a != b && self.ui().get_mode() != 2 {
+        if let Some(address) = self.table(|t| t.address((a, b))).filter(|a| !a.is_empty()) {
+            parts.push(format!("{}: {address}", tr("Selected")));
+        } else if a != b && self.ui().get_mode() != 2 {
             // A long selection is not read only to be counted.
             let (what, count) = if b.line - a.line < 300 {
                 let text = self.with(|c| page::text(c, (a, b), COPY_LIMIT));
@@ -829,6 +888,12 @@ impl Viewer {
             "-" if is_paged => self.rescale(-1),
             "0" if is_paged => self.rescale(0),
             "9" if is_paged => self.rescale(2),
+            "Ctrl+PgDn" | "Ctrl+PgUp" => {
+                let next = |t: &mut Table| (t.current() as i64 + if name == "Ctrl+PgDn" { 1 } else { -1 }) as usize;
+                if let Some(n) = self.table(next) {
+                    self.choose_tab(n);
+                }
+            }
             "Down" => self.scroll(0.0, 48.0),
             "Up" => self.scroll(0.0, -48.0),
             "Left" => self.scroll(-48.0, 0.0),
@@ -843,7 +908,7 @@ impl Viewer {
     }
 
     fn slide(&self, vertical: bool, at: f32) {
-        let counted = self.pages(|_| ()).is_some() || self.file.borrow().is_indexed();
+        let counted = self.pages(|_| ()).is_some() || self.table(|_| ()).is_some() || self.file.borrow().is_indexed();
         self.to_end.set(vertical && at == 1.0 && !counted);
         self.with(|c| c.scroll_to(vertical, at));
         self.paint();
@@ -998,6 +1063,7 @@ impl Viewer {
         }
         on!(on_set_mode, |v, app, mode| v.set_mode(mode));
         on!(on_toggle_formatted, |v, app| v.toggle_formatted(&app));
+        on!(on_choose_tab, |v, app, i| v.choose_tab(i as usize));
         on!(on_toggle_wrap, |v, app| v.toggle_wrap());
         on!(on_set_encoding, |v, app, i| {
             if let Some(name) = ENCODINGS.get(i as usize) {
@@ -1076,7 +1142,7 @@ impl Viewer {
             c.number(hit.from.0)
         });
         // Paragraphs of a document have no numbers anybody knows.
-        let numbered = !self.is_formatted() || self.json().is_some();
+        let numbered = !self.is_formatted() || self.json().is_some() || self.table(|_| ()).is_some();
         *self.message.borrow_mut() = match self.pages(|_| ()) {
             Some(()) => format!("{}: {number}", tr("Found on page")),
             None if numbered => format!("{}: {}", tr("Line"), format::grouped(number as u64)),
@@ -1109,7 +1175,8 @@ impl Viewer {
         self.searching.replace(stop.clone()).store(true, Ordering::Relaxed);
         let json = self.json();
         let pages = self.pages(|p| p.text().clone());
-        if self.is_formatted() && json.is_none() && pages.is_none() {
+        let rows = self.table(|t| t.rows().clone());
+        if self.is_formatted() && json.is_none() && pages.is_none() && rows.is_none() {
             let hit = match &*self.preview.borrow() {
                 Some(Preview::Markdown(article)) => search(article, &needle, from, back, &stop),
                 _ => None,
@@ -1124,9 +1191,10 @@ impl Viewer {
         let (send, answer) = std::sync::mpsc::channel();
         let text = needle.text.clone();
         std::thread::spawn(move || {
-            let hit = match (json, pages) {
-                (Some(json), _) => search(&*json, &needle, from, back, &stop),
-                (_, Some(text)) => search(&*text, &needle, from, back, &stop),
+            let hit = match (json, pages, rows) {
+                (Some(json), ..) => search(&*json, &needle, from, back, &stop),
+                (_, Some(text), _) => search(&*text, &needle, from, back, &stop),
+                (.., Some(rows)) => search(&rows, &needle, from, back, &stop),
                 _ => search(&file, &needle, from, back, &stop),
             };
             if !stop.load(Ordering::Relaxed) {

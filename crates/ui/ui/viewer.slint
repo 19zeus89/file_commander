@@ -261,6 +261,28 @@ component Page inherits Rectangle {
     }
 }
 
+// The name of a sheet of a workbook.
+component SheetTab inherits Rectangle {
+    in property <string> text <=> label.text;
+    in property <bool> chosen;
+    callback clicked <=> touch.clicked;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-action-default => { touch.clicked(); }
+    width: label.preferred-width + 20px;
+    height: 28px;
+    border-radius: 4px;
+    background: touch.pressed ? Theme.pressed : root.chosen ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    label := Text {
+        width: 100%;
+        height: 100%;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: root.chosen ? Theme.accent-text : Theme.text;
+    }
+    touch := TouchArea { }
+}
+
 // What the viewer shows. Every window has its own copy of a global, so the same
 // program code serves the window of the viewer and the quick view of the main one.
 export global View {
@@ -271,12 +293,16 @@ export global View {
     in property <int> mode;
     in property <bool> has-image;
     // What can be shown formatted (0: nothing, 1: Markdown, 2: JSON, 3: pages of
-    // a PDF document) and whether it is.
+    // a document, 4: a table) and whether it is.
     in property <int> preview;
     in property <bool> formatted;
     out property <bool> paged: root.preview == 3 && root.formatted && root.mode == 0;
     // How the pages fill the window: 0: by the width, 1: as a whole, 2: neither
     in property <int> fit;
+    out property <bool> tabular: root.preview == 4 && root.formatted && root.mode == 0;
+    // The sheets of a workbook.
+    in property <[string]> tabs;
+    in property <int> tab;
     in property <int> hand;
     in property <bool> wrap: true;
     in property <image> picture;
@@ -311,6 +337,7 @@ export global View {
     callback set-mode(int);
     callback toggle-formatted();
     callback toggle-wrap();
+    callback choose-tab(int);
     callback set-encoding(int);
     callback find(bool);
     // The text in the search bar has changed, or the bar has been opened or closed.
@@ -429,7 +456,7 @@ export component ViewPane inherits Rectangle {
                     icon: Icons.eye;
                     checked: View.mode == 0 && View.formatted;
                     tint: self.checked ? Theme.accent-text : Theme.text;
-                    tip: (View.preview == 3 ? @tr("Pages of the document") : View.preview == 2 ? @tr("Formatted JSON") : @tr("Formatted Markdown")) + " (M)";
+                    tip: (View.preview == 4 ? @tr("Table") : View.preview == 3 ? @tr("Pages of the document") : View.preview == 2 ? @tr("Formatted JSON") : @tr("Formatted Markdown")) + " (M)";
                     clicked => { View.toggle-formatted(); }
                 }
                 if root.ready && View.paged: ToolButton { icon: Icons.zoomout; tip: @tr("Smaller") + " (-)"; clicked => { View.rescale(-1); } }
@@ -439,12 +466,12 @@ export component ViewPane inherits Rectangle {
                     tip: View.fit == 1 ? @tr("Fit the width of the page") + " (0)" : @tr("Fit the whole page") + " (9)";
                     clicked => { View.rescale(View.fit == 1 ? 0 : 2); }
                 }
-                if root.ready && View.mode == 0 && !View.paged && !(View.preview == 1 && View.formatted): ToolButton { text: root.compact ? "" : @tr("Wrap"); icon: Icons.flat; checked: View.wrap; tip: @tr("Wrap") + " (W)"; clicked => { View.toggle-wrap(); } }
+                if root.ready && View.mode == 0 && !View.paged && !View.tabular && !(View.preview == 1 && View.formatted): ToolButton { text: root.compact ? "" : @tr("Wrap"); icon: Icons.flat; checked: View.wrap; tip: @tr("Wrap") + " (W)"; clicked => { View.toggle-wrap(); } }
                 if root.ready: ToolButton { icon: Icons.search; tip: @tr("Search") + " (Ctrl+F)"; clicked => { View.open-search(); } }
                 if root.ready && View.mode != 2: ToolButton { icon: Icons.copy; tip: @tr("Copy the selection") + " (Ctrl+C)"; clicked => { View.copy(); } }
                 if root.ready: ToolButton { icon: Icons.edit; tip: @tr("Edit") + " (F4)"; clicked => { View.edit(); } }
                 if !root.compact: Rectangle { horizontal-stretch: 1; }
-                if root.ready && View.mode != 2 && !View.paged && root.roomy: ComboBox {
+                if root.ready && View.mode != 2 && !View.paged && !View.tabular && root.roomy: ComboBox {
                     width: root.compact ? 130px : 160px;
                     model: View.encodings;
                     current-index <=> View.encoding;
@@ -530,6 +557,33 @@ export component ViewPane inherits Rectangle {
                         height: View.picture.height * parent.scale * 1px;
                         x: (parent.content-width - self.width) / 2;
                         y: (parent.content-height - self.height) / 2;
+                    }
+                }
+            }
+            if root.ready && View.tabular && View.tabs.length > 1: Rectangle {
+                height: 34px;
+                clip: true;
+                strip := Flickable {
+                    content-width: max(self.width, names.preferred-width);
+                    names := HorizontalLayout {
+                        padding: 3px;
+                        padding-left: 6px;
+                        spacing: 2px;
+                        alignment: start;
+                        for name[i] in View.tabs: SheetTab {
+                            text: name;
+                            // The chosen sheet is always visible.
+                            chosen: View.tab == i;
+                            clicked => { View.choose-tab(i); keys.focus(); }
+                            function reveal() {
+                                if (self.chosen) {
+                                    if (self.x + strip.content-x < 0px) { strip.content-x = min(0px, 6px - self.x); }
+                                    if (self.x + self.width + strip.content-x > strip.width) { strip.content-x = strip.width - self.x - self.width - 6px; }
+                                }
+                            }
+                            changed chosen => { self.reveal(); }
+                            changed x => { self.reveal(); }
+                        }
                     }
                 }
             }

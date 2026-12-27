@@ -168,6 +168,7 @@ impl<'a> Stream<'a> {
                     | Filter::JpxDecode
                     | Filter::Jbig2Decode
                     | Filter::CcittFaxDecode
+                    | Filter::Outside
             )
         }) {
             return Err(DecodeFailure::ImageDecode);

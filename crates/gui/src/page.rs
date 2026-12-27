@@ -157,6 +157,14 @@ pub trait Content: Lines {
     fn show(&mut self, place: Pos, fonts: &dyn Fonts);
     /// The first visible place.
     fn top(&self) -> Pos;
+    /// The part of a line that a double click selects.
+    fn word(&self, line: &str, at: usize) -> (usize, usize) {
+        word(line, at)
+    }
+    /// What is copied, if it is not simply the text between two places.
+    fn copied(&self, _selection: (Pos, Pos), _limit: usize) -> Option<String> {
+        None
+    }
     /// What separates a line from the next one in copied text.
     fn joint(&self, n: usize) -> &'static str {
         if self.is_continued(n) { "" } else { "\n" }
@@ -210,6 +218,9 @@ pub fn word(line: &str, at: usize) -> (usize, usize) {
 
 /// Selected text; stops at the limit.
 pub fn text(content: &dyn Content, (a, b): (Pos, Pos), limit: usize) -> String {
+    if let Some(text) = content.copied((a, b), limit) {
+        return text;
+    }
     let mut out = String::new();
     if a == b {
         return out;

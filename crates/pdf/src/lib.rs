@@ -4,6 +4,7 @@
 
 mod text;
 
+pub use hayro::hayro_syntax::outside::{set_loader, Picture as Outside};
 pub use text::{nearest, Line, Rect, Text};
 
 use hayro::hayro_interpret::{
@@ -15,6 +16,7 @@ use hayro::kurbo::{self, Affine};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{decode_pictures, render_into, Pictures, RenderCache, RenderSettings};
+use std::any::Any;
 use std::cell::Cell;
 use std::fs::File;
 use std::io::Read;
@@ -54,6 +56,16 @@ pub enum Trouble {
     Damaged,
     TooLarge,
     Unreadable,
+    /// A file of an old kind that is not known here.
+    Unsupported,
+}
+
+/// A document that was made of something else.
+pub struct Made {
+    pub data: Vec<u8>,
+    /// Is kept as long as the document, as the function set with `set_loader`
+    /// may need it.
+    pub keep: Arc<dyn Any + Send + Sync>,
 }
 
 /// A part of a page to be drawn.
@@ -76,6 +88,7 @@ pub struct Picture {
 }
 
 struct Opened {
+    _keep: Option<Arc<dyn Any + Send + Sync>>,
     pdf: Pdf,
     /// The width and the height of the pages in points.
     sizes: Vec<(f32, f32)>,
@@ -155,10 +168,21 @@ fn start(shared: &Arc<Shared>, work: fn(&Arc<Shared>)) {
 
 impl Document {
     pub fn open(path: &Path) -> Document {
+        let path = path.to_path_buf();
+        Document::start(move |stop| open(read_file(&path, stop)?, None))
+    }
+
+    /// Shows a document that is made in the background; `make` gets a sign that
+    /// tells when nobody needs it any more.
+    pub fn make(make: impl FnOnce(&AtomicBool) -> Result<Made, Trouble> + Send + 'static) -> Document {
+        Document::start(move |stop| make(stop).and_then(|m| open(m.data, Some(m.keep))))
+    }
+
+    fn start(work: impl FnOnce(&AtomicBool) -> Result<Opened, Trouble> + Send + 'static) -> Document {
         let shared = Arc::<Shared>::default();
-        let (s, path) = (shared.clone(), path.to_path_buf());
+        let s = shared.clone();
         let opener = move || {
-            let opened = safely(|| open(&path, &s.stop)).unwrap_or(Err(Trouble::Damaged));
+            let opened = safely(|| work(&s.stop)).unwrap_or(Err(Trouble::Damaged));
             let good = opened.is_ok();
             let _ = s.opened.set(opened);
             if good {
@@ -212,7 +236,7 @@ impl Document {
     }
 }
 
-fn open(path: &Path, stop: &AtomicBool) -> Result<Opened, Trouble> {
+fn read_file(path: &Path, stop: &AtomicBool) -> Result<Vec<u8>, Trouble> {
     let mut file = File::open(path).map_err(|_| Trouble::Unreadable)?;
     let size = file.metadata().map_err(|_| Trouble::Unreadable)?.len();
     if size > LIMIT {
@@ -227,6 +251,10 @@ fn open(path: &Path, stop: &AtomicBool) -> Result<Opened, Trouble> {
             break;
         }
     }
+    Ok(data)
+}
+
+fn open(data: Vec<u8>, keep: Option<Arc<dyn Any + Send + Sync>>) -> Result<Opened, Trouble> {
     let pdf = Pdf::new(data).map_err(|e| match e {
         LoadPdfError::Decryption(_) => Trouble::Password,
         LoadPdfError::Invalid => Trouble::Damaged,
@@ -237,7 +265,7 @@ fn open(path: &Path, stop: &AtomicBool) -> Result<Opened, Trouble> {
     if sizes.is_empty() {
         return Err(Trouble::Damaged);
     }
-    Ok(Opened { pdf, sizes })
+    Ok(Opened { _keep: keep, pdf, sizes })
 }
 
 /// One processor is left to the window and to the other programs.

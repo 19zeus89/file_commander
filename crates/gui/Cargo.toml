@@ -17,6 +17,7 @@ script = ["slint/unstable-winit-030"]
 [dependencies]
 commander-core = { workspace = true }
 commander-icons = { workspace = true }
+commander-office = { workspace = true }
 commander-pdf = { workspace = true }
 commander-ui = { workspace = true }
 regex = "1"
@@ -31,6 +32,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 
 [dev-dependencies]
 tempfile = "3"
+zip = { version = ">=6, <10", default-features = false }
 
 [build-dependencies]
 winresource = "0.1"

@@ -9,7 +9,6 @@ use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::Path;
 use std::sync::Arc;
 
 /// The space around the pages.
@@ -74,9 +73,9 @@ pub struct Pages {
 }
 
 impl Pages {
-    pub fn open(path: &Path) -> Pages {
+    pub fn new(doc: Document) -> Pages {
         Pages {
-            doc: Document::open(path),
+            doc,
             sizes: Vec::new(),
             trouble: None,
             view: (0.0, 0.0),
@@ -383,9 +382,10 @@ impl Pages {
 pub fn describe(trouble: Trouble) -> String {
     match trouble {
         Trouble::Password => tr("The document is protected by a password"),
-        Trouble::Damaged => tr("This is not a PDF document, or it is damaged"),
+        Trouble::Damaged => tr("The document is damaged or has another format"),
         Trouble::TooLarge => tr("The document is too large to be shown page by page"),
         Trouble::Unreadable => tr("The document cannot be read"),
+        Trouble::Unsupported => tr("Documents of the old Word and PowerPoint are not shown, only those of 2007 and later"),
     }
 }
 
@@ -561,7 +561,7 @@ mod tests {
     fn pages(name: &str, width: u32, height: u32, texts: &[&str]) -> Pages {
         let path = std::env::temp_dir().join(format!("commander-gui-{}-{name}.pdf", std::process::id()));
         std::fs::write(&path, sample::pdf(width, height, texts)).unwrap();
-        let mut p = Pages::open(&path);
+        let mut p = Pages::new(Document::open(&path));
         p.resize(424.0, 624.0, 13.0, &Fake);
         settle(&mut p);
         std::fs::remove_file(path).unwrap();
@@ -648,7 +648,7 @@ mod tests {
     fn a_broken_document_says_so() {
         let path = std::env::temp_dir().join(format!("commander-gui-{}-bad.pdf", std::process::id()));
         std::fs::write(&path, "%PDF-1.4 no").unwrap();
-        let mut p = Pages::open(&path);
+        let mut p = Pages::new(Document::open(&path));
         p.resize(400.0, 300.0, 13.0, &Fake);
         p.scroll_to(true, 0.5);
         assert_eq!(p.bars().0.at, 0.5);

@@ -264,6 +264,7 @@ impl App {
             let set = &cfg.settings;
             let lang = commander_core::i18n::set_language(&set.language);
             let _ = slint::select_bundled_translation(lang);
+            commander_office::set_language(lang);
             self.win.set_show_command_line(set.show_command_line);
             self.win.set_show_function_keys(set.show_function_keys);
             self.win.set_show_drives(set.show_drive_bar);
