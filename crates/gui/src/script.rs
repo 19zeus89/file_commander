@@ -9,8 +9,9 @@
 //!
 //! Steps: `key Ctrl+F5`, `type text`, `click X Y`, `double X Y`, `right X Y`,
 //! `move X Y`, `down X Y`, `up X Y`, `drag X Y X2 Y2`, `middle X Y X2 Y2` (a drag with
-//! the middle button), `wheel X Y DELTA`, `zoom X Y DELTA` (the wheel with Ctrl),
-//! `cmd Name`, `wait MS`, `size W H`, `shot FILE.bmp`, `quit`. They go to the window opened last.
+//! the middle button), `pull X Y X2 Y2` (the same with the right one),
+//! `wheel X Y DELTA`, `zoom X Y DELTA` (the wheel with Ctrl), `cmd Name`, `wait MS`,
+//! `size W H`, `shot FILE.bmp`, `quit`. They go to the window opened last.
 
 use crate::app::App;
 use slint::platform::{Key, PointerEventButton, WindowEvent};
@@ -116,9 +117,12 @@ fn step(app: &Rc<App>, word: &str, rest: &str) {
             press(PointerEventButton::Left);
             press(PointerEventButton::Left);
         }
-        "drag" | "middle" => {
-            let left = word == "drag";
-            let button = if left { PointerEventButton::Left } else { PointerEventButton::Middle };
+        "drag" | "middle" | "pull" => {
+            let button = match word {
+                "drag" => PointerEventButton::Left,
+                "middle" => PointerEventButton::Middle,
+                _ => PointerEventButton::Right,
+            };
             send(WindowEvent::PointerMoved { position: at(0) });
             send(WindowEvent::PointerPressed { position: at(0), button });
             for i in 1..=8 {

@@ -1,0 +1,17 @@
+[package]
+name = "commander-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+quick-xml = "0.41"
+serde_json = "1"
+spade = "2"
+zip = { version = ">=6, <10", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"

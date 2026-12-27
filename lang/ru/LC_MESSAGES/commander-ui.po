@@ -1383,3 +1383,63 @@ msgstr "Не удалось прочитать документ"
 
 msgid "This page cannot be shown"
 msgstr "Эту страницу показать не удалось"
+
+msgid "Model"
+msgstr "Модель"
+
+msgid "Show the whole model"
+msgstr "Показать модель целиком"
+
+msgid "Edges"
+msgstr "Рёбра"
+
+msgid "Isometric"
+msgstr "Изометрия"
+
+msgid "Front view"
+msgstr "Вид спереди"
+
+msgid "Back view"
+msgstr "Вид сзади"
+
+msgid "Left view"
+msgstr "Вид слева"
+
+msgid "Right view"
+msgstr "Вид справа"
+
+msgid "Top view"
+msgstr "Вид сверху"
+
+msgid "Bottom view"
+msgstr "Вид снизу"
+
+msgid "Free view"
+msgstr "Свой вид"
+
+msgid "Triangles:"
+msgstr "Треугольников:"
+
+msgid "Dimensions:"
+msgstr "Размеры:"
+
+msgid "mm"
+msgstr "мм"
+
+msgid "The model is damaged or has another format"
+msgstr "Модель повреждена или имеет другой формат"
+
+msgid "The model is too large to be shown"
+msgstr "Модель слишком большая для просмотра"
+
+msgid "The model cannot be read"
+msgstr "Не удалось прочитать модель"
+
+msgid "There is nothing in the model that could be shown"
+msgstr "В модели нет ничего, что можно показать"
+
+msgid "Models of this version or with such compression are not shown"
+msgstr "Модели этой версии или с таким сжатием не показываются"
+
+msgid "Unrecognized faces:"
+msgstr "Нераспознанных граней:"

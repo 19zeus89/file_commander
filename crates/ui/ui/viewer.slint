@@ -141,6 +141,8 @@ component Page inherits Rectangle {
     in property <[image]> detail-images;
     // The wheel zooms while Ctrl is held down.
     in property <bool> zooms;
+    // A model: the wheel always zooms, and the right button is for zooming, too.
+    in property <bool> solid;
     // 0: text is selected, 1: the page can be moved, 2: it is being moved
     in property <int> hand;
     in property <[PageRun]> numbers;
@@ -152,7 +154,7 @@ component Page inherits Rectangle {
     in property <float> side-at;
     in property <float> side-size: 1;
     // 0: pressed, 1: dragged, 2: released, 3: moved, 4: cancelled, 5: the middle
-    // button pressed
+    // button pressed, 6: the right one pressed on a model
     callback pointer(int, length, length, bool);
     callback wheel(length, length);
     callback zoom(length, length, length);
@@ -212,20 +214,20 @@ component Page inherits Rectangle {
             }
         }
         TouchArea {
-            // The middle button is held down.
-            property <bool> middle;
+            // The middle button is held down, or the right one on a model.
+            property <bool> held;
             mouse-cursor: root.over-link ? MouseCursor.pointer
                 : root.hand == 2 ? MouseCursor.grabbing
                 : root.hand == 1 ? MouseCursor.grab : MouseCursor.text;
             pointer-event(e) => {
                 if (e.kind == PointerEventKind.move) {
-                    root.pointer(self.pressed || self.middle ? 1 : 3, self.mouse-x, self.mouse-y, e.modifiers.shift);
+                    root.pointer(self.pressed || self.held ? 1 : 3, self.mouse-x, self.mouse-y, e.modifiers.shift);
                 } else if (e.kind == PointerEventKind.cancel) {
-                    self.middle = false;
+                    self.held = false;
                     root.pointer(4, self.mouse-x, self.mouse-y, false);
-                } else if (e.button == PointerEventButton.middle) {
-                    self.middle = e.kind == PointerEventKind.down;
-                    root.pointer(self.middle ? 5 : 2, self.mouse-x, self.mouse-y, false);
+                } else if (e.button == PointerEventButton.middle || (e.button == PointerEventButton.right && root.solid)) {
+                    self.held = e.kind == PointerEventKind.down;
+                    root.pointer(!self.held ? 2 : e.button == PointerEventButton.middle ? 5 : 6, self.mouse-x, self.mouse-y, false);
                 } else if (e.button == PointerEventButton.left) {
                     root.pointer(e.kind == PointerEventKind.down ? 0 : 2, self.mouse-x, self.mouse-y, e.modifiers.shift);
                 } else if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
@@ -233,7 +235,7 @@ component Page inherits Rectangle {
                 }
             }
             scroll-event(e) => {
-                if (e.modifiers.control && root.zooms) { root.zoom(e.delta-y, self.mouse-x, self.mouse-y); }
+                if (root.solid || (e.modifiers.control && root.zooms)) { root.zoom(e.delta-y, self.mouse-x, self.mouse-y); }
                 else if (e.modifiers.shift && e.delta-x == 0px) { root.wheel(-e.delta-y, 0px); }
                 else { root.wheel(-e.delta-x, -e.delta-y); }
                 return accept;
@@ -293,13 +295,17 @@ export global View {
     in property <int> mode;
     in property <bool> has-image;
     // What can be shown formatted (0: nothing, 1: Markdown, 2: JSON, 3: pages of
-    // a document, 4: a table) and whether it is.
+    // a document, 4: a table, 5: a model) and whether it is.
     in property <int> preview;
     in property <bool> formatted;
     out property <bool> paged: root.preview == 3 && root.formatted && root.mode == 0;
     // How the pages fill the window: 0: by the width, 1: as a whole, 2: neither
     in property <int> fit;
     out property <bool> tabular: root.preview == 4 && root.formatted && root.mode == 0;
+    out property <bool> solid: root.preview == 5 && root.formatted && root.mode == 0;
+    // The side a model is seen from, see the list below, and whether it has lines.
+    in-out property <int> side;
+    in property <bool> edges;
     // The sheets of a workbook.
     in property <[string]> tabs;
     in property <int> tab;
@@ -338,6 +344,8 @@ export global View {
     callback toggle-formatted();
     callback toggle-wrap();
     callback choose-tab(int);
+    callback look(int);
+    callback toggle-edges();
     callback set-encoding(int);
     callback find(bool);
     // The text in the search bar has changed, or the bar has been opened or closed.
@@ -347,7 +355,8 @@ export global View {
     callback edit();
     callback pointer(int, length, length, bool);
     callback wheel(length, length);
-    // Pages: 1: larger, -1: smaller, 0: as wide as the window, 2: whole pages
+    // Pages: 1: larger, -1: smaller, 0: as wide as the window, 2: whole pages;
+    // a model is shown as a whole by 0
     callback rescale(int);
     callback zoom-at(length, length, length);
     callback slide(bool, float);
@@ -456,29 +465,43 @@ export component ViewPane inherits Rectangle {
                     icon: Icons.eye;
                     checked: View.mode == 0 && View.formatted;
                     tint: self.checked ? Theme.accent-text : Theme.text;
-                    tip: (View.preview == 4 ? @tr("Table") : View.preview == 3 ? @tr("Pages of the document") : View.preview == 2 ? @tr("Formatted JSON") : @tr("Formatted Markdown")) + " (M)";
+                    tip: (View.preview == 5 ? @tr("Model") : View.preview == 4 ? @tr("Table") : View.preview == 3 ? @tr("Pages of the document") : View.preview == 2 ? @tr("Formatted JSON") : @tr("Formatted Markdown")) + " (M)";
                     clicked => { View.toggle-formatted(); }
                 }
-                if root.ready && View.paged: ToolButton { icon: Icons.zoomout; tip: @tr("Smaller") + " (-)"; clicked => { View.rescale(-1); } }
-                if root.ready && View.paged: ToolButton { icon: Icons.zoomin; tip: @tr("Larger") + " (+)"; clicked => { View.rescale(1); } }
+                if root.ready && (View.paged || View.solid): ToolButton { icon: Icons.zoomout; tip: @tr("Smaller") + " (-)"; clicked => { View.rescale(-1); } }
+                if root.ready && (View.paged || View.solid): ToolButton { icon: Icons.zoomin; tip: @tr("Larger") + " (+)"; clicked => { View.rescale(1); } }
+                if root.ready && View.solid: ToolButton { icon: Icons.fitall; tip: @tr("Show the whole model") + " (0)"; clicked => { View.rescale(0); } }
+                if root.ready && View.solid: ToolButton {
+                    icon: Icons.edges;
+                    checked: View.edges;
+                    tint: self.checked ? Theme.accent-text : Theme.text;
+                    tip: @tr("Edges") + " (E)";
+                    clicked => { View.toggle-edges(); }
+                }
                 if root.ready && View.paged: ToolButton {
                     icon: View.fit == 1 ? Icons.fitwidth : Icons.fitpage;
                     tip: View.fit == 1 ? @tr("Fit the width of the page") + " (0)" : @tr("Fit the whole page") + " (9)";
                     clicked => { View.rescale(View.fit == 1 ? 0 : 2); }
                 }
-                if root.ready && View.mode == 0 && !View.paged && !View.tabular && !(View.preview == 1 && View.formatted): ToolButton { text: root.compact ? "" : @tr("Wrap"); icon: Icons.flat; checked: View.wrap; tip: @tr("Wrap") + " (W)"; clicked => { View.toggle-wrap(); } }
-                if root.ready: ToolButton { icon: Icons.search; tip: @tr("Search") + " (Ctrl+F)"; clicked => { View.open-search(); } }
-                if root.ready && View.mode != 2: ToolButton { icon: Icons.copy; tip: @tr("Copy the selection") + " (Ctrl+C)"; clicked => { View.copy(); } }
+                if root.ready && View.mode == 0 && !View.paged && !View.tabular && !View.solid && !(View.preview == 1 && View.formatted): ToolButton { text: root.compact ? "" : @tr("Wrap"); icon: Icons.flat; checked: View.wrap; tip: @tr("Wrap") + " (W)"; clicked => { View.toggle-wrap(); } }
+                if root.ready && !View.solid: ToolButton { icon: Icons.search; tip: @tr("Search") + " (Ctrl+F)"; clicked => { View.open-search(); } }
+                if root.ready && View.mode != 2 && !View.solid: ToolButton { icon: Icons.copy; tip: @tr("Copy the selection") + " (Ctrl+C)"; clicked => { View.copy(); } }
                 if root.ready: ToolButton { icon: Icons.edit; tip: @tr("Edit") + " (F4)"; clicked => { View.edit(); } }
                 if !root.compact: Rectangle { horizontal-stretch: 1; }
-                if root.ready && View.mode != 2 && !View.paged && !View.tabular && root.roomy: ComboBox {
+                if root.ready && View.solid && root.roomy: ComboBox {
+                    width: root.compact ? 130px : 160px;
+                    model: [@tr("Isometric"), @tr("Front view"), @tr("Back view"), @tr("Left view"), @tr("Right view"), @tr("Top view"), @tr("Bottom view"), @tr("Free view")];
+                    current-index <=> View.side;
+                    selected => { View.look(self.current-index); keys.focus(); }
+                }
+                if root.ready && View.mode != 2 && !View.paged && !View.tabular && !View.solid && root.roomy: ComboBox {
                     width: root.compact ? 130px : 160px;
                     model: View.encodings;
                     current-index <=> View.encoding;
                     selected => { View.set-encoding(self.current-index); keys.focus(); }
                 }
             }
-            if View.finding && root.ready: HorizontalLayout {
+            if View.finding && root.ready && !View.solid: HorizontalLayout {
                 padding: 6px;
                 padding-top: 0px;
                 spacing: 4px;
@@ -516,6 +539,7 @@ export component ViewPane inherits Rectangle {
                     details: View.details;
                     detail-images: View.detail-images;
                     zooms: View.paged;
+                    solid: View.solid;
                     hand: View.hand;
                     numbers: View.numbers;
                     gutter: View.gutter;
@@ -525,7 +549,7 @@ export component ViewPane inherits Rectangle {
                     side-at: View.side-at;
                     side-size: View.side-size;
                     pointer(kind, x, y, shift) => {
-                        if (kind == 0) { keys.focus(); }
+                        if (kind == 0 || kind == 5 || kind == 6) { keys.focus(); }
                         View.pointer(kind, x, y, shift);
                     }
                     wheel(x, y) => { View.wheel(x, y); }

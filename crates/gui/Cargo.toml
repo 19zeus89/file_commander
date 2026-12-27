@@ -17,6 +17,7 @@ script = ["slint/unstable-winit-030"]
 [dependencies]
 commander-core = { workspace = true }
 commander-icons = { workspace = true }
+commander-model = { workspace = true }
 commander-office = { workspace = true }
 commander-pdf = { workspace = true }
 commander-ui = { workspace = true }

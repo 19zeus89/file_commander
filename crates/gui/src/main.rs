@@ -17,6 +17,7 @@ mod rows;
 mod script;
 #[cfg(windows)]
 mod shell;
+mod solid;
 mod table;
 mod tabs;
 mod tools;

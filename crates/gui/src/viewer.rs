@@ -7,6 +7,7 @@ use crate::grid::{Grid, Source};
 use crate::office::{document, office, Office};
 use crate::page::{self, Content, Face, Fonts, Marks, Pos, Scene, Sheets};
 use crate::pages::{self, Fit, Pages};
+use crate::solid::{self, Grip, Solid};
 use crate::table::Table;
 use crate::tabs::Tabs;
 use commander_core::highlight::Highlight;
@@ -98,6 +99,8 @@ pub fn edit(app: &Rc<App>, path: &Path) {
 const MARKDOWN_LIMIT: u64 = 8 << 20;
 /// More than this is not put into the clipboard.
 const COPY_LIMIT: usize = 64 << 20;
+/// How far the arrows turn a model, in degrees.
+const STEP: f64 = 15.0;
 /// Larger documents are not formatted by themselves in the quick view.
 const PANE_LIMIT: u64 = 2 << 20;
 
@@ -136,6 +139,10 @@ impl Host {
 
     fn window(&self) -> &slint::Window {
         both!(self, w => w.window())
+    }
+
+    fn is_dark(&self) -> bool {
+        both!(self, w => w.global::<commander_ui::Theme>().get_dark())
     }
 
     fn page_width(&self) -> f32 {
@@ -242,13 +249,19 @@ const JSON: i32 = 2;
 /// Pages of PDF, Word and PowerPoint.
 const PAGES: i32 = 3;
 const TABLE: i32 = 4;
+const MODEL: i32 = 5;
 
 enum Preview {
     Markdown(Article),
     Json(Grid, Arc<Json>),
     Pages(Pages),
     Table(Table),
+    Model(Box<Solid>),
 }
+
+/// A model that is being moved: what is done with it, where the button was
+/// pressed and where the pointer is now.
+type Held = (Grip, (f32, f32), (f32, f32));
 
 pub struct Viewer {
     host: Host,
@@ -278,6 +291,7 @@ pub struct Viewer {
     to_end: Cell<bool>,
     /// Where the pointer was when it moved the page the last time.
     pan: Cell<Option<(f32, f32)>>,
+    held: Cell<Option<Held>>,
     timer: Timer,
     drag: Timer,
     colours: Timer,
@@ -345,6 +359,8 @@ impl Viewer {
             (PAGES, true)
         } else if known == Some(Office::Table) {
             (TABLE, true)
+        } else if commander_model::kind(&path).is_some() {
+            (MODEL, true)
         } else if file.binary {
             (NO_PREVIEW, false)
         } else if is_markdown(&path) && file.size <= MARKDOWN_LIMIT {
@@ -354,7 +370,9 @@ impl Viewer {
         } else {
             (NO_PREVIEW, false)
         };
-        let mode = match (&picture, file.binary && !matches!(preview, PAGES | TABLE)) {
+        // These are opened in the background.
+        let heavy = matches!(preview, PAGES | TABLE | MODEL);
+        let mode = match (&picture, file.binary && !heavy) {
             (Some(_), _) => 2,
             (None, true) => 1,
             _ => 0,
@@ -406,6 +424,7 @@ impl Viewer {
             message: Default::default(),
             to_end: Cell::new(false),
             pan: Cell::new(None),
+            held: Cell::new(None),
             timer: Timer::default(),
             drag: Timer::default(),
             colours: Timer::default(),
@@ -426,7 +445,7 @@ impl Viewer {
         v.connect(app);
         v.watch_index();
         v.colour();
-        if matches!(preview, PAGES | TABLE) {
+        if heavy {
             v.follow_pages();
         }
         if known == Some(Office::Old) && mode == 1 {
@@ -468,40 +487,45 @@ impl Viewer {
         });
     }
 
-    /// Shows the pages of a document as soon as they are drawn.
+    /// Shows the pages of a document or a model as soon as they are drawn.
     fn follow_pages(self: &Rc<Self>) {
         let v = Rc::downgrade(self);
         self.shots.start(TimerMode::Repeated, Duration::from_millis(15), move || {
             let Some(v) = v.upgrade() else { return };
             // Asked before, so that nothing is missed that becomes ready now.
-            let state = match v.preview.borrow_mut().as_mut() {
-                Some(Preview::Pages(p)) => Some((p.refresh(), p.is_busy(), p.trouble())),
+            // A document with a password only says so.
+            let known = |t: Option<Trouble>| t.filter(|t| *t != Trouble::Password).map(pages::describe);
+            let (new, busy, trouble) = match v.preview.borrow_mut().as_mut() {
+                Some(Preview::Pages(p)) => (p.refresh(), p.is_busy(), known(p.trouble())),
                 Some(Preview::Table(t)) => {
                     let busy = t.is_busy();
-                    Some((t.refresh(&v.fonts), busy, t.trouble()))
+                    (t.refresh(&v.fonts), busy, known(t.trouble()))
                 }
-                _ => None,
+                Some(Preview::Model(s)) => {
+                    let busy = s.is_busy();
+                    (s.refresh(), busy, s.trouble().map(solid::describe))
+                }
+                _ => Default::default(),
             };
-            let (new, busy, trouble) = state.unwrap_or_default();
             // The timer goes on when more pages are asked for.
             if !busy {
                 v.shots.stop();
             }
             match trouble {
-                None | Some(Trouble::Password) if new && v.is_formatted() => v.paint(),
-                None | Some(Trouble::Password) => {}
                 Some(t) => v.give_up(t),
+                None if new && v.is_formatted() => v.paint(),
+                None => {}
             }
         });
     }
 
     /// The document turned out to be none, so the file is shown as it is.
-    fn give_up(&self, trouble: Trouble) {
+    fn give_up(&self, trouble: String) {
         self.ui().set_preview(NO_PREVIEW);
         *self.preview.borrow_mut() = None;
         let mode = if self.file.borrow().binary { 1 } else { 0 };
         self.set_mode(if self.ui().get_mode() == 0 { mode } else { self.ui().get_mode() });
-        self.say(pages::describe(trouble));
+        self.say(trouble);
     }
 
     /// Does something with the pages if they are on the screen.
@@ -523,6 +547,24 @@ impl Viewer {
         match self.preview.borrow_mut().as_mut() {
             Some(Preview::Table(table)) => Some(f(table)),
             _ => None,
+        }
+    }
+
+    /// The same for a model.
+    fn solid<R>(&self, f: impl FnOnce(&mut Solid) -> R) -> Option<R> {
+        if !self.is_formatted() {
+            return None;
+        }
+        match self.preview.borrow_mut().as_mut() {
+            Some(Preview::Model(solid)) => Some(f(solid)),
+            _ => None,
+        }
+    }
+
+    /// Changes something about the model on the screen.
+    fn adjust(&self, f: impl FnOnce(&mut Solid)) {
+        if self.solid(f).is_some() {
+            self.paint();
         }
     }
 
@@ -565,6 +607,7 @@ impl Viewer {
             Some(Preview::Json(grid, _)) => f(grid),
             Some(Preview::Pages(pages)) => f(pages),
             Some(Preview::Table(table)) => f(table),
+            Some(Preview::Model(solid)) => f(&mut **solid),
             None => f(&mut *self.grid.borrow_mut()),
         }
     }
@@ -574,6 +617,10 @@ impl Viewer {
             (PAGES, Some(Office::Pages(kind))) => return Some(Preview::Pages(Pages::new(document(&self.path, kind)))),
             (PAGES, _) => return Some(Preview::Pages(Pages::new(Document::open(&self.path)))),
             (TABLE, _) => return Some(Preview::Table(Table::open(&self.path))),
+            (MODEL, _) => {
+                let kind = commander_model::kind(&self.path)?;
+                return Some(Preview::Model(Box::new(Solid::open(&self.path, kind))));
+            }
             _ => {}
         }
         if self.ui().get_preview() == JSON {
@@ -635,7 +682,9 @@ impl Viewer {
         // All the places are marked as long as the search bar is open.
         let needle = if self.ui().get_finding() { self.needle() } else { None };
         let mut scene = Scene::default();
-        self.pages(|p| p.set_density(self.host.window().scale_factor()));
+        let density = self.host.window().scale_factor();
+        self.pages(|p| p.set_density(density));
+        self.solid(|s| s.dress(density, self.host.is_dark()));
         let (vertical, horizontal) = self.with(|c| {
             c.paint(Marks { selection, needle: needle.as_deref() }, &self.fonts, &mut scene);
             c.bars()
@@ -648,7 +697,11 @@ impl Viewer {
         self.details.update(scene.details);
         let (busy, picture, fit) =
             self.pages(|p| (p.is_busy(), p.is_picture(), p.fit())).unwrap_or((false, false, Fit::Width));
-        if busy && !self.shots.running() {
+        let solid = self.solid(|s| (s.is_busy(), s.side(), s.edges()));
+        let (drawing, side, edges) = solid.unwrap_or_default();
+        self.ui().set_side(side as i32);
+        self.ui().set_edges(edges);
+        if (busy || drawing) && !self.shots.running() {
             self.shots.restart();
         }
         let (names, current) = self.table(|t| (t.names().to_vec(), t.current())).unwrap_or_default();
@@ -661,7 +714,8 @@ impl Viewer {
             Fit::Page => 1,
             Fit::Scale(_) => 2,
         });
-        self.ui().set_hand(if self.pan.get().is_some() { 2 } else { picture as i32 });
+        let moved = self.pan.get().is_some() || self.held.get().is_some();
+        self.ui().set_hand(if moved { 2 } else { (picture || solid.is_some()) as i32 });
         self.ui().set_gutter(scene.gutter);
         self.ui().set_bar_at(vertical.at);
         self.ui().set_bar_size(vertical.size);
@@ -716,6 +770,8 @@ impl Viewer {
             } else if trouble.is_none() {
                 parts.push(tr("Opening…"));
             }
+        } else if let Some(texts) = self.solid(|s| s.describe()) {
+            parts.extend(texts);
         } else {
             let last = |l: &dyn Lines| l.number(l.count().saturating_sub(1));
             let count = json.as_deref().map_or_else(|| last(&*f), |j| last(j));
@@ -792,7 +848,8 @@ impl Viewer {
             // Pages are always what a document is opened for.
             _ => {}
         }
-        self.set_mode(0);
+        // What is no text is easier to read in hex.
+        self.set_mode((!on && self.file.borrow().binary) as i32);
     }
 
     fn toggle_wrap(&self) {
@@ -840,12 +897,19 @@ impl Viewer {
             2 => p.set_fit(Fit::Page),
             _ => p.set_fit(Fit::Width),
         });
+        self.solid(|s| match kind {
+            1 => s.enlarge(1.25, None),
+            -1 => s.enlarge(0.8, None),
+            _ => s.fit(),
+        });
         self.paint();
     }
 
     /// Zooms with the wheel; the place under the pointer stays there.
     fn zoom_at(&self, delta: f32, x: f32, y: f32) {
-        self.pages(|p| p.zoom_by(1.2f64.powf(delta as f64 / 60.0), Some((x, y))));
+        let (times, at) = (1.2f64.powf(delta as f64 / 60.0), Some((x, y)));
+        self.pages(|p| p.zoom_by(times, at));
+        self.solid(|s| s.enlarge(times, at));
         self.paint();
     }
 
@@ -867,7 +931,10 @@ impl Viewer {
         let zoom = self.ui().get_zoom();
         let is_image = self.ui().get_mode() == 2;
         let is_paged = self.pages(|_| ()).is_some();
+        let is_solid = self.solid(|_| ()).is_some();
         match name {
+            // There is no text in a model.
+            "Ctrl+F" | "F7" | "/" if is_solid => {}
             "Ctrl+F" | "F7" | "/" => self.ui().invoke_open_search(),
             "Ctrl+C" | "Ctrl+Ins" => self.copy(),
             "Ctrl+A" => self.select_all(),
@@ -884,9 +951,9 @@ impl Viewer {
                 self.ui().set_zoom(if zoom == 0.0 { 0.8 } else { (zoom * 0.8).max(0.05) });
             }
             "0" if is_image => self.ui().set_zoom(0.0),
-            "+" | "=" if is_paged => self.rescale(1),
-            "-" if is_paged => self.rescale(-1),
-            "0" if is_paged => self.rescale(0),
+            "+" | "=" if is_paged || is_solid => self.rescale(1),
+            "-" if is_paged || is_solid => self.rescale(-1),
+            "0" if is_paged || is_solid => self.rescale(0),
             "9" if is_paged => self.rescale(2),
             "Ctrl+PgDn" | "Ctrl+PgUp" => {
                 let next = |t: &mut Table| (t.current() as i64 + if name == "Ctrl+PgDn" { 1 } else { -1 }) as usize;
@@ -894,6 +961,11 @@ impl Viewer {
                     self.choose_tab(n);
                 }
             }
+            "E" if is_solid => self.adjust(Solid::toggle_edges),
+            "Left" if is_solid => self.adjust(|s| s.turn(-STEP, 0.0)),
+            "Right" if is_solid => self.adjust(|s| s.turn(STEP, 0.0)),
+            "Up" if is_solid => self.adjust(|s| s.turn(0.0, -STEP)),
+            "Down" if is_solid => self.adjust(|s| s.turn(0.0, STEP)),
             "Down" => self.scroll(0.0, 48.0),
             "Up" => self.scroll(0.0, -48.0),
             "Left" => self.scroll(-48.0, 0.0),
@@ -914,7 +986,46 @@ impl Viewer {
         self.paint();
     }
 
+    /// The mouse over a model: the left button moves it, the middle one turns it
+    /// and the right one makes it larger or smaller.
+    fn grasp(&self, kind: i32, x: f32, y: f32) {
+        let grip = match kind {
+            0 => Some(Grip::Move),
+            5 => Some(Grip::Turn),
+            6 => Some(Grip::Zoom),
+            _ => None,
+        };
+        if let Some(grip) = grip {
+            self.held.set(Some((grip, (x, y), (x, y))));
+            // A double click shows the whole model again.
+            let press = (grip == Grip::Move).then(|| (Instant::now(), x, y));
+            let last = std::mem::replace(&mut self.selection.borrow_mut().press, press);
+            let again = last.is_some_and(|(t, px, py)| {
+                t.elapsed() < Duration::from_millis(500) && (x - px).abs() + (y - py).abs() < 5.0
+            });
+            if again && press.is_some() {
+                self.selection.borrow_mut().press = None;
+                self.solid(|s| s.fit());
+            }
+            return self.paint();
+        }
+        match (kind, self.held.get()) {
+            (1, Some((grip, from, (px, py)))) => {
+                self.held.set(Some((grip, from, (x, y))));
+                self.adjust(|s| s.drag(grip, x - px, y - py, from));
+            }
+            (2 | 4, Some(_)) => {
+                self.held.set(None);
+                self.paint();
+            }
+            _ => {}
+        }
+    }
+
     fn pointer(self: &Rc<Self>, app: &Rc<App>, kind: i32, x: f32, y: f32, shift: bool) {
+        if self.solid(|_| ()).is_some() {
+            return self.grasp(kind, x, y);
+        }
         let hit = || self.with(|c| c.hit(x, y, &self.fonts));
         // The page is moved with the middle button, and with the left one where
         // there is nothing to select.
@@ -1064,6 +1175,8 @@ impl Viewer {
         on!(on_set_mode, |v, app, mode| v.set_mode(mode));
         on!(on_toggle_formatted, |v, app| v.toggle_formatted(&app));
         on!(on_choose_tab, |v, app, i| v.choose_tab(i as usize));
+        on!(on_look, |v, app, side| v.adjust(|s| s.look(side as usize)));
+        on!(on_toggle_edges, |v, app| v.adjust(Solid::toggle_edges));
         on!(on_toggle_wrap, |v, app| v.toggle_wrap());
         on!(on_set_encoding, |v, app, i| {
             if let Some(name) = ENCODINGS.get(i as usize) {
@@ -1152,6 +1265,9 @@ impl Viewer {
     }
 
     fn find(self: &Rc<Self>, back: bool) {
+        if self.solid(|_| ()).is_some() {
+            return;
+        }
         let Some(needle) = self.needle() else {
             self.ui().invoke_open_search();
             return;
