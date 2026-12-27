@@ -6,24 +6,32 @@ mod text;
 
 pub use text::{nearest, Line, Rect, Text};
 
-use hayro::hayro_interpret::{interpret_page, Context, InterpreterCache, InterpreterSettings};
+use hayro::hayro_interpret::{
+    interpret_page, Context, InterpreterCache, InterpreterSettings, TransformExt,
+};
+use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::{LoadPdfError, Pdf};
 use hayro::kurbo::{self, Affine};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
-use hayro::{render_into, RenderCache, RenderSettings};
+use hayro::{decode_pictures, render_into, Pictures, RenderCache, RenderSettings};
+use std::cell::Cell;
 use std::fs::File;
 use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use text::Reader;
 
 /// Larger files are not read into the memory.
 pub const LIMIT: u64 = 1 << 30;
-/// Pages that are drawn at the same time.
+/// Pages that are drawn at the same time. The other threads only help with
+/// their pictures.
 const PAINTERS: usize = 2;
+/// Decoded pictures take no more memory than this.
+const PICTURES: usize = 256 << 20;
 /// What was found out about fonts and pictures is forgotten after this many
 /// pages, otherwise it would only grow.
 const KEEP: usize = 24;
@@ -78,15 +86,49 @@ struct Queue {
     wanted: Vec<Job>,
     drawing: Vec<Job>,
     ready: Vec<Picture>,
+    /// Pages with large pictures that are being drawn, and how many threads may
+    /// still help with them.
+    heavy: Vec<(Job, usize)>,
 }
 
-#[derive(Default)]
+impl Queue {
+    /// A page that somebody could help with.
+    fn help(&mut self) -> Option<Job> {
+        let (job, places) = self.heavy.iter_mut().find(|(_, places)| *places > 0)?;
+        *places -= 1;
+        Some(*job)
+    }
+
+    fn next(&mut self) -> Option<Job> {
+        if self.wanted.is_empty() || self.drawing.len() >= PAINTERS {
+            return None;
+        }
+        let job = self.wanted.remove(0);
+        self.drawing.push(job);
+        Some(job)
+    }
+}
+
 struct Shared {
     stop: AtomicBool,
+    pictures: Arc<Pictures>,
     opened: OnceLock<Result<Opened, Trouble>>,
     queue: Mutex<Queue>,
     wake: Condvar,
     text: Arc<Text>,
+}
+
+impl Default for Shared {
+    fn default() -> Shared {
+        Shared {
+            stop: Default::default(),
+            pictures: Arc::new(Pictures::new(PICTURES)),
+            opened: Default::default(),
+            queue: Default::default(),
+            wake: Default::default(),
+            text: Default::default(),
+        }
+    }
 }
 
 /// A document that is being read; closed when it is dropped.
@@ -105,7 +147,7 @@ fn safely<T>(work: impl FnOnce() -> T) -> Option<T> {
     catch_unwind(AssertUnwindSafe(work)).ok()
 }
 
-fn start(shared: &Arc<Shared>, work: fn(&Shared)) {
+fn start(shared: &Arc<Shared>, work: fn(&Arc<Shared>)) {
     let shared = shared.clone();
     // Without the thread there are no pages, but the program goes on.
     let _ = std::thread::Builder::new().stack_size(STACK).spawn(move || work(&shared));
@@ -120,7 +162,7 @@ impl Document {
             let good = opened.is_ok();
             let _ = s.opened.set(opened);
             if good {
-                (0..PAINTERS).for_each(|_| start(&s, paint));
+                (0..workers()).for_each(|_| start(&s, paint));
                 read(&s);
             }
             s.text.finish();
@@ -198,42 +240,84 @@ fn open(path: &Path, stop: &AtomicBool) -> Result<Opened, Trouble> {
     Ok(Opened { pdf, sizes })
 }
 
-/// Draws what is wanted until the document is closed.
-fn paint(shared: &Shared) {
+/// One processor is left to the window and to the other programs.
+fn workers() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(PAINTERS, 4)
+}
+
+/// Draws what is wanted until the document is closed, and helps the others if
+/// there are large pictures to decode.
+fn paint(shared: &Arc<Shared>) {
     let Some(Ok(opened)) = shared.opened.get() else { return };
-    let mut cache = RenderCache::new();
+    let current: Rc<Cell<Option<Job>>> = Rc::default();
+    let new_cache = || {
+        let (s, current) = (shared.clone(), current.clone());
+        // One call for a page is enough.
+        let heavy = move || {
+            if let Some(job) = current.take() {
+                s.queue.lock().unwrap().heavy.push((job, workers() - 1));
+                s.wake.notify_all();
+            }
+        };
+        RenderCache::with_pictures(shared.pictures.clone(), heavy)
+    };
+    let mut cache = new_cache();
     let mut drawn = 0;
     let mut queue = shared.queue.lock().unwrap();
     while !shared.stop.load(Ordering::Relaxed) {
-        if queue.wanted.is_empty() {
+        let help = queue.help();
+        let Some(job) = help.or_else(|| queue.next()) else {
             queue = shared.wake.wait(queue).unwrap();
             continue;
-        }
-        let job = queue.wanted.remove(0);
-        queue.drawing.push(job);
+        };
         drop(queue);
         drawn += 1;
         if drawn % KEEP == 0 {
-            cache = RenderCache::new();
+            cache = new_cache();
         }
+        if help.is_some() {
+            if safely(|| decode(opened, &cache, job)).is_none() {
+                cache = new_cache();
+            }
+            queue = shared.queue.lock().unwrap();
+            continue;
+        }
+        current.set(Some(job));
         let pixels = safely(|| draw(opened, &cache, job)).flatten();
         if pixels.is_none() {
-            cache = RenderCache::new();
+            cache = new_cache();
         }
         queue = shared.queue.lock().unwrap();
         queue.drawing.retain(|j| *j != job);
+        queue.heavy.retain(|(j, _)| *j != job);
         queue.ready.push(Picture { job, pixels });
+        // Somebody may be waiting for his turn to draw.
+        shared.wake.notify_one();
+    }
+}
+
+/// The width and the height of a picture and how the page lies on it.
+fn place(page: &Page, job: Job) -> Option<(u16, u16, Affine)> {
+    let side = |v: u32| u16::try_from(v).ok().filter(|v| *v > 0);
+    let transform = Affine::translate((-(job.x as f64), -(job.y as f64)))
+        * Affine::scale(job.scale as f64)
+        * page.initial_transform(true).to_kurbo();
+    Some((side(job.width)?, side(job.height)?, transform))
+}
+
+/// Decodes pictures of a page that is drawn by another thread.
+fn decode<'a>(opened: &'a Opened, cache: &RenderCache<'a>, job: Job) {
+    let Some(page) = opened.pdf.pages().get(job.page) else { return };
+    if let Some((width, height, transform)) = place(page, job) {
+        let settings = InterpreterSettings::default();
+        decode_pictures(page, cache, &settings, (width, height), transform);
     }
 }
 
 fn draw<'a>(opened: &'a Opened, cache: &RenderCache<'a>, job: Job) -> Option<Vec<u8>> {
     let page = opened.pdf.pages().get(job.page)?;
-    let side = |v: u32| u16::try_from(v).ok().filter(|v| *v > 0);
-    let (width, height) = (side(job.width)?, side(job.height)?);
+    let (width, height, transform) = place(page, job)?;
     let mut ctx = RenderContext::new(width, height);
-    let transform = Affine::translate((-(job.x as f64), -(job.y as f64)))
-        * Affine::scale(job.scale as f64)
-        * hayro::hayro_interpret::TransformExt::to_kurbo(&page.initial_transform(true));
     let settings = InterpreterSettings::default();
     render_into(page, cache, &settings, &RenderSettings::default(), &mut ctx, transform);
     ctx.flush();
@@ -244,7 +328,7 @@ fn draw<'a>(opened: &'a Opened, cache: &RenderCache<'a>, job: Job) -> Option<Vec
 }
 
 /// Reads the text of all pages one after another.
-fn read(shared: &Shared) {
+fn read(shared: &Arc<Shared>) {
     let Some(Ok(opened)) = shared.opened.get() else { return };
     let mut cache = InterpreterCache::new();
     for (n, page) in opened.pdf.pages().iter().enumerate() {
@@ -258,7 +342,7 @@ fn read(shared: &Shared) {
         let lines = safely(|| {
             let mut reader = Reader::new(width, height);
             let area = kurbo::Rect::new(0.0, 0.0, width as f64, height as f64);
-            let place = hayro::hayro_interpret::TransformExt::to_kurbo(&page.initial_transform(true));
+            let place = page.initial_transform(true).to_kurbo();
             let settings = InterpreterSettings::default();
             let mut context = Context::new(place, area, &cache, page.xref(), settings);
             interpret_page(page, &mut context, &mut reader);
@@ -277,6 +361,38 @@ pub mod sample {
     /// A document with a page for every text; the lines of a text stand 20
     /// points apart, the first one 40 points from the top.
     pub fn pdf(width: u32, height: u32, pages: &[&str]) -> Vec<u8> {
+        document(text(width, height, pages).into_iter().map(String::into_bytes).collect())
+    }
+
+    /// Two pages with the same picture in the colours of a printer; its left
+    /// half is white and its right half is black.
+    pub fn picture(width: usize, height: usize) -> Vec<u8> {
+        let row: Vec<u8> = (0..width).flat_map(|x| [0, 0, 0, if x < width / 2 { 0 } else { 255 }]).collect();
+        let mut image = format!(
+            "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceCMYK \
+             /BitsPerComponent 8 /Length {} >>\nstream\n",
+            row.len() * height
+        )
+        .into_bytes();
+        image.extend(row.repeat(height));
+        image.extend(b"\nendstream");
+        let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 5 0 R \
+                    /Resources << /XObject << /P 6 0 R >> >> >>";
+        let drawing = "q 300 0 0 200 0 0 cm /P Do Q";
+        let mut objects: Vec<Vec<u8>> = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            page,
+            page,
+        ]
+        .map(|o| o.as_bytes().to_vec())
+        .into();
+        objects.push(format!("<< /Length {} >>\nstream\n{drawing}\nendstream", drawing.len()).into_bytes());
+        objects.push(image);
+        document(objects)
+    }
+
+    fn text(width: u32, height: u32, pages: &[&str]) -> Vec<String> {
         let kids: Vec<String> = (0..pages.len()).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
         let mut objects = vec![
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
@@ -296,22 +412,28 @@ pub mod sample {
             ));
             objects.push(format!("<< /Length {} >>\nstream\n{drawing}\nendstream", drawing.len()));
         }
-        let mut out = String::from("%PDF-1.4\n");
+        objects
+    }
+
+    fn document(objects: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n".to_vec();
         let mut places = Vec::new();
         for (i, object) in objects.iter().enumerate() {
             places.push(out.len());
-            out += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+            out.extend(format!("{} 0 obj\n", i + 1).bytes());
+            out.extend(object);
+            out.extend(b"\nendobj\n");
         }
         let table = out.len();
-        out += &format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
         for place in places {
-            out += &format!("{place:010} 00000 n \n");
+            out.extend(format!("{place:010} 00000 n \n").bytes());
         }
-        out += &format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n",
-            objects.len() + 1
+        let size = objects.len() + 1;
+        out.extend(
+            format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n").bytes(),
         );
-        out.into_bytes()
+        out
     }
 }
 
@@ -369,6 +491,36 @@ mod tests {
         };
         assert!(dark(&pictures[0]) > 100);
         assert!(dark(&pictures[1]) > 300);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn large_pictures() {
+        let path = file("pictures.pdf", &sample::picture(1602, 1001));
+        let doc = Document::open(&path);
+        wait("the document", || doc.sizes().is_some());
+        // Several sizes at once: the smaller, the exact and the larger.
+        let job = |page, scale: f32| Job {
+            page,
+            scale,
+            x: 0,
+            y: 0,
+            width: (300.0 * scale) as u32,
+            height: (200.0 * scale) as u32,
+        };
+        let jobs = vec![job(0, 1.0), job(1, 1.0), job(0, 5.0), job(1, 0.25), job(1, 6.0)];
+        doc.want(jobs.clone());
+        wait("the pictures", || doc.0.queue.lock().unwrap().ready.len() == jobs.len());
+        for Picture { job, pixels } in doc.take() {
+            let pixels = pixels.unwrap();
+            let at = |x: u32, y: u32| pixels[((y * job.width + x) * 4) as usize];
+            for y in [0, job.height / 2, job.height - 1] {
+                let row = [0, job.width / 2 - 3, job.width / 2 + 3, job.width - 1].map(|x| at(x, y));
+                assert!(row[0] == 255 && row[1] > 250 && row[2] < 60 && row[3] < 60, "{job:?} {row:?}");
+            }
+        }
+        assert!(!doc.is_busy());
+        assert!(doc.0.queue.lock().unwrap().heavy.is_empty());
         std::fs::remove_file(path).unwrap();
     }
 
