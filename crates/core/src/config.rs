@@ -56,6 +56,8 @@ pub struct Settings {
     pub markdown: bool,
     /// The same for JSON files.
     pub json: bool,
+    /// And for tables that are texts (CSV).
+    pub csv: bool,
     pub font_size: f32,
 }
 
@@ -83,6 +85,7 @@ impl Default for Settings {
             viewer: String::new(),
             markdown: true,
             json: true,
+            csv: true,
             font_size: 13.0,
         }
     }
@@ -143,6 +146,8 @@ pub struct Session {
 pub struct Config {
     pub settings: Settings,
     pub hotlist: Vec<Bookmark>,
+    /// Computers that are reached over SSH, shown as drives.
+    pub servers: Vec<commander_ssh::Server>,
     pub dir_history: Vec<PathBuf>,
     pub command_history: Vec<String>,
     /// The two programs remember their windows separately.

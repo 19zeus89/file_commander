@@ -44,7 +44,9 @@ impl Watcher {
     /// Watches exactly these directories (not their subdirectories).
     pub fn set(&mut self, dirs: &[&Path]) {
         let Some(w) = &mut self.inner else { return };
-        let new: HashSet<PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
+        // Other computers do not tell about changes.
+        let dirs = dirs.iter().filter(|d| !crate::fs::is_remote(d));
+        let new: HashSet<PathBuf> = dirs.map(|d| d.to_path_buf()).collect();
         for d in self.dirs.difference(&new) {
             let _ = w.unwatch(d);
         }

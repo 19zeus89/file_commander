@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/icons", "crates/model", "crates/office", "crates/pdf", "crates/ui", "crates/gui", "crates/tui"]
+members = ["crates/core", "crates/icons", "crates/model", "crates/office", "crates/pdf", "crates/ssh", "crates/ui", "crates/gui", "crates/tui"]
 exclude = ["original", "vendor"]
 
 [workspace.package]
@@ -15,6 +15,7 @@ commander-icons = { path = "crates/icons" }
 commander-model = { path = "crates/model" }
 commander-office = { path = "crates/office" }
 commander-pdf = { path = "crates/pdf" }
+commander-ssh = { path = "crates/ssh" }
 commander-ui = { path = "crates/ui" }
 slint = { version = "1.13", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "accessibility", "raw-window-handle-06", "image-default-formats"] }
 

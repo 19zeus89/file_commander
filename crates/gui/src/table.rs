@@ -85,8 +85,17 @@ pub struct Table {
 
 impl Table {
     pub fn open(path: &Path) -> Table {
+        Self::new(Book::open(path))
+    }
+
+    /// A table that is a text in this encoding.
+    pub fn text(path: &Path, encoding: &str) -> Table {
+        Self::new(Book::text(path, encoding))
+    }
+
+    fn new(book: Book) -> Table {
         Table {
-            rows: Rows { book: Arc::new(Book::open(path)), number: 0 },
+            rows: Rows { book: Arc::new(book), number: 0 },
             names: Vec::new(),
             trouble: None,
             ready: false,
@@ -539,6 +548,26 @@ mod tests {
         table.view.0 = 60.0;
         table.show(Pos::new(2, 9), &Fake);
         assert!(table.side > 0.0);
+    }
+
+    #[test]
+    fn a_text_is_a_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.csv");
+        std::fs::write(&path, b"\xe8\xec\xff;size\n\"a;b\";12\n").unwrap();
+        let mut table = Table::text(&path, "windows-1251");
+        table.resize(400.0, 200.0, 13.0, &Fake);
+        await_sheet(&mut table);
+        assert_eq!((table.count(), table.columns(), table.trouble()), (2, 2, None));
+        assert_eq!((table.line(0), table.line(1)), ("имя\tsize".into(), "a;b\t12".into()));
+        assert!(!painted(&table, Default::default(), None).runs.is_empty());
+        // Even an empty file is a table.
+        std::fs::write(&path, "").unwrap();
+        let mut table = Table::text(&path, "UTF-8");
+        table.resize(400.0, 200.0, 13.0, &Fake);
+        await_sheet(&mut table);
+        assert_eq!((table.count(), table.trouble()), (0, None));
+        painted(&table, Default::default(), None);
     }
 
     #[test]

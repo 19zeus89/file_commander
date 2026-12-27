@@ -20,7 +20,9 @@ export struct FileRow {
 
 export struct FileIcon { image: image, side: length }
 export struct TabInfo { title: string, locked: bool }
-export struct DriveInfo { label: string, tip: string, removable: bool, active: bool }
+/// `computer` is 0 for a drive of this computer; for another one it tells about
+/// the connection: 1 none, 2 is being made, 3 works, 4 lost.
+export struct DriveInfo { label: string, tip: string, removable: bool, active: bool, computer: int }
 export struct BriefColumn { first: int, rows: [FileRow] }
 
 export struct PanelState {
@@ -61,6 +63,7 @@ export global Panels {
     callback close-tab(side: int, index: int);
     callback tab-menu(side: int, index: int, x: length, y: length);
     callback drive(side: int, index: int);
+    callback drive-menu(side: int, index: int, x: length, y: length);
     callback crumb(side: int, index: int);
     callback path-entered(side: int, text: string);
     callback filter-changed(side: int, text: string);
@@ -432,9 +435,13 @@ export component FilePanel inherits Rectangle {
                             VerticalLayout {
                                 alignment: center;
                                 Icon {
-                                    size: 14px;
-                                    source: d.removable ? Icons.usb : Icons.drive;
-                                    tint: d.active ? Theme.text : Theme.text-secondary;
+                                    size: d.computer == 4 ? 16px : 14px;
+                                    source: d.computer == 4 ? Icons.computerlost : d.computer > 0 ? Icons.computer
+                                        : d.removable ? Icons.usb : Icons.drive;
+                                    tint: d.computer == 4 ? Theme.danger : d.computer == 3 ? Theme.success
+                                        : d.active ? Theme.text : Theme.text-secondary;
+                                    // Breathes while the connection is being made.
+                                    opacity: d.computer == 2 ? 0.6 + 0.4 * sin(360deg * mod(animation-tick(), 1.2s) / 1.2s) : 1.0;
                                 }
                             }
                             Text {
@@ -444,8 +451,24 @@ export component FilePanel inherits Rectangle {
                                 color: d.active ? Theme.text : Theme.text-secondary;
                             }
                         }
-                        drive-touch := TouchArea { clicked => { Panels.drive(root.side, i); } }
+                        drive-touch := TouchArea {
+                            clicked => { Panels.drive(root.side, i); }
+                            pointer-event(e) => {
+                                if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
+                                    Panels.drive-menu(root.side, i,
+                                        self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                }
+                            }
+                        }
                         Tooltip { text: @markdown("\{d.tip}"); }
+                    }
+                    ToolButton {
+                        height: 26px;
+                        icon: Icons.add;
+                        icon-size: 14px;
+                        tint: Theme.text-secondary;
+                        tip: @tr("Connect a computer over SSH");
+                        clicked => { Panels.command(root.side, "ConnectComputer"); }
                     }
                     Text {
                         horizontal-stretch: 1;

@@ -1,0 +1,31 @@
+[package]
+name = "commander-ssh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# A server that is used by the tests, see src/testing.rs.
+test-server = ["tokio/process"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+russh = { version = "0.67", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = { version = "4", features = ["raw-string"] }
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "time"] }
+
+# Where the system keeps passwords.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+keyring = { version = "3", default-features = false, features = ["async-io", "async-secret-service", "crypto-rust"] }
+
+[dev-dependencies]
+commander-ssh = { path = ".", features = ["test-server"] }
+tempfile = "3"
+
+[[example]]
+name = "serve"
+required-features = ["test-server"]

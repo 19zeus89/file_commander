@@ -8,7 +8,7 @@ use crate::entry::split_ext;
 use crate::tr;
 use chrono::{DateTime, Local};
 use std::collections::HashSet;
-use std::fs;
+use crate::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -98,7 +98,7 @@ pub struct Source {
 
 impl Source {
     pub fn name(&self) -> String {
-        self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+        fs::show_name(self.path.file_name().unwrap_or_default())
     }
 }
 
@@ -122,10 +122,12 @@ pub fn preview(files: &[Source], rules: &Rules) -> Result<Vec<Preview>, String> 
         })
         .collect();
 
+    // This is called for every typed letter, so other computers are not asked;
+    // `apply` never replaces a file anyway.
     // Case-insensitive file systems would merge names that differ in case.
     let key = |dir: &Path, name: &str| {
         let name = if cfg!(target_os = "linux") { name.to_string() } else { name.to_lowercase() };
-        dir.join(name)
+        fs::child(dir, &name)
     };
     let dir = |f: &Source| f.path.parent().unwrap_or(Path::new("")).to_path_buf();
     let leaving: HashSet<PathBuf> =
@@ -138,7 +140,7 @@ pub fn preview(files: &[Source], rules: &Rules) -> Result<Vec<Preview>, String> 
         let k = key(&dir(f), &p.new);
         if !taken.insert(k.clone()) {
             p.error = Some(tr("Duplicate name"));
-        } else if !leaving.contains(&k) && fs::symlink_metadata(dir(f).join(&p.new)).is_ok() {
+        } else if !leaving.contains(&k) && !fs::is_remote(&f.path) && fs::symlink_metadata(fs::child(&dir(f), &p.new)).is_ok() {
             p.error = Some(tr("The file already exists"));
         }
     }
@@ -223,10 +225,10 @@ fn field(code: &str, f: &Source, stem: &str, ext: &str, index: usize, rules: &Ru
     match first {
         'N' => slice(stem, args),
         'E' => slice(ext, args),
-        'A' => safe(slice(&f.path.display().to_string(), args)),
+        'A' => safe(slice(&fs::show(&f.path), args)),
         'P' => {
             let parent = f.path.parent().and_then(Path::file_name).unwrap_or_default();
-            slice(&parent.to_string_lossy(), args)
+            slice(&fs::show_name(parent), args)
         }
         'C' => {
             let start = args.parse().unwrap_or(rules.start);
@@ -291,6 +293,9 @@ pub fn apply(files: &[Source], previews: &[Preview]) -> io::Result<Vec<PathBuf>>
         let text = format!("{}: {}", p.new, p.error.as_deref().unwrap_or_default());
         return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
     }
+    fn dir(f: &Source) -> &Path {
+        f.path.parent().unwrap_or(Path::new(""))
+    }
     let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
     let res = (|| -> io::Result<()> {
         let mut second = Vec::new();
@@ -298,8 +303,8 @@ pub fn apply(files: &[Source], previews: &[Preview]) -> io::Result<Vec<PathBuf>>
             if p.old == p.new {
                 continue;
             }
-            let to = f.path.with_file_name(&p.new);
-            let tmp = f.path.with_file_name(format!(".ren{}-{i}.tmp", std::process::id()));
+            let to = fs::child(dir(f), &p.new);
+            let tmp = fs::child(dir(f), &format!(".ren{}-{i}.tmp", std::process::id()));
             rename_new(&f.path, &tmp)?;
             done.push((f.path.clone(), tmp.clone()));
             second.push((tmp, to));
@@ -316,7 +321,7 @@ pub fn apply(files: &[Source], previews: &[Preview]) -> io::Result<Vec<PathBuf>>
         }
         return Err(e);
     }
-    Ok(files.iter().zip(previews).map(|(f, p)| f.path.with_file_name(&p.new)).collect())
+    Ok(files.iter().zip(previews).map(|(f, p)| fs::child(dir(f), &p.new)).collect())
 }
 
 /// `fs::rename` replaces existing files; this one refuses.
@@ -324,7 +329,7 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     if fs::symlink_metadata(to).is_ok() && !crate::fsutil::same_file(from, to) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!("{}: {}", tr("The file already exists"), to.display()),
+            format!("{}: {}", tr("The file already exists"), fs::show(to)),
         ));
     }
     fs::rename(from, to)

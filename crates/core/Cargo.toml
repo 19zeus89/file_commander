@@ -10,6 +10,7 @@ arboard = "3"
 bzip2 = "0.6"
 chardetng = "1"
 chrono = "0.4"
+commander-ssh = { workspace = true }
 crc32fast = "1"
 dirs = "6"
 encoding_rs = "0.8"
@@ -45,4 +46,5 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 libc = "0.2"
 
 [dev-dependencies]
+commander-ssh = { workspace = true, features = ["test-server"] }
 tempfile = "3"

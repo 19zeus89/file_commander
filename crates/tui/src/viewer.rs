@@ -6,7 +6,7 @@ use crate::draw::{clip, key_bar, squeeze, width, Canvas};
 use crate::theme::*;
 use commander_core::lines::{search, Needle};
 use commander_core::view::{FileView, ENCODINGS};
-use commander_core::{format, tr};
+use commander_core::{format, fs, tr};
 use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 use std::sync::atomic::AtomicBool;
@@ -263,7 +263,7 @@ impl Viewer {
             tr("bytes")
         );
         let space = (a.width as usize).saturating_sub(width(&right) + 4);
-        c.text(1, 0, &squeeze(&self.file.path.display().to_string(), space), VIEW_BAR);
+        c.text(1, 0, &squeeze(&fs::show(&self.file.path), space), VIEW_BAR);
         c.text(a.width.saturating_sub(width(&right) as u16 + 1), 0, &right, VIEW_BAR);
 
         let mut y = 1;

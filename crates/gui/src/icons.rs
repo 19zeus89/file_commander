@@ -19,6 +19,8 @@ const LIMIT: usize = 4000;
 /// in the library. The first part is empty, "/" for any folder, "*.ext" for any
 /// file of a type or a path; ">" in front of it stands for a link.
 pub fn key(e: &Entry, on_disk: bool) -> String {
+    // The system does not know the files of other computers either.
+    let on_disk = on_disk && !commander_core::fs::is_remote(&e.path);
     let link = if matches!(e.kind, Kind::LinkDir | Kind::LinkFile) { ">" } else { "" };
     // Windows marks folders with an icon of their own as read-only or system.
     let special = cfg!(windows) && on_disk && e.attrs & 0x5 != 0;

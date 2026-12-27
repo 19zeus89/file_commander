@@ -345,6 +345,16 @@ fn split_combine_checksums() {
 }
 
 #[test]
+fn occupied_space() {
+    let d = Dir::new();
+    d.put("a/one.txt", "12345");
+    d.put("a/b/two.txt", "123");
+    let file = d.put("three.txt", "1");
+    let p = ok(talk(Job::DirSizes(vec![d.p("a"), file.clone()]), &[]));
+    assert_eq!((p.files_done, p.sizes), (3, vec![(d.p("a"), 8), (file, 1)]));
+}
+
+#[test]
 fn queue_runs_in_order() {
     let d = Dir::new();
     let ops: Vec<Op> = (0..4)

@@ -3,6 +3,7 @@
 use crate::app::App;
 use crate::draw::Canvas;
 use commander_core::config::ViewMode;
+use commander_ssh::testing::{Options, TestServer};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -43,7 +44,17 @@ impl Run {
         SETUP.call_once(|| {
             // The settings of the user must not be touched.
             let dir = tempfile::tempdir().unwrap().keep();
-            std::fs::write(dir.join("config.json"), r#"{"settings":{"language":"en"}}"#).unwrap();
+            let far = dir.join("far");
+            std::fs::create_dir_all(far.join("folder")).unwrap();
+            std::fs::write(far.join("remote.txt"), "from far away").unwrap();
+            // Another computer, and a home without known ones.
+            let server = Box::leak(Box::new(TestServer::start(Options::new(&far))));
+            let config = format!(
+                r#"{{"settings":{{"language":"en"}},"servers":[{{"name":"nas","host":"127.0.0.1","port":{},"user":"tester"}}]}}"#,
+                server.port
+            );
+            std::fs::write(dir.join("config.json"), config).unwrap();
+            std::env::set_var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }, &far);
             std::env::set_var("COMMANDER_CONFIG_DIR", dir);
         });
         let dir = tempfile::tempdir().unwrap();
@@ -367,4 +378,33 @@ fn pictures() {
         println!("{keys}\n{}", r.screen());
         r.keys("Esc");
     }
+}
+
+#[test]
+fn a_drive_of_another_computer() {
+    let mut run = Run::new();
+    run.wait("drives", |r| !r.app.drives.is_empty());
+    run.keys("Alt+F1");
+    run.wait_for("tester@127.0.0.1");
+    run.keys("End Enter");
+    run.wait_for("Connect to a new computer?");
+    run.keys("Enter");
+    run.wait_for("Password required");
+    run.text("wrong");
+    run.keys("Enter");
+    run.wait_for("It was wrong");
+    run.text("only for tests");
+    run.keys("Enter");
+    run.wait_for("remote.txt");
+    run.cursor_on("remote.txt");
+    run.keys("F5 Enter");
+    let copy = run.right().join("remote.txt");
+    run.wait_file(&copy);
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "from far away");
+    run.keys("F3");
+    run.wait_for("from far away");
+    run.keys("Esc");
+    run.cursor_on("folder");
+    run.keys("Enter");
+    run.wait_for("ssh://nas/folder");
 }

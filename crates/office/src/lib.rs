@@ -6,6 +6,7 @@
 mod art;
 mod body;
 mod chart;
+mod csv;
 mod draw;
 mod fonts;
 mod format;
@@ -22,6 +23,7 @@ mod text;
 mod word;
 mod xml;
 
+pub use csv::LIMIT as TEXT_LIMIT;
 pub use format::set_language;
 pub use media::{load, Media, Picture};
 pub use sheet::{letters, Book, Sheet, Shown};

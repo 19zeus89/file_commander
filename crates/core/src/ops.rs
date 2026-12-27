@@ -5,7 +5,7 @@ use crate::archive::{self, PackOptions};
 use crate::format::{date_seconds, grouped};
 use crate::{checksum, fsutil, tr};
 use std::collections::VecDeque;
-use std::fs::{self, File};
+use crate::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -81,7 +81,7 @@ impl Question {
         let describe = |f: &FileInfo| {
             format!(
                 "{}\n{} {}, {}",
-                f.path.display(),
+                fs::show(&f.path),
                 grouped(f.size),
                 tr("bytes"),
                 date_seconds(f.modified)
@@ -91,7 +91,7 @@ impl Question {
             Question::FileExists { source, target } => {
                 format!("{}\n\n{}\n{}", describe(target), tr("Replace with:"), describe(source))
             }
-            Question::Error { path, message } => format!("{}\n{message}", path.display()),
+            Question::Error { path, message } => format!("{}\n{message}", fs::show(&path)),
             Question::NoSpace { need, free } => format!(
                 "{}: {}\n{}: {}",
                 tr("Required"),
@@ -99,7 +99,7 @@ impl Question {
                 tr("Available"),
                 crate::format::human(*free)
             ),
-            Question::Password { file } => file.display().to_string(),
+            Question::Password { file } => fs::show(&file),
         }
     }
 
@@ -534,8 +534,8 @@ impl Ctx {
     pub fn start_file(&mut self, from: &Path, to: &Path, size: u64) {
         let mut s = self.state();
         s.phase = Phase::Running;
-        s.source = from.display().to_string();
-        s.target = to.display().to_string();
+        s.source = fs::show(&from);
+        s.target = fs::show(&to);
         s.file_total = size;
         s.file_done = 0;
     }
@@ -567,7 +567,7 @@ impl Ctx {
     }
 
     pub fn fail(&mut self, path: &Path, e: &io::Error) {
-        let text = format!("{}: {}", path.display(), describe(e));
+        let text = format!("{}: {}", fs::show(&path), describe(e));
         self.state().errors.push(text);
     }
 
@@ -711,6 +711,9 @@ pub fn free_name(path: &Path) -> PathBuf {
 
 /// Strips Rust's "(os error 5)" tail.
 pub fn describe(e: &io::Error) -> String {
+    if let Some(p) = commander_ssh::problem(e) {
+        return fs::explain(p);
+    }
     let s = e.to_string();
     match s.rfind(" (os error") {
         Some(i) => s[..i].to_string(),
@@ -722,11 +725,11 @@ pub fn describe(e: &io::Error) -> String {
 /// or mask in the last part of the path.
 pub fn parse_target(base: &Path, text: &str, sources: usize) -> (PathBuf, Option<String>) {
     let path = crate::vfs::resolve_input(base, text);
-    if text.trim_end().ends_with(['/', '\\']) || path.is_dir() {
+    if text.trim_end().ends_with(['/', '\\']) || fs::is_dir(&path) {
         return (path, None);
     }
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-    match (name, path.parent()) {
+    let name = path.file_name().map(fs::show_name);
+    match (name, fs::parent(&path)) {
         (Some(n), Some(dir)) if n.contains(['*', '?']) => {
             let keep = matches!(n.as_str(), "*" | "*.*");
             (dir.to_path_buf(), (!keep).then_some(n))
@@ -769,7 +772,9 @@ fn run(ctx: &mut Ctx, job: Job) -> Result<(), Cancelled> {
             for p in paths {
                 let (mut files, mut bytes) = (0, 0);
                 scan(ctx, &p, &mut files, &mut bytes)?;
-                ctx.state().sizes.push((p, bytes));
+                let mut state = ctx.state();
+                state.files_done += files;
+                state.sizes.push((p, bytes));
             }
             Ok(())
         }
@@ -804,7 +809,7 @@ fn scan(ctx: &mut Ctx, path: &Path, files: &mut u64, bytes: &mut u64) -> Result<
         *files += 1;
         *bytes += meta.len();
         let mut s = ctx.state();
-        s.source = path.display().to_string();
+        s.source = fs::show(&path);
     }
     Ok(())
 }
@@ -825,9 +830,9 @@ fn copy_all(
         let name = src.file_name().unwrap_or_default();
         let to = match rename {
             Some(mask) => {
-                dest.join(crate::mask::apply_rename_mask(&name.to_string_lossy(), mask))
+                fs::child(dest, &crate::mask::apply_rename_mask(&fs::show_name(name), mask))
             }
-            None => dest.join(name),
+            None => dest.join(fs::fitting_name(name, dest)),
         };
         if let Some(e) = refuse(&src, &to, moving) {
             ctx.fail(&src, &e);
@@ -871,7 +876,7 @@ fn refuse(src: &Path, to: &Path, moving: bool) -> Option<io::Error> {
         let renames = moving && src.file_name() != to.file_name() && src.parent() == to.parent();
         return if renames { None } else { bad("The source and the target are the same file") };
     }
-    if src.is_dir() && fsutil::is_inside(to, src) {
+    if fs::is_dir(src) && fsutil::is_inside(to, src) {
         return bad("A directory cannot be placed inside itself");
     }
     None
@@ -884,7 +889,18 @@ fn copy_item(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool) -> Result<bool,
         return Ok(false);
     };
     if meta.file_type().is_symlink() {
-        return copy_link(ctx, src, to, moving);
+        if fs::computer(src) == fs::computer(to) {
+            return copy_link(ctx, src, to, moving);
+        }
+        // It would lead nowhere on another computer.
+        return match fs::metadata(src) {
+            Ok(meta) if meta.is_file() => copy_file(ctx, src, to, moving, &meta),
+            _ => {
+                ctx.note(format!("{}: {}", tr("Symbolic link skipped"), fs::show(src)));
+                ctx.skip_file(0);
+                Ok(false)
+            }
+        };
     }
     if meta.is_dir() {
         return copy_dir(ctx, src, to, moving, &meta);
@@ -900,7 +916,7 @@ fn copy_dir(
     meta: &fs::Metadata,
 ) -> Result<bool, Cancelled> {
     let made = ctx.attempt_io(to, || match fs::create_dir(to) {
-        Err(_) if to.is_dir() => Ok(false),
+        Err(_) if fs::is_dir(to) => Ok(false),
         r => r.map(|()| true),
     })?;
     let Some(created) = made else { return Ok(false) };
@@ -912,7 +928,7 @@ fn copy_dir(
     };
     let mut complete = true;
     for item in items {
-        let target = to.join(item.file_name().unwrap_or_default());
+        let target = to.join(fs::fitting_name(item.file_name().unwrap_or_default(), to));
         complete &= copy_item(ctx, &item, &target, moving)?;
     }
     if created {
@@ -941,7 +957,7 @@ fn copy_link(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool) -> Result<bool,
             return Ok(());
         }
         let target = fs::read_link(src)?;
-        fsutil::symlink(&target, &to, src.is_dir())?;
+        fs::symlink(&target, &to, fs::is_dir(src))?;
         if moving { fsutil::remove_file(src) } else { Ok(()) }
     })?;
     ctx.finish_file();
@@ -1009,7 +1025,7 @@ fn append_file(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<(), PumpError> {
     let mut from = File::open(src).map_err(PumpError::Io)?;
     let mut out = fs::OpenOptions::new().append(true).open(to).map_err(PumpError::Io)?;
     let before = out.metadata().map_err(PumpError::Io)?.len();
-    let res = ctx.pump(&mut from, &mut out);
+    let res = ctx.pump(&mut from, &mut out).and_then(|()| out.flush().map_err(PumpError::Io));
     if res.is_err() {
         let _ = out.set_len(before);
     }
@@ -1017,7 +1033,8 @@ fn append_file(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<(), PumpError> {
 }
 
 fn delete_all(ctx: &mut Ctx, paths: &[PathBuf], mode: DeleteMode) -> Result<(), Cancelled> {
-    if mode == DeleteMode::Trash {
+    // Other computers have no recycle bin; the question has told that.
+    if mode == DeleteMode::Trash && !paths.iter().any(|p| fs::is_remote(p)) {
         ctx.set_totals(paths.len() as u64, 0);
         for p in paths {
             ctx.check()?;
@@ -1140,6 +1157,7 @@ fn split(ctx: &mut Ctx, file: &Path, dest: &Path, part: u64) -> Result<(), Cance
             made.push(path);
             let mut data = HashRead { inner: (&mut src).take(len), crc: &mut crc };
             ctx.pump(&mut data, &mut out)?;
+            out.flush().map_err(io)?;
             ctx.finish_file();
         }
         let text = format!(
@@ -1181,8 +1199,8 @@ impl<R: Read> Read for HashRead<'_, R> {
 fn combine(ctx: &mut Ctx, first: &Path, target: &Path) -> Result<(), Cancelled> {
     let base = first.with_extension("");
     let parts: Vec<PathBuf> =
-        (1..).map(|n| part_name(&base, n)).take_while(|p| p.is_file()).collect();
-    let total = parts.iter().filter_map(|p| p.metadata().ok()).map(|m| m.len()).sum();
+        (1..).map(|n| part_name(&base, n)).take_while(|p| fs::is_file(p)).collect();
+    let total = parts.iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();
     ctx.set_totals(parts.len() as u64, total);
     let mut created = false;
     let res = (|| -> Result<(), PumpError> {
@@ -1203,6 +1221,7 @@ fn combine(ctx: &mut Ctx, first: &Path, target: &Path) -> Result<(), Cancelled> 
             ctx.pump(&mut HashRead { inner: f, crc: &mut crc }, &mut out)?;
             ctx.finish_file();
         }
+        out.flush().map_err(io)?;
         let mut crc_path = base.clone().into_os_string();
         crc_path.push(".crc");
         let expected = fs::read_to_string(crc_path).ok().and_then(|t| {
@@ -1279,7 +1298,7 @@ fn change_attrs(ctx: &mut Ctx, path: &Path, change: &AttrChange) -> Result<(), C
         // Setting the time first: it fails on files that become read-only.
         if let Some(t) = change.modified {
             fsutil::make_writable(path);
-            filetime::set_file_mtime(path, t.into())?;
+            fs::set_modified(path, t)?;
         }
         let old = crate::entry::raw_attrs(&meta);
         let new = (old | change.set) & !change.clear;
@@ -1292,11 +1311,11 @@ fn change_attrs(ctx: &mut Ctx, path: &Path, change: &AttrChange) -> Result<(), C
     Ok(())
 }
 
-/// Used by the plain copy loop to leave a clean state after a failure.
-#[cfg(unix)]
-pub(crate) fn copy_streams(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<File, PumpError> {
+/// Only the contents; what has been written stays after a failure.
+pub(crate) fn copy_streams(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<(), PumpError> {
     let mut from = File::open(src).map_err(PumpError::Io)?;
     let mut out = File::create(to).map_err(PumpError::Io)?;
     ctx.pump(&mut from, &mut out)?;
-    Ok(out)
+    // The errors of the last parts come only now.
+    out.flush().map_err(PumpError::Io)
 }

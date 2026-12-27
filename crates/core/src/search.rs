@@ -1,5 +1,5 @@
 use crate::mask::MaskList;
-use std::fs::{self, File};
+use crate::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,17 +101,16 @@ struct Walker {
 impl Walker {
     fn dir(&mut self, dir: &Path) {
         let Ok(items) = fs::read_dir(dir) else { return };
-        self.status.lock().unwrap().current = dir.display().to_string();
+        self.status.lock().unwrap().current = fs::show(&dir);
         let mut subdirs = Vec::new();
         for item in items.flatten() {
             if self.cancel.load(Ordering::Relaxed) {
                 return;
             }
             let Ok(meta) = item.metadata() else { continue };
-            let name = item.file_name().to_string_lossy().into_owned();
             let path = item.path();
             let real_dir = meta.is_dir() && !meta.file_type().is_symlink();
-            let entry = crate::Entry::from_meta(name, path.clone(), &meta);
+            let entry = crate::Entry::from_item(&item, &meta, None);
             if entry.hidden && !self.params.hidden {
                 continue;
             }

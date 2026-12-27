@@ -6,7 +6,7 @@ use crate::draw::{clip, key_bar, squeeze, width, Canvas};
 use crate::keys;
 use crate::theme::*;
 use commander_core::view::TextDoc;
-use commander_core::{clip as clipboard, tr};
+use commander_core::{clip as clipboard, fs, tr};
 use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 use std::io;
@@ -538,7 +538,7 @@ impl Editor {
             tr(if self.insert { "Insert" } else { "Overwrite" })
         );
         let name = if self.status.is_empty() {
-            format!("{}{}", if self.dirty { "* " } else { "" }, self.path.display())
+            format!("{}{}", if self.dirty { "* " } else { "" }, fs::show(&self.path))
         } else {
             self.status.clone()
         };

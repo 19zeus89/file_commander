@@ -1,11 +1,11 @@
 //! Commands that work with the marked files.
 
-use crate::app::App;
+use crate::app::{background, App};
 use crate::dialogs::Dialog;
 use commander_core::archive::{self, PackOptions, PACK_FORMATS};
 use commander_core::checksum::Algo;
 use commander_core::ops::{self, AttrChange, DeleteMode, Exists, Job, Op};
-use commander_core::{clip, format, rename, tr, vfs, Entry, Location};
+use commander_core::{clip, format, fs, rename, tr, vfs, Entry, Location};
 use slint::DataTransfer;
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::rc::Rc;
@@ -97,7 +97,7 @@ impl App {
             let app = self.clone();
             let title = tr(if moving { "Move to the archive" } else { "Add to the archive" });
             return Dialog::new(title)
-                .message(format!("{}\n→ {}", what(&targets), file.display()))
+                .message(format!("{}\n→ {}", what(&targets), fs::show(&file)))
                 .buttons(&["OK", "Cancel"])
                 .accept(&app, move |app, _| {
                     let job = Job::Pack {
@@ -114,35 +114,38 @@ impl App {
             return self.not_in_archives();
         }
         let dir = to.work_dir();
-        let mut text = dir.display().to_string();
+        let mut text = fs::show(&dir);
         if !text.ends_with(['/', '\\']) {
-            text.push(MAIN_SEPARATOR);
+            text.push(if fs::is_remote(&dir) { '/' } else { MAIN_SEPARATOR });
         }
         if with_name && targets.len() == 1 {
             text += &targets[0].name;
         }
         let base = from.work_dir();
         let subject = what(&targets);
-        let start = move |app: &Rc<App>, text: &str, exists: Exists, queue: bool| {
-            let (dest, rename) = ops::parse_target(&base, text, targets.len());
-            let job = match &from {
-                Location::Archive { file, inner } => {
-                    // A new name is not possible here: it becomes a directory.
-                    let dest = rename.map_or(dest.clone(), |n| dest.join(n));
-                    Job::Extract {
-                        file: file.clone(),
-                        base: inner.clone(),
-                        picks: Self::inner(&targets),
-                        dest,
-                        exists,
+        let start = move |text: String, exists: Exists, queue: bool| {
+            let count = targets.len();
+            // The target may be on a slow disk or another computer.
+            background(move || ops::parse_target(&base, &text, count), move |app, (dest, rename)| {
+                let job = match &from {
+                    Location::Archive { file, inner } => {
+                        // A new name is not possible here: it becomes a directory.
+                        let dest = rename.map_or(dest.clone(), |n| fs::child(&dest, &n));
+                        Job::Extract {
+                            file: file.clone(),
+                            base: inner.clone(),
+                            picks: Self::inner(&targets),
+                            dest,
+                            exists,
+                        }
                     }
-                }
-                _ => Job::Copy { sources: Self::sources(&targets), dest, rename, exists, moving },
-            };
-            app.start_job(job, queue);
+                    _ => Job::Copy { sources: Self::sources(&targets), dest, rename, exists, moving },
+                };
+                app.start_job(job, queue);
+            });
         };
         if !self.cfg.borrow().settings.confirm_copy && !with_name {
-            return start(self, &text, Exists::Ask, false);
+            return start(text, Exists::Ask, false);
         }
         let title = tr(if moving { "Move" } else { "Copy" });
         let options: Vec<String> = EXISTS.iter().map(|e| tr(e.0)).collect();
@@ -153,9 +156,9 @@ impl App {
             .combo(&tr("If the file exists"), &options, 0)
             .check(&tr("Wait for the other operations"), self.has_ops())
             .buttons(&[if moving { "Move" } else { "Copy" }, "Cancel"])
-            .accept(self, move |app, r| {
+            .accept(self, move |_, r| {
                 if !r.text(0).trim().is_empty() {
-                    start(app, &r.text(0), EXISTS[r.index(1)].1, r.checked(2));
+                    start(r.text(0), EXISTS[r.index(1)].1, r.checked(2));
                 }
             });
     }
@@ -170,17 +173,19 @@ impl App {
         Dialog::new(tr("Rename"))
             .text(&tr("New name"), e.name.as_str())
             .buttons(&["Rename", "Cancel"])
-            .accept(self, move |app, r| {
+            .accept(self, move |_, r| {
                 let name = r.text(0);
                 let name = name.trim();
                 if name.is_empty() || name == e.name {
                     return;
                 }
-                let to = e.path.parent().unwrap_or(Path::new("")).join(name);
-                match rename::rename_new(&e.path, &to) {
-                    Ok(()) => {
+                let to = fs::child(fs::parent(&e.path).unwrap_or(Path::new("")), name);
+                let from = e.path.clone();
+                let work = move || rename::rename_new(&from, &to).map(|()| to);
+                background(work, move |app, res| match res {
+                    Ok(to) => {
                         // Refreshing keeps the cursor on the name, so it goes first.
-                        let new = to.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        let new = fs::show_name(to.file_name().unwrap_or_default());
                         let loc = app.location(side);
                         let load = app.with_tab_mut(side, |t| {
                             let mut load = t.refresh();
@@ -193,7 +198,7 @@ impl App {
                         }
                     }
                     Err(err) => app.io_error(&e.path, &err),
-                }
+                });
             });
     }
 
@@ -209,23 +214,26 @@ impl App {
         Dialog::new(tr("New folder"))
             .text(&tr("Name"), name.unwrap_or_default())
             .buttons(&["Create", "Cancel"])
-            .accept(self, move |app, r| {
+            .accept(self, move |_, r| {
                 let text = r.text(0);
                 if text.trim().is_empty() {
                     return;
                 }
                 let path = vfs::resolve_input(&base, &text);
-                if std::fs::symlink_metadata(&path).is_ok() {
-                    return app.error(format!(
+                let new = path.clone();
+                let work = move || match fs::symlink_metadata(&new) {
+                    Ok(_) => None,
+                    Err(_) => Some(fs::create_dir_all(&new)),
+                };
+                background(work, move |app, res| match res {
+                    None => app.error(format!(
                         "{}\n{}",
-                        path.display(),
+                        fs::show(&path),
                         tr("A file or folder with this name already exists")
-                    ));
-                }
-                match std::fs::create_dir_all(&path) {
-                    Ok(()) => {
+                    )),
+                    Some(Ok(())) => {
                         let first = path.strip_prefix(&base).ok().and_then(|p| p.iter().next());
-                        let first = first.map(|n| n.to_string_lossy().into_owned());
+                        let first = first.map(fs::show_name);
                         let load = app.with_tab_mut(side, |t| {
                             let mut load = t.refresh();
                             if let Some(first) = first {
@@ -235,8 +243,8 @@ impl App {
                         });
                         app.start_load(side, load);
                     }
-                    Err(e) => app.io_error(&path, &e),
-                }
+                    Some(Err(e)) => app.io_error(&path, &e),
+                });
             });
     }
 
@@ -266,6 +274,8 @@ impl App {
             let set = &self.cfg.borrow().settings;
             (set.delete_to_trash != other, set.confirm_delete)
         };
+        // Another computer has no recycle bin that we could use.
+        let trash = trash && !targets.iter().any(|e| fs::is_remote(&e.path));
         let mode = match (wipe, trash) {
             (true, _) => DeleteMode::Wipe,
             (_, true) => DeleteMode::Trash,
@@ -310,13 +320,13 @@ impl App {
         };
         let name = if name.is_empty() { "archive".to_string() } else { name };
         let base = location.work_dir();
-        let target = self.location(1 - side).work_dir().join(format!("{name}.zip"));
+        let target = fs::child(&self.location(1 - side).work_dir(), &format!("{name}.zip"));
         let formats: Vec<String> = PACK_FORMATS.iter().map(|s| s.to_string()).collect();
         let levels = ["Store", "Fast", "Normal", "Best"].map(tr);
         Dialog::new(tr("Pack files"))
             .message(what(&targets))
             .width(560.0)
-            .text(&tr("Archive"), target.display().to_string())
+            .text(&tr("Archive"), fs::show(&target))
             .combo(&tr("Format"), &formats, 0)
             .combo(&tr("Compression"), &levels, 2)
             .password(&tr("Password (zip and 7z)"))
@@ -367,13 +377,13 @@ impl App {
         let dest = self.location(1 - side).work_dir();
         let options: Vec<String> = EXISTS.iter().map(|e| tr(e.0)).collect();
         let message = match &files[..] {
-            [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            [one] => fs::show_name(one.file_name().unwrap_or_default()),
             _ => format!("{}: {}", tr("Archives"), files.len()),
         };
         Dialog::new(tr("Extract files"))
             .message(message)
             .width(560.0)
-            .text(&tr("To"), dest.display().to_string())
+            .text(&tr("To"), fs::show(&dest))
             .combo(&tr("If the file exists"), &options, 0)
             .check(&tr("Each archive to its own folder"), files.len() > 1)
             .buttons(&["Extract", "Cancel"])
@@ -381,12 +391,12 @@ impl App {
                 let dest = vfs::resolve_input(&base, &r.text(0));
                 let many = files.len() > 1;
                 for file in files {
-                    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let name = fs::show_name(file.file_name().unwrap_or_default());
                     let stem = match archive_stem(&name) {
                         s if s == name => commander_core::entry::split_ext(&name).0,
                         s => s,
                     };
-                    let dest = if r.checked(2) { dest.join(stem) } else { dest.clone() };
+                    let dest = if r.checked(2) { fs::child(&dest, stem) } else { dest.clone() };
                     let job = Job::Extract {
                         file,
                         base: String::new(),
@@ -489,7 +499,7 @@ impl App {
         let base = self.work_dir();
         Dialog::new(tr("Split a file"))
             .message(format!("{}  ({})", e.name, format::human(e.size)))
-            .text(&tr("To"), dest.display().to_string())
+            .text(&tr("To"), fs::show(&dest))
             .text(&tr("Size of a part, MB"), "100")
             .buttons(&["Split", "Cancel"])
             .accept(self, move |app, r| {
@@ -511,10 +521,11 @@ impl App {
             return self.info(&tr("Combine files"), tr("Put the cursor on the first part: name.001."));
         };
         let base = self.work_dir();
-        let target = self.location(1 - self.active.get()).work_dir().join(e.stem());
+        let target = self.location(1 - self.active.get()).work_dir();
+        let target = fs::child(&target, e.stem());
         Dialog::new(tr("Combine files"))
             .message(e.name.clone())
-            .text(&tr("To"), target.display().to_string())
+            .text(&tr("To"), fs::show(&target))
             .buttons(&["Combine", "Cancel"])
             .accept(self, move |app, r| {
                 let target = vfs::resolve_input(&base, &r.text(0));
@@ -530,29 +541,40 @@ impl App {
         let Some(first) = targets.first().cloned() else { return };
         let archive = self.location(side).is_archive();
         let mut info = Vec::new();
+        let mut asked = None;
         if targets.len() == 1 {
-            info.push(first.path.display().to_string());
+            info.push(fs::show(&first.path));
             if !first.is_dir() {
                 info.push(format!("{}: {} {}", tr("Size"), format::grouped(first.size), tr("bytes")));
             }
-            if let Ok(to) = std::fs::read_link(&first.path) {
-                info.push(format!("→ {}", to.display()));
-            }
-            if let Ok(created) = std::fs::metadata(&first.path).and_then(|m| m.created()) {
-                info.push(format!("{}: {}", tr("Created"), format::date_seconds(Some(created))));
-            }
+            asked = (!archive).then(|| first.path.clone());
         } else {
             let size: u64 = targets.iter().map(|e| e.known_size()).sum();
             info.push(what(&targets));
             info.push(format!("{}: {} {}", tr("Size"), format::grouped(size), tr("bytes")));
         }
+        let ask = move || {
+            let Some(path) = asked else { return info };
+            if let Ok(to) = fs::read_link(&path) {
+                info.push(format!("→ {}", fs::show(&to)));
+            }
+            if let Ok(created) = fs::metadata(&path).and_then(|m| m.created()) {
+                info.push(format!("{}: {}", tr("Created"), format::date_seconds(Some(created))));
+            }
+            info
+        };
+        background(ask, move |app, info| app.show_properties(targets, info, archive));
+    }
+
+    fn show_properties(self: &Rc<Self>, targets: Vec<Entry>, info: Vec<String>, archive: bool) {
+        let first = targets[0].clone();
         let d = Dialog::new(tr("Properties")).message(info.join("\n")).width(520.0);
         if archive {
             return d.buttons(&["OK"]).show(self, |_, _| {});
         }
         let date = format::date_seconds(first.modified);
         let d = d.text(&tr("Modified"), date.as_str());
-        let bits = attribute_bits();
+        let bits = attribute_bits(!cfg!(windows) || fs::is_remote(&first.path));
         let d = bits.iter().fold(d, |d, (label, bit)| d.check(&tr(label), first.attrs & bit != 0));
         let has_dirs = targets.iter().any(|e| e.is_dir());
         let d = if has_dirs { d.check(&tr("Including the contents of folders"), false) } else { d };
@@ -669,6 +691,17 @@ impl App {
         if paths.is_empty() {
             return;
         }
+        if fs::is_remote(&paths[0]) {
+            // The system cannot use such files, but this program can paste them.
+            let text: Vec<String> = paths.iter().map(|p| fs::show(p)).collect();
+            self.far_files.replace((text.join("\n"), cut));
+            self.copy_text(&text.join("\n"));
+            return self.toast(format!(
+                "{}: {}",
+                tr(if cut { "Ready to be moved" } else { "Copied" }),
+                paths.len()
+            ));
+        }
         match clip::set_files(&paths, cut) {
             Ok(()) => self.toast(format!(
                 "{}: {}",
@@ -681,16 +714,16 @@ impl App {
 
     pub fn paste(self: &Rc<Self>) {
         let side = self.active.get();
-        let Some((files, cut)) = clip::files() else {
+        let Some((files, cut)) = clip::files().or_else(|| self.far_files()) else {
             return self.toast(tr("There are no files in the clipboard"));
         };
         let to = self.location(side);
         if to.is_archive() {
-            return self.receive(files, to, cut);
+            return Self::receive(files, to, cut);
         }
         // Pasting where the files already are makes copies.
         let dest = to.work_dir();
-        let same = files.iter().all(|f| f.parent() == Some(&dest));
+        let same = files.iter().all(|f| fs::parent(f) == Some(&dest));
         if same && cut {
             return;
         }
@@ -699,16 +732,25 @@ impl App {
         self.start_job(job, false);
         if cut {
             clip::forget_cut();
+            self.far_files.take();
         }
     }
 
+    /// Files of other computers are in the clipboard as a text.
+    fn far_files(&self) -> Option<(Vec<PathBuf>, bool)> {
+        let text = clip::text()?;
+        let far = self.far_files.borrow();
+        let files: Vec<PathBuf> = text.lines().filter_map(fs::typed).collect();
+        // Something else may have been copied since then.
+        (!files.is_empty() && far.0.lines().eq(text.lines())).then_some((files, far.1))
+    }
+
     /// Files from outside: the clipboard or a drop.
-    fn receive(self: &Rc<Self>, files: Vec<PathBuf>, to: Location, moving: bool) {
-        let entries: Vec<Entry> = files.iter().filter_map(|f| Entry::from_path(f).ok()).collect();
-        if let Some(first) = files.first() {
-            let from = Location::Local(first.parent().unwrap_or(first).to_path_buf());
-            self.transfer(from, entries, to, moving, false);
-        }
+    fn receive(files: Vec<PathBuf>, to: Location, moving: bool) {
+        let Some(first) = files.first() else { return };
+        let from = Location::Local(fs::parent(first).unwrap_or(first).to_path_buf());
+        let work = move || files.iter().filter_map(|f| Entry::from_path(f).ok()).collect::<Vec<_>>();
+        background(work, move |app, entries| app.transfer(from, entries, to, moving, false));
     }
 
     pub fn drag_data(self: &Rc<Self>, side: usize, row: usize) -> DataTransfer {
@@ -723,7 +765,11 @@ impl App {
                 _ => Vec::new(),
             }
         });
-        if !paths.is_empty() {
+        if paths.iter().any(|p| fs::is_remote(p)) {
+            // Only this program can do something with them.
+            let text: Vec<String> = paths.iter().map(|p| fs::show(p)).collect();
+            data.set_plain_text(text.join("\n").into());
+        } else if !paths.is_empty() {
             data.set_file_paths(paths);
         }
         data
@@ -736,9 +782,12 @@ impl App {
         data: DataTransfer,
         moving: bool,
     ) -> bool {
-        let Ok(files) = data.file_paths().map(|p| p.map(Path::to_path_buf).collect::<Vec<_>>())
-        else {
-            return false;
+        let files = match data.file_paths() {
+            Ok(files) => files.map(Path::to_path_buf).collect::<Vec<_>>(),
+            Err(_) => {
+                let text = data.plain_text().unwrap_or_default();
+                text.lines().filter_map(fs::typed).collect()
+            }
         };
         let to = self.with_tab(side, |t| {
             let dir = usize::try_from(row).ok().and_then(|r| t.row(r)).filter(|e| e.is_dir());
@@ -754,14 +803,14 @@ impl App {
         });
         // Dropped where it was taken, or a directory onto itself.
         if let Location::Local(dir) = &to {
-            if files.iter().any(|f| f == dir) || files.iter().all(|f| f.parent() == Some(dir)) {
+            if files.iter().any(|f| f == dir) || files.iter().all(|f| fs::parent(f) == Some(dir)) {
                 return false;
             }
         }
         if files.is_empty() {
             return false;
         }
-        crate::app::later(self, move |app| app.receive(files, to, moving));
+        crate::app::later(self, move |_| App::receive(files, to, moving));
         true
     }
 
@@ -780,7 +829,7 @@ impl App {
         if self.location(side).is_archive() {
             return self.unpack_temporarily(side, e.path, |app, p| crate::viewer::view(app, &p));
         }
-        crate::viewer::view(self, &e.path);
+        self.with_file(&e, |app, path| crate::viewer::view(app, &path));
     }
 
     pub fn edit_file(self: &Rc<Self>) {
@@ -801,30 +850,33 @@ impl App {
         Dialog::new(tr("New file"))
             .text(&tr("Name"), tr("New file") + ".txt")
             .buttons(&["Create", "Cancel"])
-            .accept(self, move |app, r| {
+            .accept(self, move |_, r| {
                 if r.text(0).trim().is_empty() {
                     return;
                 }
                 let path = vfs::resolve_input(&base, &r.text(0));
-                if !path.exists() {
-                    let made = std::fs::File::options().write(true).create_new(true).open(&path);
-                    if let Err(e) = made {
-                        return app.io_error(&path, &e);
+                let new = path.clone();
+                let work = move || match fs::exists(&new) {
+                    true => Ok(false),
+                    false => fs::File::options().write(true).create_new(true).open(&new).map(|_| true),
+                };
+                background(work, move |app, made| match made {
+                    Err(e) => app.io_error(&path, &e),
+                    Ok(new) => {
+                        if new {
+                            app.refresh(app.active.get());
+                        }
+                        crate::viewer::edit(app, &path);
                     }
-                    app.refresh(app.active.get());
-                }
-                crate::viewer::edit(app, &path);
+                });
             });
     }
 }
 
-#[cfg(windows)]
-fn attribute_bits() -> Vec<(&'static str, u32)> {
-    vec![("Read-only", 0x1), ("Hidden", 0x2), ("System", 0x4), ("Archive attribute", 0x20)]
-}
-
-#[cfg(not(windows))]
-fn attribute_bits() -> Vec<(&'static str, u32)> {
+fn attribute_bits(unix: bool) -> Vec<(&'static str, u32)> {
+    if !unix {
+        return vec![("Read-only", 0x1), ("Hidden", 0x2), ("System", 0x4), ("Archive attribute", 0x20)];
+    }
     vec![
         ("Owner: read", 0o400),
         ("Owner: write", 0o200),

@@ -144,7 +144,7 @@ impl App {
     }
 
     pub fn io_error(self: &Rc<Self>, path: &Path, e: &std::io::Error) {
-        self.error(format!("{}\n{}", path.display(), commander_core::ops::describe(e)));
+        self.error(format!("{}\n{}", commander_core::fs::show(path), commander_core::ops::describe(e)));
     }
 
     /// Dialogs are shown one after another.

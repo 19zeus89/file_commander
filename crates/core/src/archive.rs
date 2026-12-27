@@ -4,7 +4,7 @@ use crate::entry::{Entry, Kind};
 use crate::ops::{Cancelled, Ctx, ExistsChoice};
 use crate::tr;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use crate::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -80,13 +80,15 @@ fn detect_deep(path: &Path) -> io::Result<Format> {
     }
 }
 
+/// Looks into files only on this computer: it is asked while a menu is opened.
 pub fn can_open(path: &Path) -> bool {
-    detect_deep(path).is_ok()
+    if fs::is_remote(path) { is_archive(path) } else { detect_deep(path).is_ok() }
 }
 
 /// Whether files can be added to or deleted from an existing archive.
 pub fn is_editable(path: &Path) -> bool {
-    matches!(detect_deep(path), Ok(Format::Zip))
+    let format = if fs::is_remote(path) { detect(path) } else { detect_deep(path).ok() };
+    matches!(format, Some(Format::Zip))
 }
 
 fn unsupported() -> io::Error {
@@ -200,7 +202,7 @@ fn password(file: &Path) -> Option<String> {
 
 /// Table of contents, cached while the file stays unchanged.
 pub fn index(file: &Path) -> io::Result<Arc<Index>> {
-    let meta = std::fs::metadata(file)?;
+    let meta = fs::metadata(file)?;
     let stamp = (meta.modified().ok(), meta.len());
     if let Some(hit) = CACHE
         .lock()
@@ -264,7 +266,7 @@ fn read_index(file: &Path) -> io::Result<Vec<Item>> {
             }
         }
         Format::Single(_) => {
-            let meta = std::fs::metadata(file)?;
+            let meta = fs::metadata(file)?;
             items.push(Item {
                 path: file.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
                 is_dir: false,
@@ -448,7 +450,7 @@ fn extract_once(
 ) -> Result<(), Fail> {
     let (files, bytes) = index(file)?.stats(picks);
     ctx.set_totals(files, bytes);
-    std::fs::create_dir_all(dest)?;
+    fs::create_dir_all(dest)?;
     let base = if base.is_empty() { String::new() } else { format!("{base}/") };
 
     // Returns the target path, or None to skip the item.
@@ -481,7 +483,7 @@ fn extract_once(
                 let path = norm(&name);
                 let Some(target) = place(ctx, &path) else { continue };
                 if is_dir {
-                    std::fs::create_dir_all(&target)?;
+                    fs::create_dir_all(&target)?;
                     continue;
                 }
                 let mut f = if encrypted {
@@ -505,7 +507,7 @@ fn extract_once(
                     ctx.check()?;
                     let Some(target) = place(ctx, &path) else { return Ok(()) };
                     if e.is_directory() {
-                        std::fs::create_dir_all(&target)?;
+                        fs::create_dir_all(&target)?;
                         return Ok(());
                     }
                     let time = e.has_last_modified_date.then(|| e.last_modified_date().into());
@@ -536,7 +538,7 @@ fn extract_once(
                 let h = e.header().clone();
                 let ty = h.entry_type();
                 if ty.is_dir() {
-                    std::fs::create_dir_all(&target)?;
+                    fs::create_dir_all(&target)?;
                 } else if ty.is_file() {
                     let time = h.mtime().ok().map(unix_time);
                     write_item(ctx, &path, &target, h.size()?, time, h.mode().ok(), &mut e)?;
@@ -553,7 +555,7 @@ fn extract_once(
         Format::Single(codec) => {
             let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             if let Some(target) = place(ctx, &name) {
-                let time = std::fs::metadata(file)?.modified().ok();
+                let time = fs::metadata(file)?.modified().ok();
                 let mut r = decoder(codec, File::open(file)?)?;
                 write_item(ctx, &name, &target, 0, time, None, &mut r)?;
             }
@@ -565,7 +567,7 @@ fn extract_once(
 #[cfg(unix)]
 fn make_link(ctx: &mut Ctx, at: &Path, to: &Path) {
     if let Some(dir) = at.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        let _ = fs::create_dir_all(dir);
     }
     if let Err(e) = std::os::unix::fs::symlink(to, at) {
         ctx.fail(at, &e);
@@ -574,7 +576,7 @@ fn make_link(ctx: &mut Ctx, at: &Path, to: &Path) {
 
 #[cfg(not(unix))]
 fn make_link(ctx: &mut Ctx, at: &Path, _: &Path) {
-    ctx.note(format!("{}: {}", tr("Symbolic link skipped"), at.display()));
+    ctx.note(format!("{}: {}", tr("Symbolic link skipped"), fs::show(&at)));
 }
 
 fn write_item(
@@ -587,7 +589,7 @@ fn write_item(
     data: &mut dyn Read,
 ) -> Result<(), Fail> {
     if let Some(dir) = target.parent() {
-        std::fs::create_dir_all(dir)?;
+        fs::create_dir_all(dir)?;
     }
     ctx.start_file(Path::new(from), target, size);
     let (target, append) = match ctx.resolve_exists(Path::new(from), size, time, target.to_path_buf())? {
@@ -601,10 +603,12 @@ fn write_item(
     let res = (|| -> Result<(), Fail> {
         if append {
             let mut out = File::options().append(true).open(&target)?;
-            return Ok(ctx.pump(data, &mut out)?);
+            ctx.pump(data, &mut out)?;
+            return Ok(out.flush()?);
         }
         let mut out = File::create(&target)?;
         ctx.pump(data, &mut out)?;
+        out.flush()?;
         if let Some(t) = time {
             let _ = out.set_modified(t);
         }
@@ -613,7 +617,7 @@ fn write_item(
     if let Err(e) = res {
         // Half of a file is worse than none.
         if !append {
-            let _ = std::fs::remove_file(&target);
+            let _ = fs::remove_file(&target);
         }
         return Err(e);
     }
@@ -627,7 +631,7 @@ fn set_mode(target: &Path, mode: Option<u32>) {
     use std::os::unix::fs::PermissionsExt;
     if let Some(m) = mode {
         // Never restore setuid bits from an archive.
-        let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(m & 0o777));
+        let _ = fs::set_permissions(target, fs::Permissions::from_mode(m & 0o777));
     }
 }
 
@@ -651,26 +655,26 @@ impl Default for PackOptions {
 fn collect(ctx: &mut Ctx, sources: &[PathBuf], prefix: &str) -> Result<Vec<Source>, Cancelled> {
     fn walk(ctx: &mut Ctx, p: &Path, name: String, out: &mut Vec<Source>) -> Result<(), Cancelled> {
         ctx.check()?;
-        let meta = match std::fs::metadata(p) {
+        let meta = match fs::metadata(p) {
             Ok(m) => m,
             Err(e) => {
                 ctx.fail(p, &e);
                 return Ok(());
             }
         };
-        let is_link = std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+        let is_link = fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
         if meta.is_dir() {
             out.push(Source { path: p.into(), name: name.clone(), meta });
             // Following directory links could loop forever.
             if is_link {
                 return Ok(());
             }
-            match std::fs::read_dir(p) {
+            match fs::read_dir(p) {
                 Ok(items) => {
                     let mut items: Vec<_> = items.flatten().map(|i| i.path()).collect();
                     items.sort();
                     for i in items {
-                        let n = i.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        let n = fs::show_name(i.file_name().unwrap_or_default());
                         walk(ctx, &i, format!("{name}/{n}"), out)?;
                     }
                 }
@@ -694,7 +698,7 @@ fn collect(ctx: &mut Ctx, sources: &[PathBuf], prefix: &str) -> Result<Vec<Sourc
 struct Source {
     path: PathBuf,
     name: String,
-    meta: std::fs::Metadata,
+    meta: fs::Metadata,
 }
 
 /// Feeds a file to a compressor, reporting progress and honouring
@@ -733,7 +737,7 @@ pub fn pack(
             return Ok(());
         }
     };
-    let exists = target.exists();
+    let exists = fs::exists(target);
     if exists && format != Format::Zip {
         let e = io::Error::new(
             io::ErrorKind::Unsupported,
@@ -775,9 +779,9 @@ fn temp_name(target: &Path) -> PathBuf {
 }
 
 fn replace(ctx: &mut Ctx, res: io::Result<()>, tmp: &Path, to: &Path) -> Result<(), Cancelled> {
-    let res = res.and_then(|()| std::fs::rename(tmp, to));
+    let res = res.and_then(|()| fs::rename(tmp, to));
     if let Err(e) = res {
-        let _ = std::fs::remove_file(tmp);
+        let _ = fs::remove_file(tmp);
         if is_cancel(&e) {
             return Err(Cancelled);
         }
@@ -825,8 +829,7 @@ fn write_zip(
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            o = o.unix_permissions(item.meta.permissions().mode() & 0o777);
+            o = o.unix_permissions(item.meta.mode().unwrap_or(0o644) & 0o777);
         }
         if item.meta.is_dir() {
             w.add_directory(item.name.as_str(), o).map_err(zip_err)?;
@@ -861,7 +864,20 @@ fn open_source(ctx: &mut Ctx, item: &Source) -> Option<File> {
 
 fn write_7z(ctx: &mut Ctx, out: &Path, items: &[Source], opt: &PackOptions) -> io::Result<()> {
     use sevenz_rust2::{encoder_options as eo, ArchiveEntry, ArchiveWriter};
-    let mut w = ArchiveWriter::create(out).map_err(sz_err)?;
+    let mut w = ArchiveWriter::new(BufWriter::new(File::create(out)?)).map_err(sz_err)?;
+    let entry = |item: &Source| {
+        if item.meta.local().is_some() {
+            return ArchiveEntry::from_path(&item.path, item.name.clone());
+        }
+        let dir = item.meta.is_dir();
+        let new = if dir { ArchiveEntry::new_directory } else { ArchiveEntry::new_file };
+        let mut e = new(&item.name);
+        if let Some(t) = item.meta.modified().ok().and_then(|t| t.try_into().ok()) {
+            e.last_modified_date = t;
+            e.has_last_modified_date = true;
+        }
+        e
+    };
     let mut methods: Vec<sevenz_rust2::EncoderConfiguration> = Vec::new();
     if let Some(p) = opt.password.as_deref().filter(|p| !p.is_empty()) {
         methods.push(eo::AesEncoderOptions::new(p.into()).into());
@@ -870,16 +886,16 @@ fn write_7z(ctx: &mut Ctx, out: &Path, items: &[Source], opt: &PackOptions) -> i
     w.set_content_methods(methods);
     for item in items {
         if item.meta.is_dir() {
-            let e = ArchiveEntry::from_path(&item.path, item.name.clone());
+            let e = entry(item);
             w.push_archive_entry::<File>(e, None).map_err(sz_err)?;
             continue;
         }
         let Some(file) = open_source(ctx, item) else { continue };
-        let e = ArchiveEntry::from_path(&item.path, item.name.clone());
+        let e = entry(item);
         w.push_archive_entry(e, Some(Tracked { file, ctx })).map_err(sz_err)?;
         ctx.finish_file();
     }
-    w.finish().map(|_| ())
+    w.finish()?.flush()
 }
 
 fn write_tar(
@@ -893,7 +909,17 @@ fn write_tar(
         let mut tar = tar::Builder::new(w);
         for item in items {
             let mut h = tar::Header::new_gnu();
-            h.set_metadata(&item.meta);
+            match &item.meta {
+                fs::Metadata::Local(m) => h.set_metadata(m),
+                m => {
+                    let dir = m.is_dir();
+                    h.set_entry_type(if dir { tar::EntryType::Directory } else { tar::EntryType::Regular });
+                    h.set_mode(m.mode().unwrap_or(if dir { 0o755 } else { 0o644 }));
+                    let time = m.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+                    h.set_mtime(time.unwrap_or_default().as_secs());
+                    h.set_size(m.len());
+                }
+            }
             if item.meta.is_dir() {
                 h.set_size(0);
                 tar.append_data(&mut h, format!("{}/", item.name), io::empty())?;

@@ -1467,3 +1467,150 @@ msgstr "Не удалось прочитать чертёж"
 
 msgid "There is nothing in the drawing that could be shown"
 msgstr "В чертеже нет ничего, что можно показать"
+
+msgid "There is no such computer in the settings"
+msgstr "В настройках нет такого компьютера"
+
+msgid "A password is needed; choose the drive to enter it"
+msgstr "Нужен пароль; выберите диск, чтобы ввести его"
+
+msgid "The computer is not known yet; choose the drive to check its key"
+msgstr "Компьютер ещё не знаком; выберите диск, чтобы проверить его ключ"
+
+msgid "The key of the computer has changed"
+msgstr "Ключ компьютера изменился"
+
+msgid "The computer does not answer"
+msgstr "Компьютер не отвечает"
+
+msgid "The computer cannot be reached"
+msgstr "Не удалось связаться с компьютером"
+
+msgid "The computer has refused the login"
+msgstr "Компьютер отказал во входе"
+
+msgid "The key file cannot be used"
+msgstr "Файл ключа не подходит"
+
+msgid "The connection to the computer is lost"
+msgstr "Связь с компьютером потеряна"
+
+msgid "There is no such file or folder"
+msgstr "Нет такого файла или папки"
+
+msgid "Access is denied"
+msgstr "Доступ запрещён"
+
+msgid "The other computer cannot do this"
+msgstr "Другой компьютер этого не умеет"
+
+msgid "No connection"
+msgstr "Нет связи"
+
+msgid "Not connected"
+msgstr "Не подключено"
+
+msgid "Connecting…"
+msgstr "Подключение…"
+
+msgid "Connected"
+msgstr "Подключено"
+
+msgid "Choose the drive to connect again"
+msgstr "Выберите диск, чтобы подключиться снова"
+
+msgid "Connect a computer over SSH"
+msgstr "Подключить компьютер по SSH"
+
+msgid "The system cannot show a folder of another computer"
+msgstr "Система не может показать папку другого компьютера"
+
+msgid "It was wrong, try again"
+msgstr "Не подошёл, попробуйте ещё раз"
+
+msgid "The key has a passphrase"
+msgstr "Ключ защищён фразой"
+
+msgid "Passphrase"
+msgstr "Фраза ключа"
+
+msgid "Remember in the key store of the system"
+msgstr "Запомнить в хранилище паролей системы"
+
+msgid "This computer is not known yet. Make sure that this is the fingerprint of its key:"
+msgstr "Этот компьютер ещё не знаком. Убедитесь, что отпечаток его ключа именно такой:"
+
+msgid "Connect to a new computer?"
+msgstr "Подключиться к новому компьютеру?"
+
+msgid "Trust and connect"
+msgstr "Доверять и подключиться"
+
+msgid "Connect"
+msgstr "Подключить"
+
+msgid "The key of the computer is not the one that is known. Another computer may be pretending to be it, so there is no connection. If the key has really been changed, remove the old one from the file ~/.ssh/known_hosts."
+msgstr "Ключ компьютера не тот, что известен. Возможно, за него выдаёт себя другой компьютер, поэтому подключения нет. Если ключ действительно сменили, удалите старый из файла ~/.ssh/known_hosts."
+
+msgid "Computer over SSH"
+msgstr "Компьютер по SSH"
+
+msgid "Address: user@computer or user@computer:port"
+msgstr "Адрес: пользователь@компьютер или пользователь@компьютер:порт"
+
+msgid "Name of the drive (may be empty)"
+msgstr "Название диска (можно не указывать)"
+
+msgid "Login"
+msgstr "Вход"
+
+msgid "SSH agent and the usual keys"
+msgstr "Агент SSH и обычные ключи"
+
+msgid "Key file"
+msgstr "Файл ключа"
+
+msgid "Password, or passphrase of the key (may be asked later)"
+msgstr "Пароль или фраза ключа (можно ввести потом)"
+
+msgid "Folder to open (empty is the home folder)"
+msgstr "Какую папку открывать (пусто — домашняя)"
+
+msgid "The address has to look like user@computer"
+msgstr "Адрес должен иметь вид пользователь@компьютер"
+
+msgid "The name of the drive has characters that are not allowed"
+msgstr "В названии диска есть недопустимые знаки"
+
+msgid "There is already a drive with this name"
+msgstr "Диск с таким названием уже есть"
+
+msgid "There is no such key file"
+msgstr "Нет такого файла ключа"
+
+msgid "Remove the drive of this computer?"
+msgstr "Убрать диск этого компьютера?"
+
+msgid "Files on the computer stay as they are."
+msgstr "Файлы на самом компьютере останутся как есть."
+
+msgid "Disconnect"
+msgstr "Отключить"
+
+msgid "Change…"
+msgstr "Изменить…"
+
+msgid "Remove the drive…"
+msgstr "Убрать диск…"
+
+msgid "The file is large and on another computer; F3 downloads it"
+msgstr "Файл большой и лежит на другом компьютере; F3 скачает его"
+
+msgid "The file is on another computer; F3 downloads it"
+msgstr "Файл лежит на другом компьютере; F3 скачает его"
+
+msgid "Downloading…"
+msgstr "Скачивание…"
+
+msgid "Saving…"
+msgstr "Сохранение…"

@@ -3,7 +3,7 @@
 use crate::lines::{Lines, Needle, MAX_LINE};
 use crate::tr;
 use encoding_rs::Encoding;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -496,13 +496,13 @@ impl TextDoc {
     }
 
     pub fn load(path: &Path, encoding: Option<&str>) -> io::Result<TextDoc> {
-        if fs::metadata(path)?.len() > EDIT_LIMIT {
+        if crate::fs::metadata(path)?.len() > EDIT_LIMIT {
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
                 tr("The file is too large for the built-in editor"),
             ));
         }
-        let bytes = fs::read(path)?;
+        let bytes = crate::fs::read(path)?;
         let enc = encoding
             .and_then(encoding_by_name)
             .unwrap_or_else(|| guess_encoding(&bytes, true));
@@ -550,7 +550,7 @@ impl TextDoc {
                 out.extend_from_slice(&bytes);
             }
         }
-        fs::write(path, out)
+        crate::fs::write(path, out)
     }
 }
 
@@ -558,6 +558,7 @@ impl TextDoc {
 mod tests {
     use super::*;
     use crate::lines::search;
+    use std::fs;
 
     fn view(data: &[u8]) -> (tempfile::TempDir, FileView) {
         let t = tempfile::tempdir().unwrap();

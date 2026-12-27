@@ -9,15 +9,17 @@ use commander_core::drives::{Drive, DriveKind};
 use commander_core::ops::{Answer, Job, Op, Phase, Progress};
 use commander_core::panel::{Load, Loaded, Panel, Tab};
 use commander_core::watch::Watcher;
-use commander_core::{archive, format, fsutil, tr, vfs, Entry, Location};
+use commander_core::{archive, format, fs, fsutil, ssh, tr, vfs, Entry, Location};
 use commander_ui::{
-    DriveInfo, FieldKind, FileRow, MainWindow, OpInfo, PanelState, Panels, TabInfo, View,
+    DriveInfo, FieldKind, FileRow, MainWindow, OpInfo, PanelState, Panels, TabInfo, View, SystemMenu,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 type After = Box<dyn FnOnce(&Rc<App>, &Progress)>;
@@ -57,6 +59,8 @@ pub struct App {
     rows: RefCell<[Option<Rc<Rows>>; 2]>,
     free: RefCell<[Option<u64>; 2]>,
     list_generation: Cell<i32>,
+    /// What the menu at the top of the screen shows (macOS).
+    pub system_menu: RefCell<(String, Vec<bool>)>,
     ops: RefCell<Vec<Running>>,
     cards: Rc<VecModel<OpInfo>>,
     timer: Timer,
@@ -64,6 +68,14 @@ pub struct App {
     slow_timer: Timer,
     show_loading: Cell<bool>,
     watcher: RefCell<Watcher>,
+    /// The connections as they were shown the last time.
+    pub statuses: RefCell<HashMap<String, ssh::Status>>,
+    /// Copies of files of other computers.
+    pub fetched: RefCell<Vec<crate::computers::Fetched>>,
+    /// Those that were put into the clipboard as a text, and whether to move them.
+    pub far_files: RefCell<(String, bool)>,
+    /// Stops the download for the quick view.
+    pub quick_stop: RefCell<Arc<AtomicBool>>,
 }
 
 /// A window besides the main one.
@@ -75,8 +87,45 @@ pub trait Child {
     fn restyle(&self, app: &App);
 }
 
+type Finish = Box<dyn FnOnce(&Rc<App>)>;
+
 thread_local! {
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+    /// What has to be done after the work of other threads.
+    static WAITING: RefCell<(u64, HashMap<u64, Finish>)> = RefCell::default();
+}
+
+/// Does something slow in another thread and the rest in the UI thread, where it
+/// has to be called.
+pub fn background<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    done: impl FnOnce(&Rc<App>, T) + 'static,
+) {
+    // What waits for the result may stay in this thread.
+    let result = Arc::new(std::sync::Mutex::new(None));
+    let r = result.clone();
+    let finish = move |app: &Rc<App>| {
+        if let Some(value) = r.lock().unwrap().take() {
+            done(app, value);
+        }
+    };
+    let id = WAITING.with(|w| {
+        let mut w = w.borrow_mut();
+        w.0 += 1;
+        let id = w.0;
+        w.1.insert(id, Box::new(finish));
+        id
+    });
+    std::thread::spawn(move || {
+        let value = work();
+        *result.lock().unwrap() = Some(value);
+        post(move |app| {
+            let finish = WAITING.with(|w| w.borrow_mut().1.remove(&id));
+            if let Some(f) = finish {
+                f(app);
+            }
+        });
+    });
 }
 
 /// Runs a closure in the UI thread; may be called from any thread.
@@ -188,12 +237,17 @@ impl App {
             rows: Default::default(),
             free: Default::default(),
             list_generation: Default::default(),
+            system_menu: Default::default(),
             ops: Default::default(),
             cards: Rc::new(VecModel::default()),
             timer: Timer::default(),
             toast_timer: Timer::default(),
             slow_timer: Timer::default(),
             show_loading: Default::default(),
+            statuses: Default::default(),
+            fetched: Default::default(),
+            far_files: Default::default(),
+            quick_stop: Default::default(),
             watcher: RefCell::new(Watcher::new(|dirs| {
                 post(move |app| {
                     for side in 0..2 {
@@ -234,6 +288,7 @@ impl App {
         for r in self.ops.borrow().iter() {
             r.op.cancel();
         }
+        self.forget_fetched();
         let _ = self.win.hide();
         let _ = slint::quit_event_loop();
     }
@@ -414,15 +469,19 @@ impl App {
                 )
             } else {
                 let mut s = format!("{files}: {}, {dirs}: {}, {}", t.files, t.dirs, set.size(t.size));
-                if let Some(e) = tab.current().filter(|e| e.is_link()) {
+                // The other computer is not asked for every step of the cursor.
+                if let Some(e) = tab.current().filter(|e| e.is_link() && !fs::is_remote(&e.path)) {
                     if let Ok(to) = std::fs::read_link(&e.path) {
                         s = format!("{} → {}", e.name, to.display());
                     }
                 }
                 s
             };
+            let far = fs::computer(&tab.location.work_dir());
             let empty = if tab.is_loading() && !tab.is_loaded() {
                 String::new()
+            } else if let Some(name) = far.filter(|n| !tab.is_loaded() && ssh::status(n) != ssh::Status::Online) {
+                format!("{}: {name}\n{}", tr("No connection"), tr("Choose the drive to connect again"))
             } else if tab.rows.iter().all(|&i| tab.entries[i].is_parent()) {
                 let hidden = tab.entries.iter().any(|e| !e.is_parent());
                 if hidden && !tab.filter.trim().is_empty() {
@@ -472,10 +531,11 @@ impl App {
         if side == self.active.get() {
             self.win.set_flat(self.with_tab(side, |t| t.flat));
             self.win.set_brief_view(state.brief);
-            self.win.set_prompt(format!("{}>", self.work_dir().display()).into());
+            self.win.set_prompt(format!("{}>", fs::show(&self.work_dir())).into());
             self.win.set_caption(format!("{} — Commander", state.path).into());
         }
         if side == 0 { self.win.set_left(state) } else { self.win.set_right(state) }
+        self.sync_system_menu();
     }
 
     pub fn drive_of(&self, path: &Path) -> Option<Drive> {
@@ -487,7 +547,7 @@ impl App {
         best.cloned()
     }
 
-    fn sync_drives(&self, side: usize) {
+    pub fn sync_drives(&self, side: usize) {
         let here = self.drive_of(&self.location(side).work_dir()).map(|d| d.path);
         let list: Vec<DriveInfo> = self
             .drives
@@ -498,6 +558,10 @@ impl App {
                 tip: drive_tip(d).into(),
                 removable: d.kind == DriveKind::Removable,
                 active: here.as_ref() == Some(&d.path),
+                computer: match d.kind {
+                    DriveKind::Remote => crate::computers::status_number(&d.label),
+                    _ => 0,
+                },
             })
             .collect();
         let model = ModelRc::new(VecModel::from(list));
@@ -509,6 +573,8 @@ impl App {
         std::thread::spawn(|| {
             let list = commander_core::drives::list();
             post(move |app| {
+                let mut list = list;
+                list.extend(app.cfg.borrow().servers.iter().map(commander_core::drives::remote));
                 if *app.drives.borrow() != list {
                     *app.drives.borrow_mut() = list;
                     for side in 0..2 {
@@ -602,7 +668,7 @@ impl App {
             let Location::Archive { file, .. } = &target else { return };
             let file = file.clone();
             return Dialog::new(tr("Password required"))
-                .message(file.display().to_string())
+                .message(fs::show(&file))
                 .password(&tr("Password"))
                 .buttons(&["OK", "Cancel"])
                 .accept(self, move |app, r| {
@@ -613,8 +679,24 @@ impl App {
         // The directory has disappeared or was never there: go up to the
         // nearest one that exists.
         let (same, loaded) = self.with_tab(side, |t| (t.location == target, t.is_loaded()));
+        let dir = target.work_dir();
+        if let Some(problem) = ssh::problem(&e).cloned() {
+            // Only somebody who wants to go there is asked for a password.
+            if same {
+                return self.toast(format!("{}: {}", fs::computer(&dir).unwrap_or_default(), fs::explain(&problem)));
+            }
+            return self.no_connection(side, target, problem);
+        }
+        if fs::is_remote(&dir) {
+            // Nobody has looked whether it exists; it may be a file.
+            self.toast(format!("{}\n{}", target.display(), commander_core::ops::describe(&e)));
+            return match target.parent() {
+                Some((up, name)) => self.go(side, up, Some(name)),
+                None => {}
+            };
+        }
         if same || !loaded {
-            let near = vfs::locate(&target.work_dir());
+            let near = vfs::locate(&dir);
             if near != target {
                 return self.go(side, near, None);
             }
@@ -693,7 +775,7 @@ impl App {
             _ if archive::is_archive(&entry.path) => {
                 self.go(side, Location::Archive { file: entry.path, inner: String::new() }, None)
             }
-            _ => self.launch(&entry.path),
+            _ => self.with_file(&entry, |app, path| app.launch(&path)),
         }
     }
 
@@ -898,14 +980,16 @@ impl App {
         });
     }
 
-    fn show_quick_file(self: &Rc<Self>) {
+    pub fn show_quick_file(self: &Rc<Self>) {
         let entry = self.quick_file.borrow().clone();
         let empty = match entry.as_ref().filter(|e| !e.is_dir()) {
             None => tr("Nothing to show"),
-            Some(e) => match commander_core::view::FileView::open(&e.path) {
+            Some(e) => match self.quick_copy(e).and_then(|path| {
+                commander_core::view::FileView::open(&path).map_err(|e| commander_core::ops::describe(&e))
+            }) {
                 Ok(file) => {
                     // A file that was changed stays at the same place.
-                    let old = self.pane.borrow().clone().filter(|p| p.path() == e.path);
+                    let old = self.pane.borrow().clone().filter(|p| p.path() == file.path);
                     let place = old.map(|p| p.place());
                     self.close_pane();
                     let pane = Viewer::open_pane(self, file, &e.name);
@@ -915,13 +999,18 @@ impl App {
                     *self.pane.borrow_mut() = Some(pane);
                     return self.win.set_quick_open(true);
                 }
-                Err(err) => commander_core::ops::describe(&err),
+                Err(text) => text,
             },
         };
+        self.quick_message(&entry.map(|e| e.name).unwrap_or_default(), &empty);
+    }
+
+    /// A text instead of a file in the quick view.
+    pub fn quick_message(self: &Rc<Self>, title: &str, text: &str) {
         self.close_pane();
         let view = self.win.global::<View>();
-        view.set_title(entry.map(|e| e.name).unwrap_or_default().into());
-        view.set_empty(empty.into());
+        view.set_title(title.into());
+        view.set_empty(text.into());
         self.win.set_quick_open(true);
     }
 
@@ -952,6 +1041,11 @@ impl App {
 
     pub fn connect(self: &Rc<Self>) {
         self.connect_dialogs();
+        self.show_computers();
+        ssh::listen(|name, status| {
+            let name = name.to_string();
+            post(move |app| app.computer_changed(&name, status));
+        });
         let win = &self.win;
         macro_rules! on {
             ($obj:expr, $name:ident, |$app:ident $(, $arg:ident)*| $body:expr) => {{
@@ -1014,6 +1108,7 @@ impl App {
             app.go_drive(side as usize, i as usize);
             app.win.invoke_focus_list();
         });
+        on!(panels, on_drive_menu, |app, side, i, x, y| app.drive_menu(side as usize, i as usize, x, y));
         on!(panels, on_crumb, |app, side, i| {
             let side = side as usize;
             app.activate(side);
@@ -1056,6 +1151,10 @@ impl App {
         on!(win, on_command, |app, name| {
             app.win.invoke_focus_list();
             app.command(&name);
+        });
+        on!(win.global::<SystemMenu>(), on_command, |app, name| {
+            // The menu is still busy with this event.
+            later(&app, move |app| app.system_command(&name));
         });
         on!(win, on_menu_opened, |app, i, x, y| app.main_menu(i as usize, x, y));
         on!(win, on_run_command, |app, text| app.run_command_line(&text));
@@ -1113,6 +1212,9 @@ impl App {
 
     pub fn go_drive(self: &Rc<Self>, side: usize, i: usize) {
         let Some(drive) = self.drives.borrow().get(i).cloned() else { return };
+        if drive.kind == DriveKind::Remote {
+            return self.go_computer(side, &drive.label);
+        }
         // As in the original: return to the last directory used on the drive.
         let last = self
             .cfg
@@ -1142,12 +1244,15 @@ impl App {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
             self.go(side, near, name);
         } else {
-            self.error(format!("{}\n{}", path.display(), tr("The path does not exist")));
+            self.error(format!("{}\n{}", fs::show(&path), tr("The path does not exist")));
         }
     }
 }
 
 pub fn drive_tip(d: &Drive) -> String {
+    if d.kind == DriveKind::Remote {
+        return format!("{}  {}", d.volume, crate::computers::status_text(&d.label));
+    }
     let mut s = d.path.display().to_string();
     if !d.volume.is_empty() {
         s += &format!("  {}", d.volume);
@@ -1161,7 +1266,8 @@ pub fn drive_tip(d: &Drive) -> String {
 /// Parts of the address bar and where they lead.
 pub fn crumbs(location: &Location) -> Vec<(String, Location)> {
     let label = |p: &Path| match p.file_name() {
-        Some(n) => n.to_string_lossy().into_owned(),
+        _ if fs::is_remote(p) && fs::parent(p).is_none() => fs::computer(p).unwrap_or_default(),
+        Some(n) => fs::show_name(n),
         None => {
             let s = p.display().to_string();
             let cut = s.trim_end_matches('\\');
@@ -1170,7 +1276,7 @@ pub fn crumbs(location: &Location) -> Vec<(String, Location)> {
     };
     let local = |p: &Path| -> Vec<(String, Location)> {
         let mut v: Vec<_> =
-            p.ancestors().map(|a| (label(a), Location::Local(a.to_path_buf()))).collect();
+            fs::ancestors(p).map(|a| (label(a), Location::Local(a.to_path_buf()))).collect();
         v.reverse();
         v
     };

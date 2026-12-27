@@ -1,19 +1,27 @@
 //! Small platform-specific file system helpers.
 
-use crate::ops::{Ctx, PumpError};
-use std::fs::{self, Metadata};
+use crate::ops::{self, Ctx, PumpError};
+use crate::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Both paths lead to the same existing file.
 pub fn same_file(a: &Path, b: &Path) -> bool {
+    if fs::is_remote(a) || fs::is_remote(b) {
+        let place = |p: &Path| {
+            let dir = fs::canonicalize(fs::parent(p).unwrap_or(p)).ok()?;
+            fs::symlink_metadata(p).ok().map(|_| (dir, p.file_name().map(|n| n.to_owned())))
+        };
+        // Files of different computers are never the same.
+        return fs::computer(a) == fs::computer(b) && (a == b && fs::symlink_metadata(a).is_ok() || place(a).is_some_and(|x| Some(x) == place(b)));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         // Compared without following links, so a link is not "the same" as its
         // target; hard links are.
-        match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+        match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
             (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
             _ => false,
         }
@@ -41,14 +49,18 @@ fn real_path(p: &Path) -> Option<PathBuf> {
 
 /// `path` (which may not exist yet) is `dir` itself or lies inside it.
 pub fn is_inside(path: &Path, dir: &Path) -> bool {
-    let Ok(dir) = dir.canonicalize() else { return false };
+    if fs::computer(path) != fs::computer(dir) {
+        return false;
+    }
+    let Ok(dir) = fs::canonicalize(dir) else { return false };
     let mut p = Some(path);
     // The nearest existing ancestor tells where the path really is.
     while let Some(cur) = p {
-        if let Ok(real) = cur.canonicalize() {
+        // Another computer may tell a path even if there is no such file.
+        if let Some(real) = fs::exists(cur).then(|| fs::canonicalize(cur).ok()).flatten() {
             return real.starts_with(&dir);
         }
-        p = cur.parent();
+        p = fs::parent(cur);
     }
     false
 }
@@ -84,7 +96,7 @@ pub fn remove_dir(path: &Path) -> io::Result<()> {
 /// depend on the directory, so nothing is done there.
 pub fn make_writable(path: &Path) {
     #[cfg(windows)]
-    if let Ok(m) = fs::symlink_metadata(path) {
+    if let Some(m) = Some(path).filter(|p| !fs::is_remote(p)).and_then(|p| std::fs::symlink_metadata(p).ok()) {
         let mut p = m.permissions();
         if p.readonly() {
             #[allow(clippy::permissions_set_readonly_false)]
@@ -96,25 +108,51 @@ pub fn make_writable(path: &Path) {
     let _ = path;
 }
 
-pub fn symlink(target: &Path, link: &Path, is_dir: bool) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        if is_dir {
-            std::os::windows::fs::symlink_dir(target, link)
-        } else {
-            std::os::windows::fs::symlink_file(target, link)
+/// Copies the contents, the time and, if both sides have them, the attributes.
+pub fn copy_data(ctx: &mut Ctx, src: &Path, to: &Path, meta: &Metadata) -> Result<(), PumpError> {
+    if let Some(m) = meta.local().filter(|_| !fs::is_remote(to)) {
+        return sys::copy_data(ctx, src, to, m);
+    }
+    let res = ops::copy_streams(ctx, src, to).and_then(|()| {
+        // The data is there, so a server that refuses the rest is no reason to fail.
+        let _ = copy_attributes(src, to, meta);
+        Ok(())
+    });
+    if res.is_err() {
+        let _ = fs::remove_file(to);
+    }
+    res
+}
+
+pub fn copy_attributes(src: &Path, to: &Path, meta: &Metadata) -> io::Result<()> {
+    if let Some(m) = meta.local().filter(|_| !fs::is_remote(to)) {
+        return sys::copy_attributes(src, to, m);
+    }
+    if let Some(mode) = meta.mode() {
+        if fs::is_remote(to) {
+            fs::set_mode(to, mode)?;
+        } else if cfg!(unix) {
+            sys::set_attrs(to, mode)?;
         }
     }
-    #[cfg(unix)]
-    {
-        let _ = is_dir;
-        std::os::unix::fs::symlink(target, link)
+    fs::set_modified(to, meta.modified()?)
+}
+
+pub fn set_attrs(path: &Path, attrs: u32) -> io::Result<()> {
+    if fs::is_remote(path) { fs::set_mode(path, attrs) } else { sys::set_attrs(path, attrs) }
+}
+
+pub fn free_space(dir: &Path) -> Option<u64> {
+    if fs::is_remote(dir) {
+        return fs::remote_space(dir).map(|s| s.0);
     }
+    sys::free_space(dir)
 }
 
 #[cfg(windows)]
 mod sys {
     use super::*;
+    use std::fs::Metadata;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{ERROR_REQUEST_ABORTED, HANDLE};
@@ -219,7 +257,8 @@ mod sys {
         if let Ok(t) = meta.modified() {
             filetime::set_file_mtime(to, t.into())?;
         }
-        set_attrs(to, crate::entry::raw_attrs(meta))
+        use std::os::windows::fs::MetadataExt;
+        set_attrs(to, meta.file_attributes())
     }
 
     pub fn free_space(dir: &Path) -> Option<u64> {
@@ -236,6 +275,7 @@ mod sys {
 #[cfg(unix)]
 mod sys {
     use super::*;
+    use std::fs::Metadata;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
 
@@ -245,27 +285,24 @@ mod sys {
         to: &Path,
         meta: &Metadata,
     ) -> Result<(), PumpError> {
-        match crate::ops::copy_streams(ctx, src, to) {
-            Ok(out) => {
-                if let Ok(t) = meta.modified() {
-                    let _ = out.set_modified(t);
-                }
-                let _ = out.set_permissions(meta.permissions());
+        match ops::copy_streams(ctx, src, to) {
+            Ok(()) => {
+                let _ = copy_attributes(src, to, meta);
                 Ok(())
             }
             Err(e) => {
-                let _ = fs::remove_file(to);
+                let _ = std::fs::remove_file(to);
                 Err(e)
             }
         }
     }
 
     pub fn set_attrs(path: &Path, mode: u32) -> io::Result<()> {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777))
     }
 
     pub fn copy_attributes(_: &Path, to: &Path, meta: &Metadata) -> io::Result<()> {
-        fs::set_permissions(to, meta.permissions())?;
+        std::fs::set_permissions(to, meta.permissions())?;
         filetime::set_file_mtime(to, meta.modified()?.into())
     }
 
@@ -280,8 +317,6 @@ mod sys {
     }
 }
 
-pub use sys::{copy_attributes, copy_data, free_space, set_attrs};
-
 /// Opens a file with the associated program.
 pub fn open_default(path: &Path) -> io::Result<()> {
     open::that_detached(path)
@@ -290,6 +325,20 @@ pub fn open_default(path: &Path) -> io::Result<()> {
 /// Opens a terminal window in the directory. With a command, runs it there and
 /// keeps the window open.
 pub fn open_terminal(dir: &Path, command: Option<&str>) -> io::Result<()> {
+    if let Some(args) = ssh_args(dir, command, true)? {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x10;
+            return Command::new("ssh").args(args).creation_flags(CREATE_NEW_CONSOLE).spawn().map(|_| ());
+        }
+        #[cfg(unix)]
+        {
+            let line: Vec<String> = args.iter().map(|a| quote_sh(a)).collect();
+            let home = dirs::home_dir().unwrap_or_else(|| "/".into());
+            return open_terminal(&home, Some(&format!("ssh {}", line.join(" "))));
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -352,7 +401,24 @@ fn terminal_dir(dir: &Path) -> PathBuf {
     if s.ends_with('\\') { dir.join(".") } else { dir.to_path_buf() }
 }
 
-#[cfg(target_os = "macos")]
+/// How `ssh` is called for a shell in a directory of another computer; `None`
+/// for the directories of this one. `stay` leaves the shell open.
+pub fn ssh_args(dir: &Path, command: Option<&str>, stay: bool) -> io::Result<Option<Vec<String>>> {
+    let Some(name) = fs::computer(dir) else { return Ok(None) };
+    let s = commander_ssh::server(&name).ok_or(commander_ssh::Problem::Unknown)?;
+    let mut args = vec!["-t".to_string(), "-p".into(), s.port.to_string()];
+    if s.login == commander_ssh::Login::Key {
+        args.extend(["-i".into(), s.key.display().to_string()]);
+    }
+    args.extend(["-l".into(), s.user, "--".into(), s.host]);
+    let there = fs::show(dir);
+    let there = quote_sh(there.strip_prefix(&format!("ssh://{name}")).unwrap_or("/"));
+    let run = command.map(|c| format!(" && {c}")).unwrap_or_default();
+    let shell = if stay { "; exec \"$SHELL\" -l" } else { "" };
+    args.push(format!("cd {there}{run}{shell}"));
+    Ok(Some(args))
+}
+
 fn quote_sh(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -416,6 +482,24 @@ mod tests {
             split_command(r#""C:\Program Files\n.exe" -n  x"#),
             [r"C:\Program Files\n.exe", "-n", "x"]
         );
+    }
+
+    #[test]
+    fn a_shell_on_another_computer() {
+        let server = commander_ssh::Server {
+            name: "shell-test".into(),
+            host: "example.test".into(),
+            user: "me".into(),
+            port: 2222,
+            ..Default::default()
+        };
+        commander_ssh::set_servers(&[server]);
+        let dir = fs::typed("ssh://shell-test/it's here").unwrap();
+        let args = ssh_args(&dir, Some("ls -l"), true).unwrap().unwrap();
+        assert_eq!(args[..7], ["-t", "-p", "2222", "-l", "me", "--", "example.test"]);
+        assert_eq!(args[7], r#"cd '/it'\''s here' && ls -l; exec "$SHELL" -l"#);
+        assert!(ssh_args(Path::new("/x"), None, true).unwrap().is_none());
+        assert!(ssh_args(&fs::root_of("nobody"), None, true).is_err());
     }
 
     #[test]

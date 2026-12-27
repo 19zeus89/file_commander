@@ -18,6 +18,7 @@ ratatui = "0.30"
 unicode-width = "0.2"
 
 [dev-dependencies]
+commander-ssh = { workspace = true, features = ["test-server"] }
 tempfile = "3"
 
 [build-dependencies]

@@ -1,6 +1,7 @@
 //! Workbooks as plain tables: values with their formats and the widths of the
 //! columns. The sheets are read in the background one after another.
 
+use crate::csv::Csv;
 use crate::format;
 use crate::package::{of_kind, Package};
 use crate::xml::{reference, Node};
@@ -98,6 +99,8 @@ pub struct Sheet {
     /// Pictures, charts and the like: the upper row, the left column, the lower
     /// row and the right column.
     pub objects: Vec<[usize; 4]>,
+    /// The whole table if it is a text.
+    csv: Option<Csv>,
 }
 
 impl Sheet {
@@ -128,6 +131,9 @@ impl Sheet {
 
     /// The cells of a row from the left to the right.
     pub fn row(&self, number: usize) -> Vec<Shown> {
+        if let Some(csv) = &self.csv {
+            return csv.row(number);
+        }
         let Ok(i) = self.rows.binary_search_by_key(&(number as u32), |r| r.0) else { return Vec::new() };
         let to = self.rows.get(i + 1).map_or(self.cells.len(), |r| r.1 as usize);
         self.cells[self.rows[i].1 as usize..to].iter().map(|c| self.show(c)).collect()
@@ -175,10 +181,22 @@ impl Drop for Book {
 
 impl Book {
     pub fn open(path: &Path) -> Book {
+        Self::start(path, None)
+    }
+
+    /// A table that is a text in this encoding.
+    pub fn text(path: &Path, encoding: &str) -> Book {
+        Self::start(path, encoding_rs::Encoding::for_label(encoding.as_bytes()).or(Some(encoding_rs::UTF_8)))
+    }
+
+    fn start(path: &Path, encoding: Option<&'static encoding_rs::Encoding>) -> Book {
         let shared = Arc::new(Shared::default());
         let (own, path) = (shared.clone(), path.to_path_buf());
         std::thread::spawn(move || {
-            own.read(&path);
+            match encoding {
+                Some(e) => own.read_text(&path, e),
+                None => own.read(&path),
+            }
             own.done.store(true, Ordering::Release);
         });
         Book(shared)
@@ -209,6 +227,27 @@ enum Source {
 }
 
 impl Shared {
+    fn read_text(&self, path: &Path, encoding: &'static encoding_rs::Encoding) {
+        let info = Info { names: vec![String::new()], ..Default::default() };
+        let Ok(data) = std::fs::read(path) else {
+            let _ = self.opened.set(Err(Trouble::Unreadable));
+            return;
+        };
+        let text = match encoding.decode(&data).0 {
+            std::borrow::Cow::Owned(text) => text,
+            std::borrow::Cow::Borrowed(text) => text.to_string(),
+        };
+        drop(data);
+        let tabs = path.extension().is_some_and(|e| !e.eq_ignore_ascii_case("csv"));
+        let table = Csv::new(text, tabs, &|| self.stop.load(Ordering::Relaxed)).map(|csv| Sheet {
+            count: csv.rows(),
+            widths: csv.widths(),
+            csv: Some(csv),
+            ..Default::default()
+        });
+        let _ = self.opened.set(Ok((Arc::new(info), vec![OnceLock::from(table.ok_or(Trouble::Unsupported))])));
+    }
+
     fn read(&self, path: &Path) {
         let (info, mut source) = match open(path) {
             Ok((info, source)) => (Arc::new(info), source),

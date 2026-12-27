@@ -14,7 +14,8 @@ use commander_core::panel::{Load, Loaded, Panel, Tab};
 use commander_core::sort::SortKey;
 use commander_core::view::FileView;
 use commander_core::watch::Watcher;
-use commander_core::{archive, fsutil, i18n, tr, vfs, Entry, Location};
+use commander_core::ssh::{self, Given, Problem};
+use commander_core::{archive, fs, fsutil, i18n, tr, vfs, Entry, Location};
 use crossterm::event::{Event, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use std::collections::VecDeque;
 use std::io::{self, Write};
@@ -135,6 +136,12 @@ impl App {
             quit: false,
             single: false,
         };
+        ssh::set_servers(&app.cfg.servers);
+        let tx = app.sender.clone();
+        // The list of drives shows it.
+        ssh::listen(move |_, _| {
+            let _ = tx.send(Box::new(|_: &mut App| {}));
+        });
         app.refresh(0);
         app.refresh(1);
         app.load_drives();
@@ -159,7 +166,10 @@ impl App {
             return;
         }
         // The windowed version may have been used meanwhile.
-        self.cfg.gui = Config::load().gui;
+        let disk = Config::load();
+        self.cfg.gui = disk.gui;
+        // Computers are added only there.
+        self.cfg.servers = disk.servers;
         self.cfg.tui.left = self.panels[0].save();
         self.cfg.tui.right = self.panels[1].save();
         self.cfg.tui.view_left = Some(self.panels[0].view);
@@ -671,7 +681,7 @@ impl App {
             let Location::Archive { file, .. } = &target else { return };
             let file = file.clone();
             return Dialog::new(tr("Password required"))
-                .message(file.display().to_string())
+                .message(fs::show(&file))
                 .password(&tr("Password"))
                 .buttons(&["OK", "Cancel"])
                 .accept(self, move |app, r| {
@@ -679,15 +689,83 @@ impl App {
                     app.go(side, target, None);
                 });
         }
+        let dir = target.work_dir();
+        let same = self.tab(side).location == target;
+        if let (Some(name), Some(problem)) = (fs::computer(&dir), ssh::problem(&e).cloned()) {
+            // Only somebody who wants to go there is asked for a password.
+            return match same && self.tab(side).is_loaded() {
+                true => self.error(format!("{name}\n{}", fs::explain(&problem))),
+                false => self.not_connected(side, name, Some(target), Given::default(), problem),
+            };
+        }
+        if fs::is_remote(&dir) {
+            // Nobody has looked whether it exists; it may be a file.
+            self.io_error(&dir, &e);
+            if let Some((up, name)) = target.parent() {
+                self.go(side, up, Some(name));
+            }
+            return;
+        }
         let t = self.tab(side);
         if t.location == target || !t.is_loaded() {
             // The directory has disappeared: the nearest one that exists.
-            let near = vfs::locate(&target.work_dir());
+            let near = vfs::locate(&dir);
             if near != target {
                 return self.go(side, near, None);
             }
         }
         self.io_error(Path::new(&target.display()), &e);
+    }
+
+    /// Goes to a drive of another computer; connects if that is needed.
+    pub fn visit(&mut self, side: usize, name: String, to: Option<Location>, given: Given) {
+        let tx = self.sender.clone();
+        std::thread::spawn(move || {
+            let res = ssh::connect(&name, &given).map_err(io::Error::from).and_then(|()| match to.clone() {
+                Some(to) => Ok(to),
+                None => fs::start_dir(&name).map(Location::Local),
+            });
+            let _ = tx.send(Box::new(move |app: &mut App| match res {
+                Ok(to) => app.go(side, to, None),
+                Err(e) => match ssh::problem(&e).cloned() {
+                    Some(p) => app.not_connected(side, name, to, given, p),
+                    None => app.io_error(&fs::root_of(&name), &e),
+                },
+            }));
+        });
+    }
+
+    fn not_connected(&mut self, side: usize, name: String, to: Option<Location>, mut given: Given, p: Problem) {
+        let whose = ssh::server(&name).map(|s| format!("{name}  ({})", s.address())).unwrap_or(name.clone());
+        match p {
+            Problem::NeedSecret { passphrase, wrong } => {
+                let title = if passphrase { "The key has a passphrase" } else { "Password required" };
+                let wrong = if wrong { format!("\n{}", tr("It was wrong, try again")) } else { String::new() };
+                Dialog::new(tr(title))
+                    .message(whose + &wrong)
+                    .password(&tr(if passphrase { "Passphrase" } else { "Password" }))
+                    .buttons(&["Connect", "Cancel"])
+                    .accept(self, move |app, r| {
+                        given.secret = Some(r.text(0));
+                        app.visit(side, name, to, given);
+                    });
+            }
+            Problem::NewKey { kind, fingerprint } => {
+                let text = tr("This computer is not known yet. Make sure that this is the fingerprint of its key:");
+                Dialog::new(tr("Connect to a new computer?"))
+                    .message(format!("{whose}\n\n{text}\n\n{kind}\n{fingerprint}"))
+                    .buttons(&["Trust and connect", "Cancel"])
+                    .accept(self, move |app, _| {
+                        given.trust = Some(fingerprint);
+                        app.visit(side, name, to, given);
+                    });
+            }
+            Problem::ChangedKey { fingerprint, line } => {
+                let text = tr("The key of the computer is not the one that is known. Another computer may be pretending to be it, so there is no connection. If the key has really been changed, remove the old one from the file ~/.ssh/known_hosts.");
+                self.error(format!("{whose}\n\n{text}\n\n{fingerprint}\n{}: {line}", tr("Line")));
+            }
+            p => self.error(format!("{whose}\n\n{}", fs::explain(&p))),
+        }
     }
 
     pub fn go(&mut self, side: usize, location: Location, focus: Option<String>) {
@@ -742,15 +820,39 @@ impl App {
                 self.go(side, Location::Archive { file: e.path, inner: String::new() }, None)
             }
             // Programs run here, documents open where the system opens them.
-            _ if e.is_executable() && !is_windowed(&e.path) => {
-                let line = quote(&e.path.display().to_string());
+            _ if !fs::is_remote(&e.path) && e.is_executable() && !is_windowed(&e.path) => {
+                let line = quote(&fs::show(&e.path));
                 self.shell = Some(Shell::Run(line));
             }
             _ => self.launch(&e.path),
         }
     }
 
+    /// Downloads a file of another computer to show it.
+    fn download(&mut self, path: &Path, then: impl FnOnce(&mut App, PathBuf) + 'static) {
+        let dest = match fsutil::temp_dir() {
+            Ok(d) => d,
+            Err(e) => return self.error(e.to_string()),
+        };
+        let copy = dest.join(fs::fitting_name(path.file_name().unwrap_or_default(), &dest));
+        let job = Job::Copy {
+            sources: vec![path.to_path_buf()],
+            dest,
+            rename: None,
+            exists: commander_core::ops::Exists::Overwrite,
+            moving: false,
+        };
+        self.run_op(Op::spawn(job), Some(Box::new(move |app, p| {
+            if !p.cancelled && copy.is_file() {
+                then(app, copy);
+            }
+        })));
+    }
+
     pub fn launch(&mut self, path: &Path) {
+        if fs::is_remote(path) {
+            return self.download(path, |app, p| app.launch(&p));
+        }
         if let Err(e) = fsutil::open_default(path) {
             self.io_error(path, &e);
         }
@@ -768,18 +870,21 @@ impl App {
         if exact {
             self.go(side, near, None);
         } else if path.is_file() {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            let name = path.file_name().map(fs::show_name);
             self.go(side, near, name);
         } else {
-            self.error(format!("{}\n{}", path.display(), tr("The path does not exist")));
+            self.error(format!("{}\n{}", fs::show(&path), tr("The path does not exist")));
         }
     }
 
     pub fn load_drives(&self) {
         let tx = self.sender.clone();
         std::thread::spawn(move || {
-            let list = commander_core::drives::list();
-            let _ = tx.send(Box::new(move |app: &mut App| app.drives = list));
+            let mut list = commander_core::drives::list();
+            let _ = tx.send(Box::new(move |app: &mut App| {
+                list.extend(app.cfg.servers.iter().map(commander_core::drives::remote));
+                app.drives = list;
+            }));
         });
     }
 
@@ -815,7 +920,7 @@ impl App {
         let mut out = io::stdout();
         if let Shell::Run(line) = shell {
             let dir = self.work_dir();
-            writeln!(out, "{}> {line}", dir.display())?;
+            writeln!(out, "{}> {line}", fs::show(&dir))?;
             out.flush()?;
             let status = run_in_shell(&line, &dir);
             match status {
@@ -977,12 +1082,15 @@ impl App {
     }
 
     pub fn io_error(&mut self, path: &Path, e: &io::Error) {
-        self.error(format!("{}\n{}", path.display(), commander_core::ops::describe(e)));
+        self.error(format!("{}\n{}", fs::show(&path), commander_core::ops::describe(e)));
     }
 
     // ------------------------------------------------------------ Viewer, editor
 
     pub fn view(&mut self, path: &Path) {
+        if fs::is_remote(path) {
+            return self.download(path, |app, p| app.view(&p));
+        }
         match FileView::open(path) {
             Ok(f) => self.pages.push(Page::View(Viewer::new(f))),
             Err(e) => self.io_error(path, &e),
@@ -1001,6 +1109,9 @@ impl App {
         let t = self.panels[self.active].tab();
         let e = t.current().filter(|e| !e.is_dir() && !t.location.is_archive())?;
         let (name, path) = (e.name.clone(), e.path.clone());
+        if fs::is_remote(&path) {
+            return Some((name, vec![tr("The file is on another computer; F3 downloads it")]));
+        }
         if self.quick_file.as_ref().is_none_or(|f| f.0 != path) {
             self.quick_file = Some((path.clone(), FileView::open(&path).ok()?));
         }
@@ -1037,6 +1148,9 @@ fn quote(s: &str) -> String {
 }
 
 fn run_in_shell(line: &str, dir: &Path) -> io::Result<std::process::ExitStatus> {
+    if let Some(args) = fsutil::ssh_args(dir, Some(line), false)? {
+        return std::process::Command::new("ssh").args(args).status();
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

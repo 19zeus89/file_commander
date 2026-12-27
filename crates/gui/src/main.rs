@@ -4,6 +4,7 @@
 mod app;
 mod article;
 mod commands;
+mod computers;
 mod dialogs;
 mod files;
 mod grid;
@@ -30,7 +31,8 @@ use std::path::PathBuf;
 fn main() -> Result<(), slint::PlatformError> {
     // commander [left folder] [right folder]
     let mut args = std::env::args_os().skip(1).map(PathBuf::from).map(|p| {
-        std::path::absolute(&p).unwrap_or(p)
+        let far = commander_core::fs::typed(&p.to_string_lossy());
+        far.unwrap_or_else(|| std::path::absolute(&p).unwrap_or(p))
     });
     let start = [args.next(), args.next()];
     let cfg = Config::load();

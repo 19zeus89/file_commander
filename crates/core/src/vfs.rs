@@ -1,5 +1,6 @@
 use crate::archive;
 use crate::entry::Entry;
+use crate::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,13 +35,13 @@ impl PartialEq for Location {
 impl Location {
     pub fn display(&self) -> String {
         match self {
-            Location::Local(p) => p.display().to_string(),
+            Location::Local(p) => fs::show(&p),
             Location::Archive { file, inner } => {
                 let sep = std::path::MAIN_SEPARATOR_STR;
                 if inner.is_empty() {
-                    format!("{}{sep}", file.display())
+                    format!("{}{sep}", fs::show(&file))
                 } else {
-                    format!("{}{sep}{}", file.display(), inner.replace('/', sep))
+                    format!("{}{sep}{}", fs::show(&file), inner.replace('/', sep))
                 }
             }
             Location::Results { title, .. } => title.clone(),
@@ -63,11 +64,11 @@ impl Location {
     pub fn parent(&self) -> Option<(Location, String)> {
         match self {
             Location::Local(p) => {
-                let parent = p.parent()?;
+                let parent = fs::parent(p)?;
                 Some((Location::Local(parent.to_path_buf()), file_label(p)))
             }
             Location::Archive { file, inner } if inner.is_empty() => {
-                let parent = file.parent()?;
+                let parent = fs::parent(file)?;
                 Some((Location::Local(parent.to_path_buf()), file_label(file)))
             }
             Location::Archive { file, inner } => {
@@ -106,8 +107,9 @@ impl Location {
 
 fn file_label(p: &Path) -> String {
     match p.file_name() {
-        Some(n) => n.to_string_lossy().into_owned(),
-        None => p.display().to_string(),
+        _ if fs::is_remote(p) && fs::parent(p).is_none() => fs::computer(p).unwrap_or_default(),
+        Some(n) => fs::show_name(n),
+        None => fs::show(p),
     }
 }
 
@@ -120,15 +122,14 @@ pub fn list(loc: &Location, flat: bool, cancel: &AtomicBool) -> io::Result<Vec<E
     match loc {
         Location::Local(dir) if flat => list_flat(dir, dir, false, &mut out, cancel)?,
         Location::Local(dir) => {
-            for item in std::fs::read_dir(dir)? {
+            for item in fs::read_dir(dir)? {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 let item = item?;
                 // A file may vanish between the listing and the stat.
                 if let Ok(meta) = item.metadata() {
-                    let name = item.file_name().to_string_lossy().into_owned();
-                    out.push(Entry::from_meta(name, item.path(), &meta));
+                    out.push(Entry::from_item(&item, &meta, None));
                 }
             }
         }
@@ -151,7 +152,7 @@ fn list_flat(
     out: &mut Vec<Entry>,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
-    let items = match std::fs::read_dir(dir) {
+    let items = match fs::read_dir(dir) {
         Ok(i) => i,
         // Only the starting directory must be readable.
         Err(e) if dir == root => return Err(e),
@@ -168,8 +169,8 @@ fn list_flat(
             let hidden = hidden || crate::entry::is_hidden(&path, &meta);
             list_flat(root, &path, hidden, out, cancel)?;
         } else {
-            let name = path.strip_prefix(root).unwrap_or(&path).display().to_string();
-            let mut e = Entry::from_meta(name, path, &meta);
+            let name = fs::show_name(path.strip_prefix(root).unwrap_or(&path).as_os_str());
+            let mut e = Entry::from_item(&item, &meta, Some(name));
             e.hidden |= hidden;
             out.push(e);
         }
@@ -180,11 +181,15 @@ fn list_flat(
 /// Turns what the user typed into an absolute path: expands `~`, environment
 /// variables, relative parts and bare drive letters.
 pub fn resolve_input(base: &Path, input: &str) -> PathBuf {
-    let text = expand_vars(input.trim().trim_matches('"'));
+    let text = input.trim().trim_matches('"');
+    if let Some(path) = fs::typed(text) {
+        return path;
+    }
+    let text = expand_vars(text);
     let text = if let Some(rest) = text.strip_prefix('~') {
         match dirs::home_dir() {
             Some(home) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
-                format!("{}{}", home.display(), rest)
+                format!("{}{}", fs::show(&home), rest)
             }
             _ => text,
         }
@@ -197,6 +202,9 @@ pub fn resolve_input(base: &Path, input: &str) -> PathBuf {
     } else {
         text
     };
+    if fs::is_remote(base) && !Path::new(&text).is_absolute() {
+        return fs::typed_in(base, &text).unwrap_or_default();
+    }
     normalize(&base.join(text))
 }
 
@@ -228,13 +236,19 @@ fn expand_vars(text: &str) -> String {
 
 /// Opens a directory or an archive by path, falling back to the nearest
 /// existing parent (the directory may have been deleted meanwhile).
+///
+/// The directories of other computers are not looked at: this has to be quick.
 pub fn locate(path: &Path) -> Location {
+    let remote = fs::is_remote(path);
+    if remote && !path.ancestors().any(archive::is_archive) {
+        return Location::Local(path.to_path_buf());
+    }
     let mut p = path;
     loop {
-        if p.is_dir() {
+        if !remote && p.is_dir() {
             return Location::Local(p.to_path_buf());
         }
-        if p.is_file() && archive::is_archive(p) {
+        if archive::is_archive(p) && (remote || p.is_file()) {
             let inner = path.strip_prefix(p).map(|r| {
                 r.components()
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -265,6 +279,13 @@ mod tests {
         assert_eq!(resolve_input(base, "~"), dirs::home_dir().unwrap());
         #[cfg(windows)]
         assert_eq!(resolve_input(base, "d:"), PathBuf::from("d:\\"));
+        // The same on another computer.
+        let far = resolve_input(base, "ssh://nas/home/me/../you");
+        assert_eq!(fs::show(&far), "ssh://nas/home/you");
+        assert_eq!(fs::show(&resolve_input(&far, "../../../x:y")), "ssh://nas/x:y");
+        assert_eq!(resolve_input(&far, "~"), dirs::home_dir().unwrap());
+        let here = base.join("file");
+        assert_eq!(resolve_input(&far, &here.display().to_string()), here);
     }
 
     #[test]
@@ -278,5 +299,11 @@ mod tests {
         let (out, focus) = root.parent().unwrap();
         assert_eq!(out, Location::Local(file.parent().unwrap().into()));
         assert_eq!(focus, "a.zip");
+        let far = Location::Local(fs::root_of("nas"));
+        assert_eq!((far.title(), far.display(), far.parent()), ("nas".into(), "ssh://nas/".into(), None));
+        // Without a connection.
+        let inside = fs::typed("ssh://nas/x/a.zip/d").unwrap();
+        let Location::Archive { file, inner } = locate(&inside) else { panic!() };
+        assert_eq!((fs::show(&file), inner), ("ssh://nas/x/a.zip".into(), "d".into()));
     }
 }

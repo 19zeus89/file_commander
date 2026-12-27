@@ -1,4 +1,4 @@
-use std::fs::Metadata;
+use crate::fs::{self, DirEntry, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -50,21 +50,31 @@ impl Entry {
     }
 
     pub fn from_path(path: &Path) -> std::io::Result<Self> {
-        let meta = std::fs::symlink_metadata(path)?;
+        let meta = fs::symlink_metadata(path)?;
         let name = match path.file_name() {
-            Some(n) => n.to_string_lossy().into_owned(),
-            None => path.display().to_string(),
+            Some(n) => fs::show_name(n),
+            None => fs::show(&path),
         };
         Ok(Self::from_meta(name, path.to_path_buf(), &meta))
     }
 
+    /// Something in a directory; another name may be shown for it.
+    pub fn from_item(item: &DirEntry, meta: &Metadata, name: Option<String>) -> Self {
+        let name = name.unwrap_or_else(|| fs::show_name(&item.file_name()));
+        Self::build(name, item.path(), meta, item.target())
+    }
+
     /// Builds a row from metadata that does *not* follow symlinks.
     pub fn from_meta(name: String, path: PathBuf, meta: &Metadata) -> Self {
+        Self::build(name, path, meta, None)
+    }
+
+    fn build(name: String, path: PathBuf, meta: &Metadata, target: Option<std::io::Result<Metadata>>) -> Self {
         let ty = meta.file_type();
         let mut size = meta.len();
         let mut modified = meta.modified().ok();
         let kind = if ty.is_symlink() {
-            match std::fs::metadata(&path) {
+            match target.unwrap_or_else(|| fs::metadata(&path)) {
                 Ok(target) => {
                     size = target.len();
                     modified = target.modified().ok().or(modified);
@@ -125,6 +135,9 @@ impl Entry {
         if self.is_dir() {
             return false;
         }
+        if self.attrs & fs::UNIX_MODE != 0 {
+            return self.attrs & 0o111 != 0;
+        }
         #[cfg(windows)]
         {
             matches!(
@@ -147,16 +160,24 @@ pub fn split_ext(name: &str) -> (&str, &str) {
     }
 }
 
-#[cfg(windows)]
+/// The attributes of Windows, or the mode of Unix. The mode of a file of another
+/// computer is marked with [`fs::UNIX_MODE`].
 pub fn raw_attrs(meta: &Metadata) -> u32 {
+    #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
-    meta.file_attributes()
-}
-
-#[cfg(unix)]
-pub fn raw_attrs(meta: &Metadata) -> u32 {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
-    meta.mode()
+    match meta {
+        #[cfg(windows)]
+        Metadata::Local(m) => m.file_attributes(),
+        #[cfg(unix)]
+        Metadata::Local(m) => m.mode(),
+        Metadata::Remote(_) => {
+            let ty = meta.file_type();
+            let kind = if ty.is_dir() { 0o040000 } else if ty.is_symlink() { 0o120000 } else { 0o100000 };
+            fs::UNIX_MODE | kind | meta.mode().unwrap_or(0)
+        }
+    }
 }
 
 /// A dot in front of the name hides a file everywhere, on Windows as well.
@@ -169,14 +190,14 @@ pub fn is_hidden(path: &Path, meta: &Metadata) -> bool {
 /// Explorer too, like the folder of the fonts.
 #[cfg(windows)]
 fn marked_hidden(meta: &Metadata) -> bool {
-    raw_attrs(meta) & 0x2 != 0
+    meta.local().is_some() && raw_attrs(meta) & 0x2 != 0
 }
 
 /// `UF_HIDDEN`, what the Finder does not show.
 #[cfg(target_os = "macos")]
 fn marked_hidden(meta: &Metadata) -> bool {
     use std::os::macos::fs::MetadataExt;
-    meta.st_flags() & 0x8000 != 0
+    meta.local().is_some_and(|m| m.st_flags() & 0x8000 != 0)
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]

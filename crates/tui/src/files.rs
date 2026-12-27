@@ -9,7 +9,8 @@ use commander_core::checksum::Algo;
 use commander_core::config::{Bookmark, SizeFormat, ViewMode};
 use commander_core::ops::{self, AttrChange, DeleteMode, Exists, Job, Op};
 use commander_core::sort::SortKey;
-use commander_core::{format, i18n, rename, tr, vfs, Entry, Location};
+use commander_core::drives::DriveKind;
+use commander_core::{format, fs, i18n, rename, ssh, tr, vfs, Entry, Location};
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 
 const EXISTS: [(&str, Exists); 5] = [
@@ -140,7 +141,7 @@ impl App {
             "Hotlist" => self.hotlist(0),
             "DirHistory" => {
                 let list = self.cfg.dir_history.clone();
-                self.pick(&tr("Directory history"), list, |p| p.display().to_string(), |app, p| {
+                self.pick(&tr("Directory history"), list, |p| fs::show(&p), |app, p| {
                     app.go(app.active, vfs::locate(&p), None)
                 });
             }
@@ -203,7 +204,7 @@ impl App {
                 }
             }
             "PathToLine" => {
-                let dir = self.work_dir().display().to_string();
+                let dir = fs::show(&self.work_dir());
                 self.add_to_line(&dir);
             }
 
@@ -349,7 +350,16 @@ impl App {
     pub fn drives_dialog(&mut self, side: usize) {
         let list = self.drives.clone();
         let label = |d: &commander_core::drives::Drive| match d.total {
-            0 => format!("{:<6} {}", d.label, d.path.display()),
+            _ if d.kind == DriveKind::Remote => {
+                let state = tr(match ssh::status(&d.label) {
+                    ssh::Status::Offline => "Not connected",
+                    ssh::Status::Connecting => "Connecting…",
+                    ssh::Status::Online => "Connected",
+                    ssh::Status::Lost => "No connection",
+                });
+                format!("{:<6} {:<20} {state}", d.label, d.volume)
+            }
+            0 => format!("{:<6} {}", d.label, fs::show(&d.path)),
             t => format!(
                 "{:<6} {:<20} {} / {}",
                 d.label,
@@ -363,6 +373,10 @@ impl App {
             // Return to the last directory used on the drive.
             let here = app.work_dir().starts_with(&d.path);
             let last = app.cfg.dir_history.iter().find(|p| p.starts_with(&d.path)).cloned();
+            if d.kind == DriveKind::Remote {
+                let to = if here { Some(app.tab(side).location.clone()) } else { last.map(Location::Local) };
+                return app.visit(side, d.label, to, Default::default());
+            }
             let to = last.filter(|_| !here).unwrap_or(d.path);
             app.go(side, Location::Local(to), None);
         });
@@ -380,7 +394,7 @@ impl App {
 
     fn hotlist(&mut self, at: usize) {
         let items: Vec<String> =
-            self.cfg.hotlist.iter().map(|b| format!("{}   {}", b.title, b.path.display())).collect();
+            self.cfg.hotlist.iter().map(|b| format!("{}   {}", b.title, fs::show(&b.path))).collect();
         let mut names = vec!["Open", "Remove", "Add the current folder", "Cancel"];
         if items.is_empty() {
             names.drain(..2);
@@ -405,10 +419,10 @@ impl App {
                     let title = app.tab(app.active).location.title();
                     Dialog::new(tr("Directory hotlist"))
                         .text(&tr("Name"), &title)
-                        .text(&tr("Folder"), &path.display().to_string())
+                        .text(&tr("Folder"), &fs::show(&path))
                         .buttons(&["Add", "Cancel"])
                         .accept(app, |app, r| {
-                            let mark = Bookmark { title: r.text(0), path: r.text(1).into() };
+                            let mark = Bookmark { title: r.text(0), path: vfs::resolve_input(Path::new(""), &r.text(1)) };
                             app.cfg.hotlist.push(mark);
                         });
                 }
@@ -438,7 +452,7 @@ impl App {
                 );
             }
             return Dialog::new(tr(if moving { "Move to the archive" } else { "Add to the archive" }))
-                .message(format!("{}\n→ {}", what(&targets), file.display()))
+                .message(format!("{}\n→ {}", what(&targets), fs::show(&file)))
                 .buttons(&["OK", "Cancel"])
                 .accept(self, move |app, _| {
                     app.start_job(Job::Pack {
@@ -453,9 +467,9 @@ impl App {
         if moving && !self.outside_archives() {
             return;
         }
-        let mut text = to.work_dir().display().to_string();
+        let mut text = fs::show(&to.work_dir());
         if !text.ends_with(['/', '\\']) {
-            text.push(MAIN_SEPARATOR);
+            text.push(if fs::is_remote(&to.work_dir()) { '/' } else { MAIN_SEPARATOR });
         }
         if same && targets.len() == 1 {
             text += &targets[0].name;
@@ -477,7 +491,7 @@ impl App {
                         file,
                         base,
                         picks: inner(&targets),
-                        dest: rename.map_or(dest.clone(), |n| dest.join(n)),
+                        dest: rename.map_or(dest.clone(), |n| fs::child(&dest, &n)),
                         exists,
                     },
                     _ => Job::Copy { sources: paths(&targets), dest, rename, exists, moving },
@@ -499,7 +513,7 @@ impl App {
                 if name.is_empty() || name == e.name {
                     return;
                 }
-                let to = e.path.parent().unwrap_or(Path::new("")).join(&name);
+                let to = fs::child(fs::parent(&e.path).unwrap_or(Path::new("")), &name);
                 match rename::rename_new(&e.path, &to) {
                     Ok(()) => {
                         app.refresh_on(side, name);
@@ -524,14 +538,14 @@ impl App {
                     return;
                 }
                 let path = vfs::resolve_input(&base, &r.text(0));
-                if std::fs::symlink_metadata(&path).is_ok() {
+                if fs::symlink_metadata(&path).is_ok() {
                     let text = tr("A file or folder with this name already exists");
-                    return app.error(format!("{}\n{text}", path.display()));
+                    return app.error(format!("{}\n{text}", fs::show(&path)));
                 }
-                match std::fs::create_dir_all(&path) {
+                match fs::create_dir_all(&path) {
                     Ok(()) => {
                         let first = path.strip_prefix(&base).ok().and_then(|p| p.iter().next());
-                        match first.map(|n| n.to_string_lossy().into_owned()) {
+                        match first.map(fs::show_name) {
                             Some(name) => app.refresh_on(side, name),
                             None => app.refresh(side),
                         }
@@ -555,7 +569,7 @@ impl App {
                     return;
                 }
                 let path = vfs::resolve_input(&base, &r.text(0));
-                if path.exists() {
+                if fs::exists(&path) {
                     return app.edit(&path);
                 }
                 // The file appears when it is saved.
@@ -588,9 +602,11 @@ impl App {
             }
             _ => {
                 let set = &self.cfg.settings;
+                // Another computer has no recycle bin that we could use.
+                let far = targets.iter().any(|e| fs::is_remote(&e.path));
                 let (mode, title) = if wipe {
                     (DeleteMode::Wipe, "Overwrite and delete permanently?")
-                } else if set.delete_to_trash != other {
+                } else if set.delete_to_trash != other && !far {
                     (DeleteMode::Trash, "Move to the recycle bin?")
                 } else {
                     (DeleteMode::Permanent, "Delete permanently?")
@@ -631,12 +647,13 @@ impl App {
         };
         let name = if name.is_empty() { "archive".to_string() } else { name };
         let base = self.work_dir();
-        let target = self.tab(1 - self.active).location.work_dir().join(name);
+        let target = self.tab(1 - self.active).location.work_dir();
+        let target = fs::child(&target, &name);
         let formats = PACK_FORMATS.iter().map(|s| s.to_string()).collect();
         let levels = ["Store", "Fast", "Normal", "Best"].map(tr).to_vec();
         Dialog::new(tr("Pack files"))
             .message(what(&targets))
-            .text(&tr("Archive (the extension is added)"), &target.display().to_string())
+            .text(&tr("Archive (the extension is added)"), &fs::show(&target))
             .choice(&tr("Format"), formats, 0)
             .choice(&tr("Compression"), levels, 2)
             .password(&tr("Password (zip and 7z)"))
@@ -676,23 +693,23 @@ impl App {
         let dest = self.tab(1 - self.active).location.work_dir();
         let many = files.len() > 1;
         let message = match &files[..] {
-            [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            [one] => fs::show_name(one.file_name().unwrap_or_default()),
             _ => format!("{}: {}", tr("Archives"), files.len()),
         };
         Dialog::new(tr("Extract files"))
             .message(message)
-            .text(&tr("To"), &dest.display().to_string())
+            .text(&tr("To"), &fs::show(&dest))
             .choice(&tr("If the file exists"), exists_options(), 0)
             .check(&tr("Each archive to its own folder"), many)
             .buttons(&["Extract", "Cancel"])
             .accept(self, move |app, r| {
                 let dest = vfs::resolve_input(&base, &r.text(0));
                 for file in files {
-                    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let name = fs::show_name(file.file_name().unwrap_or_default());
                     let stem = commander_core::entry::split_ext(&name).0;
                     let stem = stem.strip_suffix(".tar").unwrap_or(stem);
                     let job = Job::Extract {
-                        dest: if r.checked(2) { dest.join(stem) } else { dest.clone() },
+                        dest: if r.checked(2) { fs::child(&dest, stem) } else { dest.clone() },
                         file,
                         base: String::new(),
                         picks: Vec::new(),
@@ -739,7 +756,7 @@ impl App {
         let base = self.work_dir();
         Dialog::new(tr("Split a file"))
             .message(format!("{}  ({})", e.name, format::human(e.size)))
-            .text(&tr("To"), &dest.display().to_string())
+            .text(&tr("To"), &fs::show(&dest))
             .text(&tr("Size of a part, MB"), "100")
             .buttons(&["Split", "Cancel"])
             .accept(self, move |app, r| {
@@ -764,10 +781,11 @@ impl App {
             return;
         }
         let base = self.work_dir();
-        let target = self.tab(1 - self.active).location.work_dir().join(e.stem());
+        let target = self.tab(1 - self.active).location.work_dir();
+        let target = fs::child(&target, e.stem());
         Dialog::new(tr("Combine files"))
             .message(e.name.clone())
-            .text(&tr("To"), &target.display().to_string())
+            .text(&tr("To"), &fs::show(&target))
             .buttons(&["Combine", "Cancel"])
             .accept(self, move |app, r| {
                 let target = vfs::resolve_input(&base, &r.text(0));
@@ -812,22 +830,22 @@ impl App {
         let targets = self.targets();
         let Some(first) = targets.first().cloned() else { return };
         let mut info = vec![if targets.len() == 1 {
-            first.path.display().to_string()
+            fs::show(&first.path)
         } else {
             what(&targets)
         }];
         if targets.len() == 1 && !first.is_dir() {
             info.push(format!("{}: {} {}", tr("Size"), format::grouped(first.size), tr("bytes")));
         }
-        if let Ok(to) = std::fs::read_link(&first.path) {
-            info.push(format!("→ {}", to.display()));
+        if let Ok(to) = fs::read_link(&first.path) {
+            info.push(format!("→ {}", fs::show(&to)));
         }
         let d = Dialog::new(tr("Properties")).message(info.join("\n"));
         if self.tab(self.active).location.is_archive() {
             return d.buttons(&["OK"]).show(self, |_, _| {});
         }
         let date = format::date_seconds(first.modified);
-        let bits = attribute_bits();
+        let bits = attribute_bits(!cfg!(windows) || fs::is_remote(&first.path));
         let has_dirs = targets.iter().any(|e| e.is_dir());
         let mut d = d.text(&tr("Modified"), &date);
         for (label, bit) in bits {
@@ -892,13 +910,10 @@ impl App {
     }
 }
 
-#[cfg(windows)]
-fn attribute_bits() -> &'static [(&'static str, u32)] {
-    &[("Read-only", 0x1), ("Hidden", 0x2), ("System", 0x4), ("Archive attribute", 0x20)]
-}
-
-#[cfg(not(windows))]
-fn attribute_bits() -> &'static [(&'static str, u32)] {
+fn attribute_bits(unix: bool) -> &'static [(&'static str, u32)] {
+    if !unix {
+        return &[("Read-only", 0x1), ("Hidden", 0x2), ("System", 0x4), ("Archive attribute", 0x20)];
+    }
     &[
         ("Owner: read", 0o400),
         ("Owner: write", 0o200),

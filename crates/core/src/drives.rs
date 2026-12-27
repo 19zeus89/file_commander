@@ -6,6 +6,8 @@ pub enum DriveKind {
     Fixed,
     Removable,
     Home,
+    /// Another computer, see [`crate::fs`].
+    Remote,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -17,6 +19,18 @@ pub struct Drive {
     pub total: u64,
     pub free: u64,
     pub kind: DriveKind,
+}
+
+/// The drive of another computer. Does not connect to it.
+pub fn remote(s: &commander_ssh::Server) -> Drive {
+    Drive {
+        path: crate::fs::root_of(&s.name),
+        label: s.name.clone(),
+        volume: s.address(),
+        total: 0,
+        free: 0,
+        kind: DriveKind::Remote,
+    }
 }
 
 /// May take a while when a network drive does not respond, so call it in the

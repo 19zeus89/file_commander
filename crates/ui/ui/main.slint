@@ -7,6 +7,25 @@ import { ContentDialog, DialogState, Field } from "dialog.slint";
 import { Probe, ViewMenu, ViewPane } from "viewer.slint";
 import { Flyout, FlyoutState, MenuItemInfo } from "flyout.slint";
 
+export struct SystemMenuItem {
+    // "\u{E001}⸺" is a separator.
+    title: string,
+    command: string,
+    checkable: bool,
+    checked: bool,
+}
+
+export struct SystemMenuInfo {
+    title: string,
+    items: [SystemMenuItem],
+}
+
+// The menu at the top of the screen of macOS, see app-macos.slint.
+export global SystemMenu {
+    in property <[SystemMenuInfo]> menus;
+    callback command(string);
+}
+
 export struct OpInfo {
     title: string,
     percent: float,
@@ -150,6 +169,9 @@ export component MainWindow inherits Window {
     in property <int> left-cursor;
     in property <int> right-cursor;
 
+    // The menu is not in the window but where the system has it.
+    out property <bool> system-menu: false;
+    // MENU BAR: here build.rs puts the menu of macOS.
     in property <[string]> menus;
     in-out property <int> open-menu: -1;
     in property <FlyoutState> flyout;
@@ -226,12 +248,14 @@ export component MainWindow inherits Window {
         VerticalLayout {
             // Menu bar and command bar
             menu-row := HorizontalLayout {
-                height: 40px;
+                // The menu of the system has the settings too.
+                visible: !root.system-menu;
+                height: root.system-menu ? 6px : 40px;
                 padding: 4px;
                 padding-left: 6px;
                 padding-right: 6px;
                 spacing: 2px;
-                for m[i] in root.menus: MenuBarButton {
+                for m[i] in root.system-menu ? [] : root.menus: MenuBarButton {
                     text: m;
                     open: root.open-menu == i;
                     clicked => {

@@ -10,6 +10,8 @@ use std::sync::Once;
 pub enum Office {
     Pages(Kind),
     Table,
+    /// A table that is a text.
+    Text,
     /// A known format that cannot be shown.
     Old,
 }
@@ -19,6 +21,7 @@ pub fn office(path: &Path) -> Option<Office> {
         "docx" | "docm" | "dotx" | "dotm" => Office::Pages(Kind::Word),
         "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => Office::Pages(Kind::Slides),
         "xlsx" | "xlsm" | "xltx" | "xltm" | "xlsb" | "xls" | "xlt" | "ods" => Office::Table,
+        "csv" | "tsv" | "tab" => Office::Text,
         "doc" | "dot" | "ppt" | "pps" | "pot" => Office::Old,
         _ => return None,
     })
@@ -60,6 +63,7 @@ mod tests {
         assert_eq!(office(Path::new("a.DOCX")), Some(Office::Pages(Kind::Word)));
         assert_eq!(office(Path::new("a.pptx")), Some(Office::Pages(Kind::Slides)));
         assert_eq!(office(Path::new("a.xls")), Some(Office::Table));
+        assert_eq!(office(Path::new("a.csv")), Some(Office::Text));
         assert_eq!(office(Path::new("a.doc")), Some(Office::Old));
         assert_eq!((office(Path::new("a.txt")), office(Path::new("docx"))), (None, None));
     }

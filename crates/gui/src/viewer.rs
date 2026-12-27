@@ -1,6 +1,6 @@
 //! Windows of the viewer and the editor.
 
-use crate::app::{later, App, Child};
+use crate::app::{background, later, App, Child};
 use crate::article::Article;
 use crate::commands::key_name;
 use crate::grid::{Grid, Source};
@@ -15,7 +15,7 @@ use commander_core::json::{self, is_json, Json};
 use commander_core::lines::{search, Hit, Lines, Needle};
 use commander_core::markdown::{is_markdown, Doc, Target};
 use commander_core::view::{FileView, TextDoc, ENCODINGS};
-use commander_core::{clip, format, fsutil, tr};
+use commander_core::{clip, format, fs, fsutil, tr};
 use commander_pdf::{is_pdf, Document, Trouble};
 use commander_ui::{EditorWindow, MainWindow, PageBox, PagePicture, PageRun, View, ViewerWindow};
 use slint::platform::WindowEvent;
@@ -80,6 +80,18 @@ pub fn view(app: &Rc<App>, path: &Path) {
 }
 
 pub fn edit(app: &Rc<App>, path: &Path) {
+    // Changes of a downloaded copy would be lost.
+    let path = &*app.origin(path);
+    if fs::is_remote(path) {
+        // Another program could not save it to the other computer.
+        let from = path.to_path_buf();
+        let path = from.clone();
+        app.toast(tr("Downloading…"));
+        return background(move || TextDoc::load(&from, None), move |app, res| match res {
+            Ok(doc) => Editor::open(app, &path, doc),
+            Err(e) => app.io_error(&path, &e),
+        });
+    }
     let external = app.cfg.borrow().settings.editor.trim().to_string();
     if !external.is_empty() {
         if let Err(e) = fsutil::run_with_file(&external, path) {
@@ -330,7 +342,7 @@ impl Viewer {
             Ok(w) => w,
             Err(e) => return app.error(e.to_string()),
         };
-        let title = format!("{} — {}", file.path.display(), tr("View"));
+        let title = format!("{} — {}", fs::show(&app.origin(&file.path)), tr("View"));
         let v = Viewer::new(app, file, Host::Window(win.clone_strong()), &title);
         crate::dress!(app, win);
         let _ = win.show();
@@ -357,6 +369,8 @@ impl Viewer {
             (PAGES, true)
         } else if known == Some(Office::Table) {
             (TABLE, true)
+        } else if known == Some(Office::Text) && !file.binary && file.size <= commander_office::TEXT_LIMIT {
+            (TABLE, settings.csv)
         } else if commander_model::kind(&path).is_some() {
             (MODEL, true)
         } else if file.binary {
@@ -383,6 +397,7 @@ impl Viewer {
         ui.set_has_image(picture.is_some());
         ui.set_preview(preview);
         ui.set_formatted(formatted);
+        ui.set_plain_table(known == Some(Office::Text));
         ui.set_picture(picture.unwrap_or_default());
         ui.set_zoom(0.0);
         ui.set_over_link(false);
@@ -614,6 +629,10 @@ impl Viewer {
         match (self.ui().get_preview(), office(&self.path)) {
             (PAGES, Some(Office::Pages(kind))) => return Some(Preview::Pages(Pages::new(document(&self.path, kind)))),
             (PAGES, _) => return Some(Preview::Pages(Pages::new(Document::open(&self.path)))),
+            (TABLE, Some(Office::Text)) => {
+                let encoding = self.file.borrow().encoding();
+                return Some(Preview::Table(Table::text(&self.path, encoding)));
+            }
             (TABLE, _) => return Some(Preview::Table(Table::open(&self.path))),
             (MODEL, _) => {
                 let kind = commander_model::kind(&self.path)?;
@@ -701,7 +720,8 @@ impl Viewer {
         self.ui().set_edges(edges);
         self.ui().set_drawing(drawing);
         self.ui().set_flat(flat);
-        if (busy || moving) && !self.shots.running() {
+        let reading = self.table(|t| !t.is_ready() && t.trouble().is_none()) == Some(true);
+        if (busy || moving || reading) && !self.shots.running() {
             self.shots.restart();
         }
         let (names, current) = self.table(|t| (t.names().to_vec(), t.current())).unwrap_or_default();
@@ -845,6 +865,7 @@ impl Viewer {
         match preview {
             JSON => settings.json = on,
             MARKDOWN => settings.markdown = on,
+            TABLE if office(&self.path) == Some(Office::Text) => settings.csv = on,
             // Pages are always what a document is opened for.
             _ => {}
         }
@@ -1395,32 +1416,67 @@ impl Editor {
 
     fn title(&self) {
         let mark = if self.dirty.get() { "● " } else { "" };
-        self.win.set_caption(format!("{mark}{} — {}", self.path.display(), tr("Edit")).into());
+        self.win.set_caption(format!("{mark}{} — {}", fs::show(&self.path), tr("Edit")).into());
         let d = self.doc.borrow();
         let ends = if d.crlf { "CRLF" } else { "LF" };
         let bom = if d.bom { " BOM" } else { "" };
         self.win.set_status(format!("{}{bom}   {ends}", d.encoding).into());
     }
 
-    fn save(&self) -> bool {
-        let mut d = self.doc.borrow_mut();
-        d.text = self.tabs.get().hide(&self.win.get_text());
-        if d.lossy {
-            return false;
-        }
-        match d.save(&self.path) {
-            Ok(()) => {
-                self.dirty.set(false);
-                self.win.set_message(SharedString::new());
-                drop(d);
+    /// The same file in another encoding.
+    fn reread(&self, doc: std::io::Result<TextDoc>) {
+        match doc {
+            // Something has been typed since then.
+            Ok(_) if self.dirty.get() => {}
+            Ok(d) => {
+                self.tabs.set(Tabs::new(&d.text));
+                self.win.set_text(self.tabs.get().show(&d.text).into());
+                if !d.lossy {
+                    self.win.set_message(SharedString::new());
+                }
+                *self.doc.borrow_mut() = d;
                 self.title();
-                true
             }
-            Err(e) => {
-                self.win.set_message(commander_core::ops::describe(&e).into());
-                false
-            }
+            Err(e) => self.win.set_message(commander_core::ops::describe(&e).into()),
         }
+    }
+
+    /// `then` is called when the file has been saved.
+    fn save(self: &Rc<Self>, then: impl FnOnce() + 'static) {
+        let shown = self.win.get_text();
+        let doc = {
+            let mut d = self.doc.borrow_mut();
+            d.text = self.tabs.get().hide(&shown);
+            if d.lossy {
+                return;
+            }
+            d.clone()
+        };
+        let me = self.clone();
+        let saved = move |res: std::io::Result<()>| match res {
+            Ok(()) => {
+                // Somebody may have typed meanwhile.
+                me.dirty.set(me.win.get_text() != shown);
+                me.win.set_message(SharedString::new());
+                me.title();
+                if !me.dirty.get() {
+                    then();
+                }
+            }
+            Err(e) => me.win.set_message(commander_core::ops::describe(&e).into()),
+        };
+        if !fs::is_remote(&self.path) {
+            return saved(doc.save(&self.path));
+        }
+        self.win.set_message(tr("Saving…").into());
+        let (path, to) = (self.path.clone(), self.path.clone());
+        background(move || doc.save(&to), move |app, res| {
+            // The copies are old now, even if the time is the same.
+            app.fetched.borrow_mut().iter_mut().filter(|f| f.is_of(&path)).for_each(|f| f.outdate());
+            saved(res);
+            app.refresh(0);
+            app.refresh(1);
+        });
     }
 
     fn connect(self: &Rc<Self>, app: &Rc<App>) {
@@ -1449,7 +1505,7 @@ impl Editor {
         });
         let e = Rc::downgrade(self);
         self.win.on_save(move || {
-            e.upgrade().unwrap().save();
+            e.upgrade().unwrap().save(|| {});
         });
         let e = Rc::downgrade(self);
         self.win.on_set_encoding(move |i| {
@@ -1461,18 +1517,15 @@ impl Editor {
                 e.title();
                 return;
             }
-            match TextDoc::load(&e.path, Some(name)) {
-                Ok(d) => {
-                    e.tabs.set(Tabs::new(&d.text));
-                    e.win.set_text(e.tabs.get().show(&d.text).into());
-                    if !d.lossy {
-                        e.win.set_message(SharedString::new());
+            if fs::is_remote(&e.path) {
+                let (path, weak) = (e.path.clone(), Rc::downgrade(&e));
+                return background(move || TextDoc::load(&path, Some(name)), move |_, res| {
+                    if let Some(e) = weak.upgrade() {
+                        e.reread(res);
                     }
-                    *e.doc.borrow_mut() = d;
-                    e.title();
-                }
-                Err(err) => e.win.set_message(err.to_string().into()),
+                });
             }
+            e.reread(TextDoc::load(&e.path, Some(name)));
         });
         let e = Rc::downgrade(self);
         self.win.on_find(move |text| {
@@ -1517,8 +1570,11 @@ impl Editor {
         self.win.on_answer(move |i| {
             let (e, app) = (e.upgrade().unwrap(), a.upgrade().unwrap());
             e.win.set_asking(false);
-            if i == 1 || i == 0 && e.save() {
+            if i == 1 {
                 forget(&app, &e);
+            } else if i == 0 {
+                let me = e.clone();
+                e.save(move || forget(&app, &me));
             }
         });
     }

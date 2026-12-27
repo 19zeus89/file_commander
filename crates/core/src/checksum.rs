@@ -1,7 +1,7 @@
 use crate::ops::{describe, Cancelled, Ctx, PumpError};
 use crate::tr;
 use sha2::Digest;
-use std::fs::{self, File};
+use crate::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -134,7 +134,7 @@ pub fn create(
                 continue;
             }
         };
-        let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+        let rel = fs::show_name(path.strip_prefix(root).unwrap_or(&path).as_os_str());
         let rel = rel.replace('\\', "/");
         text += &match algo {
             Algo::Crc32 => format!("{rel} {hash}\n"),
@@ -187,12 +187,12 @@ pub fn verify(ctx: &mut Ctx, file: &Path) -> Result<(), Cancelled> {
     };
     let root = file.parent().unwrap_or(Path::new(""));
     let list = parse(&text, algo);
-    let size = |n: &str| fs::metadata(root.join(n)).map(|m| m.len()).unwrap_or(0);
+    let size = |n: &str| fs::metadata(fs::child(root, n)).map(|m| m.len()).unwrap_or(0);
     ctx.set_totals(list.len() as u64, list.iter().map(|(_, n)| size(n)).sum());
     let mut lines = Vec::new();
     let (mut good, mut bad) = (0, 0);
     for (expected, name) in list {
-        let path = root.join(&name);
+        let path = fs::child(root, &name);
         ctx.start_file(&path, Path::new(""), size(&name));
         let verdict = match hash_file(ctx, &path, algo) {
             Ok(h) if h.eq_ignore_ascii_case(&expected) => {

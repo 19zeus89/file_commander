@@ -12,12 +12,18 @@
 //! the middle button), `pull X Y X2 Y2` (the same with the right one),
 //! `wheel X Y DELTA`, `zoom X Y DELTA` (the wheel with Ctrl), `cmd Name`, `wait MS`,
 //! `size W H`, `shot FILE.bmp`, `quit`. They go to the window opened last.
+//!
+//! A wrong click must not reach real files: the program ends at once if a panel
+//! shows a folder outside of `COMMANDER_SCRIPT_ROOT` (without it, outside of the
+//! folder of the script). Other computers are allowed.
 
 use crate::app::App;
+use commander_core::fs;
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{LogicalPosition, SharedString, Timer, TimerMode};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -45,6 +51,10 @@ pub fn start(app: &Rc<App>) {
     let steps: VecDeque<String> =
         text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
     let steps = RefCell::new(steps);
+    let root = std::env::var_os("COMMANDER_SCRIPT_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(&file).parent().expect("a folder").to_path_buf());
+    let root = root.canonicalize().expect("the folder of the check");
     let until = RefCell::new(Instant::now() + Duration::from_millis(1500));
     let timer = Rc::new(Timer::default());
     let keep = timer.clone();
@@ -59,6 +69,17 @@ pub fn start(app: &Rc<App>) {
         if word == "wait" {
             *until.borrow_mut() = Instant::now() + Duration::from_millis(rest.parse().unwrap());
             return;
+        }
+        if !matches!(word, "shot" | "size" | "quit") {
+            for side in 0..2 {
+                let dir = app.location(side).work_dir();
+                let inside = fs::is_remote(&dir)
+                    || dir.canonicalize().is_ok_and(|d| d.starts_with(&root));
+                if !inside {
+                    println!("STOPPED before \"{line}\": {} is not for checks", dir.display());
+                    std::process::exit(3);
+                }
+            }
         }
         let start = Instant::now();
         step(&app, word, rest);

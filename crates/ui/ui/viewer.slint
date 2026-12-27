@@ -301,6 +301,8 @@ export global View {
     out property <bool> paged: root.preview == 3 && root.formatted && root.mode == 0;
     // How the pages fill the window: 0: by the width, 1: as a whole, 2: neither
     in property <int> fit;
+    // The table is a text, so its encoding may be wrong.
+    in property <bool> plain-table;
     out property <bool> tabular: root.preview == 4 && root.formatted && root.mode == 0;
     out property <bool> solid: root.preview == 5 && root.formatted && root.mode == 0;
     // The side a model is seen from, see the list below, and whether it has lines.
@@ -497,7 +499,7 @@ export component ViewPane inherits Rectangle {
                     current-index <=> View.side;
                     selected => { View.look(self.current-index); keys.focus(); }
                 }
-                if root.ready && View.mode != 2 && !View.paged && !View.tabular && !View.solid && root.roomy: ComboBox {
+                if root.ready && View.mode != 2 && !View.paged && (!View.tabular || View.plain-table) && !View.solid && root.roomy: ComboBox {
                     width: root.compact ? 130px : 160px;
                     model: View.encodings;
                     current-index <=> View.encoding;

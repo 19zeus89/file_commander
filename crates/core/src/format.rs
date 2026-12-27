@@ -68,16 +68,18 @@ pub fn duration(d: Duration) -> String {
     }
 }
 
-#[cfg(windows)]
+/// `rwxr-xr-x` for files of Unix, `r--s` for those of Windows.
 pub fn attrs(a: u32) -> String {
+    if !cfg!(windows) || a & crate::fs::UNIX_MODE != 0 {
+        return mode(a);
+    }
     [(0x1, 'r'), (0x20, 'a'), (0x2, 'h'), (0x4, 's')]
         .iter()
         .map(|(bit, c)| if a & bit != 0 { *c } else { '-' })
         .collect()
 }
 
-#[cfg(not(windows))]
-pub fn attrs(a: u32) -> String {
+fn mode(a: u32) -> String {
     let ty = match a & 0o170000 {
         0o040000 => 'd',
         0o120000 => 'l',

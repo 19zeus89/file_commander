@@ -6,9 +6,11 @@ use crate::dialogs::{Dialog, Menu, MenuItem};
 use commander_core::config::{Bookmark, ViewMode};
 use commander_core::keyboard::latin;
 use commander_core::sort::SortKey;
-use commander_core::{archive, clip, tr, Location};
-use slint::{ComponentHandle, SharedString};
-use std::path::PathBuf;
+use commander_core::drives::DriveKind;
+use commander_core::{archive, clip, fs, tr, Location};
+use commander_ui::{SystemMenu, SystemMenuInfo, SystemMenuItem};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 pub struct Command {
@@ -73,6 +75,7 @@ commands! {
     "DirHistory", "Directory history", "Alt+Down";
     "CmdHistory", "Command history", "Alt+F8", "Ctrl+Down";
     "RunTerm", "Terminal", "F9";
+    "ConnectComputer", "Connect a computer over SSH";
     "OpenInSystem", "Open the folder in the system file manager";
     "Exchange", "Swap panels", "Ctrl+U";
     "TargetEqualSource", "Show the same folder in the other panel", "Alt+Z";
@@ -141,7 +144,7 @@ pub const MENUS: &[(&str, &[&str])] = &[
     ("Commands", &[
         "Search", "QuickFilter", "QuickSearch", "MultiRename", "SyncDirs", "CompareContents", "-",
         "DirHotList", "DirHistory", "CmdHistory", "-", "CountDirContent", "RunTerm",
-        "OpenInSystem", "-", "Exchange", "TargetEqualSource",
+        "OpenInSystem", "ConnectComputer", "-", "Exchange", "TargetEqualSource",
     ]),
     ("Tabs", &[
         "NewTab", "OpenDirInNewTab", "CloseTab", "CloseOtherTabs", "LockTab", "-", "NextTab",
@@ -155,6 +158,16 @@ pub const MENUS: &[(&str, &[&str])] = &[
     ("Configuration", &["Options"]),
     ("Help", &["Help", "About"]),
 ];
+
+/// Those that have a mark in the menu.
+const CHECKABLE: &[&str] = &[
+    "ColumnsView", "BriefView", "SortByName", "SortByExt", "SortBySize", "SortByDate", "SortByAttr",
+    "ReverseOrder", "ShowSysFiles", "FlatView", "QuickView", "HorizontalFilePanels", "FullScreen",
+    "LockTab",
+];
+
+/// What Slint takes for a separator in a list of items.
+const SEPARATOR: &str = "\u{E001}⸺";
 
 /// "Ctrl+Shift+F5" and the like; `None` for modifiers alone.
 pub fn key_name(text: &str, ctrl: bool, alt: bool, shift: bool) -> Option<String> {
@@ -312,7 +325,7 @@ impl App {
         self.sync_cursor(side);
     }
 
-    fn copy_text(self: &Rc<Self>, text: &str) {
+    pub fn copy_text(self: &Rc<Self>, text: &str) {
         match clip::set_text(text) {
             Ok(()) => self.toast(tr("Copied")),
             Err(e) => self.error(e.to_string()),
@@ -495,6 +508,46 @@ impl App {
         items
     }
 
+    /// Shows the menu at the top of the screen (macOS) as it has to be now.
+    pub fn sync_system_menu(&self) {
+        if !self.win.get_system_menu() {
+            return;
+        }
+        let names = MENUS.iter().flat_map(|m| m.1);
+        let state = (tr("Files"), names.map(|n| self.is_checked(n)).collect::<Vec<_>>());
+        // Building it again is not free, and this is called for every step.
+        if self.system_menu.replace(state.clone()) == state {
+            return;
+        }
+        let menus = MENUS.iter().map(|(title, names)| {
+            let items = names.iter().map(|name| match find(name) {
+                Some(c) => SystemMenuItem {
+                    title: match c.keys.first() {
+                        Some(key) => format!("{}    {}", tr(c.title), mac_key(key)).into(),
+                        None => tr(c.title).into(),
+                    },
+                    command: c.name.into(),
+                    checkable: CHECKABLE.contains(&c.name),
+                    checked: self.is_checked(name),
+                },
+                None => SystemMenuItem { title: SEPARATOR.into(), ..Default::default() },
+            });
+            let items = ModelRc::new(VecModel::from(items.collect::<Vec<_>>()));
+            SystemMenuInfo { title: tr(title).into(), items }
+        });
+        let menus = ModelRc::new(VecModel::from(menus.collect::<Vec<_>>()));
+        self.win.global::<SystemMenu>().set_menus(menus);
+    }
+
+    /// The menu of the system can be used at any time, even over a dialog.
+    pub fn system_command(self: &Rc<Self>, name: &str) {
+        self.close_menu();
+        if self.dialog.borrow().is_none() {
+            self.command(name);
+            self.sync_system_menu();
+        }
+    }
+
     pub fn main_menu(self: &Rc<Self>, i: usize, x: f32, y: f32) {
         let items = self.menu_items(MENUS[i].1);
         self.show_menu(Menu { items, width: 340.0, ..Default::default() }, x, y, 0);
@@ -534,6 +587,7 @@ impl App {
                     app.go_drive(side, i);
                 })
                 .detail(match d.total {
+                    _ if d.kind == DriveKind::Remote => crate::computers::status_text(&d.label),
                     0 => String::new(),
                     t => format!(
                         "{} / {}",
@@ -542,8 +596,13 @@ impl App {
                     ),
                 })
                 .checked(i == current)
-            })
-            .collect();
+            });
+        let mut items: Vec<MenuItem> = items.collect();
+        items.push(MenuItem::separator());
+        items.push(MenuItem::new(tr("Connect a computer over SSH"), move |app| {
+            app.activate(side);
+            app.add_computer();
+        }));
         let (x, y) = self.menu_place(side);
         let menu = Menu { title: tr("Drives"), items, width: 320.0, letters: true, ..Default::default() };
         self.show_menu(menu, x, y, current);
@@ -571,10 +630,10 @@ impl App {
             let title = app.location(app.active.get()).title();
             Dialog::new(tr("Directory hotlist"))
                 .text(&tr("Name"), title)
-                .text(&tr("Folder"), path.display().to_string())
+                .text(&tr("Folder"), fs::show(&path))
                 .buttons(&["Add", "Cancel"])
                 .accept(app, |app, r| {
-                    let mark = Bookmark { title: r.text(0), path: r.text(1).into() };
+                    let mark = Bookmark { title: r.text(0), path: commander_core::vfs::resolve_input(Path::new(""), &r.text(1)) };
                     app.cfg.borrow_mut().hotlist.push(mark);
                 });
         }));
@@ -605,7 +664,7 @@ impl App {
             .take(30)
             .map(|p| {
                 let path = p.clone();
-                MenuItem::new(p.display().to_string(), move |app| {
+                MenuItem::new(fs::show(p), move |app| {
                     app.go(side, commander_core::vfs::locate(&path), None)
                 })
             })
@@ -729,7 +788,11 @@ impl App {
                     self.error(e.to_string());
                 }
             }
-            "OpenInSystem" => self.launch(&self.work_dir()),
+            "OpenInSystem" => match self.work_dir() {
+                d if fs::is_remote(&d) => self.toast(tr("The system cannot show a folder of another computer")),
+                d => self.launch(&d),
+            },
+            "ConnectComputer" => self.add_computer(),
             "Exchange" => {
                 self.panels.borrow_mut().swap(0, 1);
                 self.show_tab(0);
@@ -747,7 +810,7 @@ impl App {
             }
             "FocusCmdLine" => self.win.invoke_focus_command(),
             "AddPathToCmdLine" => {
-                let dir = self.work_dir().display().to_string();
+                let dir = fs::show(&self.work_dir());
                 self.append_to_command_line(&dir);
             }
             "AddFilenameToCmdLine" => {
@@ -770,7 +833,7 @@ impl App {
                             (Location::Archive { .. }, _) => {
                                 PathBuf::from(&base).join(&e.name).display().to_string()
                             }
-                            _ => e.path.display().to_string(),
+                            _ => fs::show(&e.path),
                         })
                         .collect()
                 });
@@ -783,7 +846,7 @@ impl App {
             "ChangeDirToParent" => self.go_parent(side),
             "ChangeDirToRoot" => {
                 let dir = self.work_dir();
-                if let Some(root) = dir.ancestors().last() {
+                if let Some(root) = fs::ancestors(&dir).last() {
                     self.go(side, Location::Local(root.to_path_buf()), None);
                 }
             }
@@ -905,13 +968,41 @@ impl App {
     }
 }
 
+/// The keys as macOS writes them. Command is there what Ctrl is elsewhere. They
+/// are only shown: as keys of the menu they would be taken from text fields.
+fn mac_key(key: &str) -> String {
+    let (mut rest, mut out) = (key, String::new());
+    for (name, sign) in [("Ctrl+", "⌘"), ("Alt+", "⌥"), ("Shift+", "⇧")] {
+        if let Some(r) = rest.strip_prefix(name).filter(|r| !r.is_empty()) {
+            out += sign;
+            rest = r;
+        }
+    }
+    out + match rest {
+        "Enter" => "↩",
+        "Del" => "⌦",
+        "Backspace" => "⌫",
+        "Tab" => "⇥",
+        "Esc" => "⎋",
+        "Up" => "↑",
+        "Down" => "↓",
+        "Left" => "←",
+        "Right" => "→",
+        "PgUp" => "⇞",
+        "PgDn" => "⇟",
+        "Home" => "↖",
+        "End" => "↘",
+        other => other,
+    }
+}
+
 fn digit(key: &str, prefix: &str) -> Option<usize> {
     let d = key.strip_prefix(prefix)?.parse::<usize>().ok().filter(|d| *d < 10)?;
     Some((d + 9) % 10)
 }
 
 pub fn short_path(p: &std::path::Path) -> String {
-    let s = p.display().to_string();
+    let s = fs::show(p);
     let n = s.chars().count();
     if n <= 40 {
         return s;
@@ -942,12 +1033,20 @@ mod tests {
     }
 
     #[test]
+    fn keys_of_macos() {
+        assert_eq!(mac_key("Ctrl+Shift+F5"), "⌘⇧F5");
+        assert_eq!(mac_key("Alt+Shift+Enter"), "⌥⇧↩");
+        assert_eq!((mac_key("+"), mac_key("Ctrl++"), mac_key("Ctrl+-")), ("+".into(), "⌘+".into(), "⌘-".into()));
+    }
+
+    #[test]
     fn tables_are_consistent() {
         let mut keys: Vec<_> = COMMANDS.iter().flat_map(|c| c.keys).collect();
         let all = keys.len();
         keys.sort();
         keys.dedup();
         assert_eq!(all, keys.len(), "one key for two commands");
+        assert!(CHECKABLE.iter().all(|n| find(n).is_some()));
         for (_, items) in MENUS {
             for name in items.iter().filter(|n| **n != "-") {
                 assert!(find(name).is_some(), "{name}");

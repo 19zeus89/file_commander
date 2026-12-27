@@ -3,7 +3,7 @@
 use crate::mask::MaskList;
 use crate::ops::SyncStep;
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use crate::fs::{self, File};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -156,7 +156,7 @@ fn collect(
             if subdirs {
                 collect(root, &rel, subdirs, masks, cancel, add)?;
             }
-        } else if masks.matches(&item.file_name().to_string_lossy()) {
+        } else if masks.matches(&fs::show_name(&item.file_name())) {
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             add(rel, Stat { size: meta.len(), modified });
         }

@@ -5,7 +5,7 @@ use crate::theme::*;
 use commander_core::config::ViewMode;
 use commander_core::ops::Phase;
 use commander_core::sort::SortKey;
-use commander_core::{archive, format, tr, Entry, Kind};
+use commander_core::{archive, format, fs, tr, Entry, Kind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -416,8 +416,8 @@ impl App {
             }
             let info = match (&self.search, tab.current()) {
                 (Some(text), _) if active => format!("{}: {text}", tr("Search")),
-                (_, Some(e)) if e.is_link() => match std::fs::read_link(&e.path) {
-                    Ok(to) => format!("{} → {}", e.name, to.display()),
+                (_, Some(e)) if e.is_link() && !fs::is_remote(&e.path) => match std::fs::read_link(&e.path) {
+                    Ok(to) => format!("{} → {}", e.name, fs::show(&to)),
                     Err(_) => e.name.clone(),
                 },
                 (_, Some(e)) if !e.is_parent() => {

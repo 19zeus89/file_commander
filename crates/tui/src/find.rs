@@ -5,7 +5,7 @@ use crate::dialog::Dialog;
 use crate::draw::{clip, key_bar, tail, width, Canvas};
 use crate::theme::*;
 use commander_core::search::{Params, Search};
-use commander_core::{tr, vfs, Location};
+use commander_core::{fs, tr, vfs, Location};
 use ratatui::layout::Rect;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +26,7 @@ pub struct Find {
 impl Find {
     pub fn ask(app: &mut App, dir: &Path) {
         Dialog::new(tr("Search for files"))
-            .text(&tr("Search in"), &dir.display().to_string())
+            .text(&tr("Search in"), &fs::show(&dir))
             .text(&tr("File masks"), "*")
             .text(&tr("Containing text"), "")
             .check(&tr("Subdirectories"), true)
@@ -36,9 +36,9 @@ impl Find {
             .buttons(&["Start", "Cancel"])
             .accept(app, |app, r| {
                 let root = vfs::resolve_input(&app.work_dir(), &r.text(0));
-                if !root.is_dir() {
+                if !fs::is_dir(&root) {
                     let text = tr("The path does not exist");
-                    return app.error(format!("{}\n{text}", root.display()));
+                    return app.error(format!("{}\n{text}", fs::show(&root)));
                 }
                 let params = Params {
                     roots: vec![root.clone()],
@@ -94,13 +94,13 @@ impl Find {
             "Home" => self.scroll(isize::MIN),
             "End" => self.scroll(isize::MAX),
             "F3" | "F4" => {
-                if let Some(p) = current.filter(|p| p.is_file()) {
+                if let Some(p) = current.filter(|p| fs::is_file(p)) {
                     if name == "F3" { app.view(&p) } else { app.edit(&p) }
                 }
             }
             "Enter" => {
                 if let Some(p) = current {
-                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+                    let name = p.file_name().map(fs::show_name);
                     let dir = p.parent().unwrap_or(&p).to_path_buf();
                     app.go(app.active, Location::Local(dir), name);
                     return false;
@@ -138,13 +138,13 @@ impl Find {
             self.top = self.at + 1 - self.rows;
         }
         c.fill(Rect { height: 1, ..a }, VIEW_BAR);
-        let title = format!("{}: {}  —  {}", tr("Search results"), self.masks, self.root.display());
+        let title = format!("{}: {}  —  {}", tr("Search results"), self.masks, fs::show(&self.root));
         c.text(1, 0, &clip(&title, a.width as usize - 2), VIEW_BAR);
         for (i, p) in self.found.iter().enumerate().skip(self.top).take(self.rows) {
             let y = 1 + (i - self.top) as u16;
             let style = if i == self.at { CURSOR } else { VIEW };
             c.fill(Rect { x: 0, y, width: a.width, height: 1 }, style);
-            c.text(1, y, &tail(&p.display().to_string(), a.width as usize - 2), style);
+            c.text(1, y, &tail(&fs::show(&p), a.width as usize - 2), style);
         }
         let y = a.height.saturating_sub(2);
         c.fill(Rect { x: 0, y, width: a.width, height: 1 }, COMMAND);

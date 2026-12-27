@@ -1,7 +1,7 @@
 //! Separate windows: search, multi-rename, synchronisation, comparison and
 //! settings.
 
-use crate::app::{later, theme_index, App, Child};
+use crate::app::{background, later, theme_index, App, Child};
 use crate::dialogs::Dialog;
 use crate::rows::NAME_LENGTHS;
 use crate::viewer::forget;
@@ -11,7 +11,7 @@ use commander_core::ops::Job;
 use commander_core::rename::{self, Case, Preview, Rules, Source};
 use commander_core::search::{Params, Search};
 use commander_core::view::TextDoc;
-use commander_core::{format, i18n, tr, vfs, Location};
+use commander_core::{format, fs, i18n, tr, vfs, Entry, Location};
 use commander_ui::{
     DiffLine, DiffWindow, KeyInfo, RenameForm, RenameRow, RenameWindow, SearchForm, SearchWindow,
     SettingsForm, SettingsWindow, SyncForm, SyncRow, SyncWindow,
@@ -99,7 +99,7 @@ window!(SearchTool, SearchWindow, |this| {
 pub fn open_search(app: &Rc<App>) {
     let win = new_window!(app, SearchWindow);
     win.set_form(SearchForm {
-        folder: app.work_dir().display().to_string().into(),
+        folder: fs::show(&app.work_dir()).into(),
         masks: "*".into(),
         subdirs: true,
         hidden: true,
@@ -133,20 +133,24 @@ pub fn open_search(app: &Rc<App>) {
     let (get, a, me) = (file(&t), Rc::downgrade(app), Rc::downgrade(&t));
     t.win.on_go(move |i| {
         let (Some(p), Some(app), Some(me)) = (get(i), a.upgrade(), me.upgrade()) else { return };
-        let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+        let name = p.file_name().map(fs::show_name);
         let dir = p.parent().unwrap_or(&p).to_path_buf();
         app.go(app.active.get(), Location::Local(dir), name);
         forget(&app, &me);
     });
     let (get, a) = (file(&t), Rc::downgrade(app));
     t.win.on_view(move |i| {
-        if let (Some(p), Some(app)) = (get(i).filter(|p| p.is_file()), a.upgrade()) {
-            crate::viewer::view(&app, &p);
+        if let (Some(p), Some(_)) = (get(i), a.upgrade()) {
+            background(move || Entry::from_path(&p).ok(), |app, e| {
+                if let Some(e) = e.filter(|e| !e.is_dir()) {
+                    app.with_file(&e, |app, path| crate::viewer::view(app, &path));
+                }
+            });
         }
     });
     let (get, a) = (file(&t), Rc::downgrade(app));
     t.win.on_edit(move |i| {
-        if let (Some(p), Some(app)) = (get(i).filter(|p| p.is_file()), a.upgrade()) {
+        if let (Some(p), Some(app)) = (get(i).filter(|p| fs::is_remote(p) || p.is_file()), a.upgrade()) {
             crate::viewer::edit(&app, &p);
         }
     });
@@ -177,8 +181,8 @@ impl SearchTool {
             .filter(|s| !s.trim().is_empty())
             .map(|s| vfs::resolve_input(Path::new(""), s))
             .collect();
-        if let Some(bad) = roots.iter().find(|r| !r.is_dir()) {
-            let text = format!("{}: {}", tr("The path does not exist"), bad.display());
+        if let Some(bad) = roots.iter().find(|r| !fs::is_remote(r) && !r.is_dir()) {
+            let text = format!("{}: {}", tr("The path does not exist"), fs::show(bad));
             return self.win.set_status(text.into());
         }
         *self.root.borrow_mut() = roots.first().cloned().unwrap_or_default();
@@ -220,7 +224,7 @@ impl SearchTool {
         let known = self.found.borrow().len();
         let Some(s) = self.search.borrow().as_ref().map(|s| s.poll(known)) else { return };
         for p in &s.found {
-            self.rows.push(p.display().to_string().into());
+            self.rows.push(fs::show(p).into());
         }
         self.found.borrow_mut().extend(s.found);
         let count = self.found.borrow().len();
@@ -290,19 +294,18 @@ pub fn open_rename(app: &Rc<App>) {
         me.win.set_form(default_rules());
         me.preview();
     });
-    let (me, a) = (Rc::downgrade(&t), Rc::downgrade(app));
+    let me = Rc::downgrade(&t);
     t.win.on_run(move || {
-        let (me, app) = (me.upgrade().unwrap(), a.upgrade().unwrap());
+        let me = me.upgrade().unwrap();
         if !me.win.get_valid() {
             return;
         }
         let old: Vec<PathBuf> = me.files.borrow().iter().map(|f| f.path.clone()).collect();
-        let res = rename::apply(&me.files.borrow(), &me.previews.borrow());
-        me.renamed(&app, res.map(|new| (old, new)));
+        me.apply(me.previews.borrow().clone(), old);
     });
-    let (me, a) = (Rc::downgrade(&t), Rc::downgrade(app));
+    let me = Rc::downgrade(&t);
     t.win.on_undo(move || {
-        let (me, app) = (me.upgrade().unwrap(), a.upgrade().unwrap());
+        let me = me.upgrade().unwrap();
         let before = me.before.take();
         let back: Vec<Preview> = me
             .files
@@ -311,17 +314,26 @@ pub fn open_rename(app: &Rc<App>) {
             .zip(&before)
             .map(|(f, old)| Preview {
                 old: f.name(),
-                new: old.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                new: fs::show_name(old.file_name().unwrap_or_default()),
                 error: None,
             })
             .collect();
-        let res = rename::apply(&me.files.borrow(), &back);
-        me.renamed(&app, res.map(|new| (Vec::new(), new)));
+        me.apply(back, Vec::new());
     });
     t.show(app);
 }
 
 impl RenameTool {
+    /// `old` are the names for undoing.
+    fn apply(self: &Rc<Self>, new: Vec<Preview>, old: Vec<PathBuf>) {
+        // Nothing can be started twice.
+        self.win.set_valid(false);
+        let (me, files) = (self.clone(), self.files.borrow().clone());
+        background(move || rename::apply(&files, &new), move |app, res| {
+            me.renamed(app, res.map(|new| (old, new)));
+        });
+    }
+
     fn rules(&self) -> Result<Rules, String> {
         let f = self.win.get_form();
         let number = |s: &SharedString| {
@@ -387,7 +399,10 @@ impl RenameTool {
                 self.preview();
                 self.win.set_status(tr("Done").into());
             }
-            Err(e) => self.win.set_status(commander_core::ops::describe(&e).into()),
+            Err(e) => {
+                self.preview();
+                self.win.set_status(commander_core::ops::describe(&e).into());
+            }
         }
         app.refresh(0);
         app.refresh(1);
@@ -414,8 +429,8 @@ window!(SyncTool, SyncWindow, |this| {
 pub fn open_sync(app: &Rc<App>) {
     let win = new_window!(app, SyncWindow);
     win.set_form(SyncForm {
-        left: app.location(0).work_dir().display().to_string().into(),
-        right: app.location(1).work_dir().display().to_string().into(),
+        left: fs::show(&app.location(0).work_dir()).into(),
+        right: fs::show(&app.location(1).work_dir()).into(),
         subdirs: true,
         ..Default::default()
     });
@@ -479,7 +494,7 @@ fn describe(s: &Option<Stat>) -> SharedString {
 
 fn sync_row(i: &SyncItem) -> SyncRow {
     SyncRow {
-        name: i.rel.display().to_string().into(),
+        name: fs::show_name(i.rel.as_os_str()).into(),
         left: describe(&i.left),
         right: describe(&i.right),
         symbol: i.action.symbol().into(),
@@ -501,12 +516,13 @@ impl SyncTool {
         );
         self.win.set_ready(false);
         for d in [&dirs.0, &dirs.1] {
-            if !d.is_dir() {
-                let text = format!("{}: {}", tr("The path does not exist"), d.display());
+            if !fs::is_remote(d) && !d.is_dir() {
+                let text = format!("{}: {}", tr("The path does not exist"), fs::show(d));
                 return self.win.set_status(text.into());
             }
         }
-        if commander_core::fsutil::same_file(&dirs.0, &dirs.1) {
+        let far = fs::is_remote(&dirs.0) || fs::is_remote(&dirs.1);
+        if dirs.0 == dirs.1 || !far && commander_core::fsutil::same_file(&dirs.0, &dirs.1) {
             return self.win.set_status(tr("Both sides show the same folder").into());
         }
         *self.dirs.borrow_mut() = dirs.clone();
@@ -630,7 +646,7 @@ pub fn compare_files(app: &Rc<App>) {
             (Some(rows), _) => show_diff(app, &a, &b, rows),
             (_, Some(Ok(same))) => {
                 let text = tr(if same { "The files are identical" } else { "The files differ" });
-                let text = format!("{}\n{}\n\n{text}", a.display(), b.display());
+                let text = format!("{}\n{}\n\n{text}", fs::show(&a), fs::show(&b));
                 app.info(&tr("Compare by contents"), text);
             }
             (_, Some(Err(e))) => app.error(commander_core::ops::describe(&e)),
@@ -645,8 +661,8 @@ fn show_diff(app: &Rc<App>, a: &Path, b: &Path, rows: Vec<compare::DiffRow>) {
         .filter(|&i| rows[i].changed && (i == 0 || !rows[i - 1].changed))
         .collect();
     win.set_caption(tr("Compare by contents").into());
-    win.set_left_title(a.display().to_string().into());
-    win.set_right_title(b.display().to_string().into());
+    win.set_left_title(fs::show(a).into());
+    win.set_right_title(fs::show(b).into());
     win.set_status(if blocks.is_empty() {
         tr("The files are identical").into()
     } else {

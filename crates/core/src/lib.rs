@@ -9,6 +9,7 @@ pub mod config;
 pub mod drives;
 pub mod entry;
 pub mod format;
+pub mod fs;
 pub mod fsutil;
 pub mod highlight;
 pub mod i18n;
@@ -26,6 +27,7 @@ pub mod vfs;
 pub mod view;
 pub mod watch;
 
+pub use commander_ssh as ssh;
 pub use entry::{Entry, Kind};
 pub use i18n::tr;
 pub use vfs::Location;
