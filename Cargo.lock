@@ -1147,12 +1147,16 @@ version = "0.1.0"
 name = "commander-model"
 version = "0.1.0"
 dependencies = [
+ "chardetng",
+ "encoding_rs",
  "flate2",
+ "fontdb",
  "image",
  "quick-xml 0.41.0",
  "serde_json",
  "spade",
  "tempfile",
+ "ttf-parser",
  "zip",
 ]
 

@@ -1,5 +1,5 @@
-//! A three-dimensional model. Its pictures are drawn in the background; until a
-//! new one is ready, the old one stays.
+//! A three-dimensional model or a drawing. Its pictures are drawn in the
+//! background; until a new one is ready, the old one stays.
 
 use crate::page::{Bar, Content, Fonts, Marks, Pos, Scene, Sheet};
 use commander_core::lines::Lines;
@@ -14,6 +14,10 @@ use std::path::Path;
 const SIDES: [Side; 7] =
     [Side::Isometric, Side::Front, Side::Back, Side::Left, Side::Right, Side::Top, Side::Bottom];
 
+/// How far the arrows turn a model, in degrees, and how far they move a drawing.
+const ANGLE: f64 = 15.0;
+const WAY: f64 = 48.0;
+
 /// What the mouse does with a model while a button is held down.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Grip {
@@ -24,6 +28,8 @@ pub enum Grip {
 
 pub struct Solid {
     stage: Stage,
+    /// The file is for drawings.
+    drawing: bool,
     info: Option<Info>,
     trouble: Option<Trouble>,
     view: (f64, f64),
@@ -44,6 +50,7 @@ impl Solid {
     pub fn open(path: &Path, kind: commander_model::Kind) -> Solid {
         Solid {
             stage: Stage::open(path, kind),
+            drawing: kind == commander_model::Kind::Dxf,
             info: None,
             trouble: None,
             view: (0.0, 0.0),
@@ -62,8 +69,19 @@ impl Solid {
         (self.density, self.dark) = (density.clamp(0.5, 8.0), dark);
     }
 
-    pub fn trouble(&self) -> Option<Trouble> {
-        self.trouble
+    /// Why there is nothing to be seen.
+    pub fn trouble(&self) -> Option<String> {
+        self.trouble.map(|t| describe(t, self.drawing))
+    }
+
+    pub fn is_drawing(&self) -> bool {
+        self.drawing
+    }
+
+    /// A drawing on a sheet is only moved, there is nothing to be turned. Most of
+    /// them are such, so this is expected until it has been read.
+    pub fn is_flat(&self) -> bool {
+        self.info.map_or(self.drawing, |i| i.flat.is_some())
     }
 
     pub fn is_busy(&self) -> bool {
@@ -80,7 +98,10 @@ impl Solid {
     }
 
     pub fn toggle_edges(&mut self) {
-        self.edges = Some(!self.edges());
+        // A sheet consists only of its lines.
+        if !self.is_flat() {
+            self.edges = Some(!self.edges());
+        }
     }
 
     /// Takes what has become ready; tells whether there is anything new.
@@ -93,6 +114,9 @@ impl Solid {
                 Some(Ok(info)) => self.info = Some(info),
             }
             self.look(self.side);
+            if let Some(side) = self.info.and_then(|i| i.flat) {
+                self.look(SIDES.iter().position(|s| *s == side).unwrap_or(0));
+            }
             new = true;
         }
         if let Some((shot, pixels)) = self.stage.take() {
@@ -128,10 +152,26 @@ impl Solid {
         }
     }
 
-    pub fn turn(&mut self, x: f64, y: f64) {
+    fn turn(&mut self, x: f64, y: f64) {
         if let Some(camera) = &mut self.camera {
             camera.turn(x.to_radians(), y.to_radians());
             self.side = SIDES.len();
+        }
+    }
+
+    fn shift(&mut self, x: f64, y: f64) {
+        if let Some(camera) = &mut self.camera {
+            camera.shift(x, y);
+            self.whole = false;
+        }
+    }
+
+    /// An arrow was pressed. Models are turned; on a sheet one goes to the place
+    /// the arrow points to, as in a text.
+    pub fn step(&mut self, x: f64, y: f64) {
+        match self.is_flat() {
+            true => self.shift(-x * WAY, -y * WAY),
+            false => self.turn(x * ANGLE, y * ANGLE),
         }
     }
 
@@ -148,15 +188,10 @@ impl Solid {
     /// The mouse has been moved so far; `from` is where its button was pressed.
     pub fn drag(&mut self, grip: Grip, dx: f32, dy: f32, from: (f32, f32)) {
         match grip {
-            Grip::Turn => self.turn(dx as f64 * 0.45, dy as f64 * 0.45),
+            Grip::Turn if !self.is_flat() => self.turn(dx as f64 * 0.45, dy as f64 * 0.45),
             // Up means nearer.
             Grip::Zoom => self.enlarge((-dy as f64 * 0.008).exp(), Some(from)),
-            Grip::Move => {
-                if let Some(camera) = &mut self.camera {
-                    camera.shift(dx as f64, dy as f64);
-                    self.whole = false;
-                }
-            }
+            Grip::Turn | Grip::Move => self.shift(dx as f64, dy as f64),
         }
     }
 
@@ -166,15 +201,24 @@ impl Solid {
             return if self.trouble.is_none() { vec![tr("Opening…")] } else { Vec::new() };
         };
         let mut out = Vec::new();
-        if info.triangles > 0 {
+        if self.drawing {
+            out.push(format!("{} {}", tr("Objects:"), format::grouped(info.objects as u64)));
+        } else if info.triangles > 0 {
             out.push(format!("{} {}", tr("Triangles:"), format::grouped(info.triangles as u64)));
         }
         let k = info.unit.unwrap_or(1.0);
         let unit = if info.unit.is_some() { format!(" {}", tr("mm")) } else { String::new() };
         let [x, y, z] = [info.size.x, info.size.y, info.size.z].map(|v| short(v * k));
-        out.push(format!("{} {x} × {y} × {z}{unit}", tr("Dimensions:")));
+        let size = match info.flat {
+            None => format!("{x} × {y} × {z}"),
+            Some(Side::Top | Side::Bottom) => format!("{x} × {y}"),
+            Some(Side::Left | Side::Right) => format!("{y} × {z}"),
+            Some(_) => format!("{x} × {z}"),
+        };
+        out.push(format!("{} {size}{unit}", tr("Dimensions:")));
         if info.lost > 0 {
-            out.push(format!("{} {}", tr("Unrecognized faces:"), format::grouped(info.lost as u64)));
+            let what = if self.drawing { tr("Unrecognized objects:") } else { tr("Unrecognized faces:") };
+            out.push(format!("{what} {}", format::grouped(info.lost as u64)));
         }
         out
     }
@@ -190,8 +234,12 @@ fn short(v: f64) -> String {
     if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').into() } else { text }
 }
 
-pub fn describe(trouble: Trouble) -> String {
+fn describe(trouble: Trouble, drawing: bool) -> String {
     match trouble {
+        Trouble::Damaged if drawing => tr("The drawing is damaged or has another format"),
+        Trouble::TooLarge if drawing => tr("The drawing is too large to be shown"),
+        Trouble::Unreadable if drawing => tr("The drawing cannot be read"),
+        Trouble::Empty if drawing => tr("There is nothing in the drawing that could be shown"),
         Trouble::Damaged => tr("The model is damaged or has another format"),
         Trouble::TooLarge => tr("The model is too large to be shown"),
         Trouble::Unreadable => tr("The model cannot be read"),
@@ -300,7 +348,7 @@ mod tests {
         let scene = settle(&mut s);
         let sheet = &scene.details[0];
         assert_eq!((sheet.image.size().width, sheet.place), (600, (0.0, 0.0, 400.0, 300.0)));
-        assert_eq!((s.side(), s.edges(), s.trouble()), (0, false, None));
+        assert_eq!((s.side(), s.edges(), s.is_flat(), s.trouble()), (0, false, false, None));
         assert!(s.describe()[1].ends_with(" 9 × 9 × 9"), "{:?}", s.describe());
         let key = sheet.key;
         s.drag(Grip::Turn, 30.0, 10.0, (0.0, 0.0));
@@ -321,7 +369,28 @@ mod tests {
     #[test]
     fn what_is_no_model() {
         let s = open("a.obj", "just a text\n");
-        assert_eq!((s.trouble(), s.describe().len()), (Some(Trouble::Empty), 0));
+        assert_eq!((s.trouble, s.describe().len()), (Some(Trouble::Empty), 0));
+    }
+
+    #[test]
+    fn a_drawing_is_only_moved() {
+        let line = "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n90\n21\n50\n0\nOLE2FRAME\n8\n0\n";
+        let mut s = open("a.dxf", &format!("0\nSECTION\n2\nENTITIES\n{line}0\nENDSEC\n0\nEOF\n"));
+        assert!(s.is_drawing() && s.is_flat() && s.side() == 5);
+        let texts = s.describe();
+        assert!(texts.len() == 3 && texts[0].ends_with(" 1") && texts[1].ends_with(" 90 × 50") && texts[2].ends_with(" 1"), "{texts:?}");
+        // Both buttons move it, and an arrow goes to where it points.
+        let mut same = s.camera.unwrap();
+        s.drag(Grip::Turn, 10.0, 5.0, (0.0, 0.0));
+        same.shift(10.0, 5.0);
+        assert_eq!(s.camera, Some(same));
+        s.drag(Grip::Move, 38.0, -5.0, (0.0, 0.0));
+        s.step(1.0, 0.0);
+        same.shift(38.0, -5.0);
+        same.shift(-WAY, 0.0);
+        s.toggle_edges();
+        assert_eq!((s.camera, s.side(), s.edges()), (Some(same), 5, false));
+        assert!(open("b.dxf", "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n").trouble().is_some());
     }
 
     #[test]

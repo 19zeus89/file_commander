@@ -1443,3 +1443,27 @@ msgstr "Модели этой версии или с таким сжатием �
 
 msgid "Unrecognized faces:"
 msgstr "Нераспознанных граней:"
+
+msgid "Drawing"
+msgstr "Чертёж"
+
+msgid "Show the whole drawing"
+msgstr "Показать чертёж целиком"
+
+msgid "Objects:"
+msgstr "Объектов:"
+
+msgid "Unrecognized objects:"
+msgstr "Нераспознанных объектов:"
+
+msgid "The drawing is damaged or has another format"
+msgstr "Чертёж повреждён или имеет другой формат"
+
+msgid "The drawing is too large to be shown"
+msgstr "Чертёж слишком большой для просмотра"
+
+msgid "The drawing cannot be read"
+msgstr "Не удалось прочитать чертёж"
+
+msgid "There is nothing in the drawing that could be shown"
+msgstr "В чертеже нет ничего, что можно показать"

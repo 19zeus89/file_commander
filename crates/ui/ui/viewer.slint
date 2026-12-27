@@ -295,7 +295,7 @@ export global View {
     in property <int> mode;
     in property <bool> has-image;
     // What can be shown formatted (0: nothing, 1: Markdown, 2: JSON, 3: pages of
-    // a document, 4: a table, 5: a model) and whether it is.
+    // a document, 4: a table, 5: a model or a drawing) and whether it is.
     in property <int> preview;
     in property <bool> formatted;
     out property <bool> paged: root.preview == 3 && root.formatted && root.mode == 0;
@@ -306,6 +306,9 @@ export global View {
     // The side a model is seen from, see the list below, and whether it has lines.
     in-out property <int> side;
     in property <bool> edges;
+    // A drawing has other names, and one on a sheet has only one side.
+    in property <bool> drawing;
+    in property <bool> flat;
     // The sheets of a workbook.
     in property <[string]> tabs;
     in property <int> tab;
@@ -465,13 +468,13 @@ export component ViewPane inherits Rectangle {
                     icon: Icons.eye;
                     checked: View.mode == 0 && View.formatted;
                     tint: self.checked ? Theme.accent-text : Theme.text;
-                    tip: (View.preview == 5 ? @tr("Model") : View.preview == 4 ? @tr("Table") : View.preview == 3 ? @tr("Pages of the document") : View.preview == 2 ? @tr("Formatted JSON") : @tr("Formatted Markdown")) + " (M)";
+                    tip: (View.preview == 5 ? (View.drawing ? @tr("Drawing") : @tr("Model")) : View.preview == 4 ? @tr("Table") : View.preview == 3 ? @tr("Pages of the document") : View.preview == 2 ? @tr("Formatted JSON") : @tr("Formatted Markdown")) + " (M)";
                     clicked => { View.toggle-formatted(); }
                 }
                 if root.ready && (View.paged || View.solid): ToolButton { icon: Icons.zoomout; tip: @tr("Smaller") + " (-)"; clicked => { View.rescale(-1); } }
                 if root.ready && (View.paged || View.solid): ToolButton { icon: Icons.zoomin; tip: @tr("Larger") + " (+)"; clicked => { View.rescale(1); } }
-                if root.ready && View.solid: ToolButton { icon: Icons.fitall; tip: @tr("Show the whole model") + " (0)"; clicked => { View.rescale(0); } }
-                if root.ready && View.solid: ToolButton {
+                if root.ready && View.solid: ToolButton { icon: Icons.fitall; tip: (View.drawing ? @tr("Show the whole drawing") : @tr("Show the whole model")) + " (0)"; clicked => { View.rescale(0); } }
+                if root.ready && View.solid && !View.flat: ToolButton {
                     icon: Icons.edges;
                     checked: View.edges;
                     tint: self.checked ? Theme.accent-text : Theme.text;
@@ -488,7 +491,7 @@ export component ViewPane inherits Rectangle {
                 if root.ready && View.mode != 2 && !View.solid: ToolButton { icon: Icons.copy; tip: @tr("Copy the selection") + " (Ctrl+C)"; clicked => { View.copy(); } }
                 if root.ready: ToolButton { icon: Icons.edit; tip: @tr("Edit") + " (F4)"; clicked => { View.edit(); } }
                 if !root.compact: Rectangle { horizontal-stretch: 1; }
-                if root.ready && View.solid && root.roomy: ComboBox {
+                if root.ready && View.solid && !View.flat && root.roomy: ComboBox {
                     width: root.compact ? 130px : 160px;
                     model: [@tr("Isometric"), @tr("Front view"), @tr("Back view"), @tr("Left view"), @tr("Right view"), @tr("Top view"), @tr("Bottom view"), @tr("Free view")];
                     current-index <=> View.side;

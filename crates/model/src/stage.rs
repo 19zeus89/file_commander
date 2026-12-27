@@ -1,6 +1,6 @@
 //! Reads a model and draws it in the background.
 
-use crate::draw::{draw, Camera, Style};
+use crate::draw::{draw, Camera, Side, Style};
 use crate::geom::V3;
 use crate::mesh::{creases, Model};
 use crate::{read, Kind, Trouble};
@@ -20,8 +20,12 @@ pub struct Info {
     pub up: V3,
     /// Its edges are a part of the drawing.
     pub exact: bool,
-    /// How many faces could not be recognized.
+    /// How many faces or parts of a drawing could not be recognized.
     pub lost: usize,
+    /// The parts of a drawing; none in other models.
+    pub objects: usize,
+    /// A drawing on a sheet is seen only from this side.
+    pub flat: Option<Side>,
 }
 
 /// A picture that is wanted.
@@ -137,9 +141,9 @@ fn run(shared: &Shared, path: &Path, kind: Kind) {
         }
     };
     {
-        let Model { size, unit, up, exact, lost, .. } = model;
+        let Model { size, unit, up, exact, lost, objects, flat, .. } = model;
         let mut state = shared.lock();
-        state.info = Some(Ok(Info { triangles: model.triangles.len(), size, unit, up, exact, lost }));
+        state.info = Some(Ok(Info { triangles: model.triangles.len(), size, unit, up, exact, lost, objects, flat }));
         state.busy = state.wanted.is_some();
     }
     let mut edges: Option<Vec<[u32; 2]>> = None;
@@ -164,7 +168,8 @@ fn run(shared: &Shared, path: &Path, kind: Kind) {
             // The lines of a file belong to it, the others are found once.
             true if model.exact => &model.lines,
             true => edges.get_or_insert_with(|| [creases(&model), model.lines.clone()].concat()),
-            false if model.triangles.is_empty() => &model.lines,
+            // A drawing consists of its lines.
+            false if model.triangles.is_empty() || model.objects > 0 => &model.lines,
             false => &[],
         };
         let size = (shot.width as usize, shot.height as usize);

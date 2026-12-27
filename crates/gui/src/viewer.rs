@@ -7,7 +7,7 @@ use crate::grid::{Grid, Source};
 use crate::office::{document, office, Office};
 use crate::page::{self, Content, Face, Fonts, Marks, Pos, Scene, Sheets};
 use crate::pages::{self, Fit, Pages};
-use crate::solid::{self, Grip, Solid};
+use crate::solid::{Grip, Solid};
 use crate::table::Table;
 use crate::tabs::Tabs;
 use commander_core::highlight::Highlight;
@@ -99,8 +99,6 @@ pub fn edit(app: &Rc<App>, path: &Path) {
 const MARKDOWN_LIMIT: u64 = 8 << 20;
 /// More than this is not put into the clipboard.
 const COPY_LIMIT: usize = 64 << 20;
-/// How far the arrows turn a model, in degrees.
-const STEP: f64 = 15.0;
 /// Larger documents are not formatted by themselves in the quick view.
 const PANE_LIMIT: u64 = 2 << 20;
 
@@ -503,7 +501,7 @@ impl Viewer {
                 }
                 Some(Preview::Model(s)) => {
                     let busy = s.is_busy();
-                    (s.refresh(), busy, s.trouble().map(solid::describe))
+                    (s.refresh(), busy, s.trouble())
                 }
                 _ => Default::default(),
             };
@@ -697,11 +695,13 @@ impl Viewer {
         self.details.update(scene.details);
         let (busy, picture, fit) =
             self.pages(|p| (p.is_busy(), p.is_picture(), p.fit())).unwrap_or((false, false, Fit::Width));
-        let solid = self.solid(|s| (s.is_busy(), s.side(), s.edges()));
-        let (drawing, side, edges) = solid.unwrap_or_default();
+        let solid = self.solid(|s| (s.is_busy(), s.side(), s.edges(), s.is_drawing(), s.is_flat()));
+        let (moving, side, edges, drawing, flat) = solid.unwrap_or_default();
         self.ui().set_side(side as i32);
         self.ui().set_edges(edges);
-        if (busy || drawing) && !self.shots.running() {
+        self.ui().set_drawing(drawing);
+        self.ui().set_flat(flat);
+        if (busy || moving) && !self.shots.running() {
             self.shots.restart();
         }
         let (names, current) = self.table(|t| (t.names().to_vec(), t.current())).unwrap_or_default();
@@ -962,10 +962,10 @@ impl Viewer {
                 }
             }
             "E" if is_solid => self.adjust(Solid::toggle_edges),
-            "Left" if is_solid => self.adjust(|s| s.turn(-STEP, 0.0)),
-            "Right" if is_solid => self.adjust(|s| s.turn(STEP, 0.0)),
-            "Up" if is_solid => self.adjust(|s| s.turn(0.0, -STEP)),
-            "Down" if is_solid => self.adjust(|s| s.turn(0.0, STEP)),
+            "Left" if is_solid => self.adjust(|s| s.step(-1.0, 0.0)),
+            "Right" if is_solid => self.adjust(|s| s.step(1.0, 0.0)),
+            "Up" if is_solid => self.adjust(|s| s.step(0.0, -1.0)),
+            "Down" if is_solid => self.adjust(|s| s.step(0.0, 1.0)),
             "Down" => self.scroll(0.0, 48.0),
             "Up" => self.scroll(0.0, -48.0),
             "Left" => self.scroll(-48.0, 0.0),
@@ -987,7 +987,8 @@ impl Viewer {
     }
 
     /// The mouse over a model: the left button moves it, the middle one turns it
-    /// and the right one makes it larger or smaller.
+    /// and the right one makes it larger or smaller. Drawings on a sheet are
+    /// moved by the middle one, too.
     fn grasp(&self, kind: i32, x: f32, y: f32) {
         let grip = match kind {
             0 => Some(Grip::Move),

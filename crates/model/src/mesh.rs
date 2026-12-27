@@ -1,5 +1,6 @@
 //! A model as triangles, ready to be drawn.
 
+use crate::draw::Side;
 use crate::geom::{v3, Frame, Space, V3};
 use crate::Trouble;
 use std::collections::HashMap;
@@ -15,6 +16,27 @@ pub const NONE: [u32; 3] = [0x8000_8000; 3];
 pub type Color = [u8; 3];
 /// The colour of what has none.
 pub const PLAIN: Color = [0xb9, 0xc3, 0xce];
+
+/// The colour of a line in a drawing: its parts in one number.
+pub type Ink = u32;
+/// Black on something light and white on something dark.
+pub const WIRE: Ink = u32::MAX;
+
+/// A filled place of a drawing. It is not cut into triangles.
+#[derive(Clone, Debug)]
+pub struct Area {
+    /// The first of its points; they stand one after another.
+    pub first: u32,
+    /// Where the closed lines around it end, counted from the first point.
+    pub ends: Vec<u32>,
+    pub ink: Ink,
+    /// The lines around a letter may cross each other, those around other
+    /// places leave holes there.
+    pub letters: bool,
+    /// The space it takes.
+    pub low: [f32; 3],
+    pub high: [f32; 3],
+}
 
 /// A picture that covers faces.
 pub struct Cover {
@@ -104,6 +126,13 @@ pub struct Model {
     pub used: Vec<u16>,
     pub tints: Vec<Color>,
     pub lines: Vec<[u32; 2]>,
+    /// The colours of the lines, if it is a drawing.
+    pub inks: Vec<Ink>,
+    pub areas: Vec<Area>,
+    /// The parts of a drawing.
+    pub objects: usize,
+    /// A drawing on a sheet is seen only from this side.
+    pub flat: Option<Side>,
     /// Points that belong to nothing else.
     pub dots: Vec<u32>,
     /// Edges of the surfaces are known.
@@ -166,6 +195,51 @@ impl Builder {
         (self.model.exact, self.model.lost) = (true, lost);
     }
 
+    /// The model is a drawing with so many parts, some of them unknown.
+    pub fn drawing(&mut self, objects: usize, lost: usize) {
+        (self.model.objects, self.model.lost) = (objects, lost);
+    }
+
+    /// Lines of a drawing, one after another.
+    /// How many points there are until now.
+    pub fn count(&self) -> usize {
+        self.points.len()
+    }
+
+    pub fn line(&mut self, points: impl Iterator<Item = V3>, ink: Ink) {
+        if self.points.len() > MOST * 3 {
+            self.too_large = true;
+            return;
+        }
+        let first = self.points.len() as u32;
+        self.points.extend(points);
+        let m = &mut self.model;
+        m.lines.extend((first + 1..self.points.len() as u32).map(|i| [i - 1, i]));
+        m.inks.resize(m.lines.len(), ink);
+    }
+
+    /// A filled place of a drawing with the closed lines around it.
+    pub fn area<R: Iterator<Item = V3>>(&mut self, rings: impl Iterator<Item = R>, ink: Ink, letters: bool) {
+        if self.points.len() > MOST * 3 {
+            self.too_large = true;
+            return;
+        }
+        let first = self.points.len();
+        let mut ends = Vec::new();
+        for ring in rings {
+            self.points.extend(ring);
+            ends.push((self.points.len() - first) as u32);
+        }
+        if self.points.len() > first {
+            self.model.areas.push(Area { first: first as u32, ends, ink, letters, low: [0.0; 3], high: [0.0; 3] });
+        }
+    }
+
+    /// The space of everything until now.
+    pub fn space(&self) -> Space {
+        Space::of(self.points.iter().copied().filter(|p| p.is_finite()))
+    }
+
     /// Puts a part in its place. What has no material gets `usual`.
     pub fn add(&mut self, piece: &Piece, place: &Frame, usual: u32) {
         let m = &mut self.model;
@@ -220,7 +294,8 @@ impl Builder {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.model.triangles.is_empty() && self.model.lines.is_empty() && self.model.dots.is_empty()
+        let m = &self.model;
+        m.triangles.is_empty() && m.lines.is_empty() && m.dots.is_empty() && m.areas.is_empty()
     }
 
     pub fn finish(mut self) -> Result<Model, Trouble> {
@@ -233,16 +308,26 @@ impl Builder {
         }
         let last = m.materials.len() as u16 - 1;
         m.used.iter_mut().for_each(|u| *u = (*u).min(last));
-        // A place that is no number would spoil everything else.
+        // A place that is no number would spoil everything else, and so would one
+        // that is too far away for short numbers.
         for p in &mut self.points {
-            if !p.is_finite() {
+            if !(p.x.abs().max(p.y.abs()).max(p.z.abs()) < 1e18 && p.is_finite()) {
                 *p = V3::ZERO;
             }
         }
         let mut space = Space::default();
         m.triangles.iter().flatten().chain(m.lines.iter().flatten()).chain(&m.dots).for_each(|p| space.add(self.points[*p as usize]));
+        let ends = |a: &Area| a.first as usize..a.first as usize + a.ends.last().map_or(0, |e| *e as usize);
+        let spaces: Vec<Space> = m.areas.iter().map(|a| Space::of(self.points[ends(a)].iter().copied())).collect();
+        spaces.iter().for_each(|s| [s.min, s.max].into_iter().for_each(|p| space.add(p)));
         let middle = space.middle();
         m.size = space.size();
+        for (area, s) in m.areas.iter_mut().zip(spaces) {
+            (area.low, area.high) = ((s.min - middle).f32(), (s.max - middle).f32());
+        }
+        if m.objects > 0 {
+            m.flat = sheet(&m, &self.points);
+        }
         m.points = self.points.iter().map(|p| (*p - middle).f32()).collect();
         drop(self.points);
         if !m.places.is_empty() {
@@ -251,6 +336,21 @@ impl Builder {
         smooth(&mut m);
         Ok(m)
     }
+}
+
+/// The side of a drawing that has no depth. Some parts may lie higher than the
+/// others, as long as they are not connected.
+fn sheet(m: &Model, points: &[V3]) -> Option<Side> {
+    let least = m.size.len() * 1e-4;
+    let is_even = |of: fn(V3) -> f64| {
+        let steep = |a: u32, b: u32| (of(points[a as usize]) - of(points[b as usize])).abs() > least;
+        let lines = m.lines.iter().filter(|l| steep(l[0], l[1])).count();
+        let faces = m.triangles.iter().any(|t| steep(t[0], t[1]) || steep(t[0], t[2]));
+        let areas = m.areas.iter().filter(|a| of(V3::from(a.high)) - of(V3::from(a.low)) > least).count();
+        !faces && (lines + areas) * 50 <= m.lines.len() + m.areas.len()
+    };
+    let sides: [(fn(V3) -> f64, Side); 3] = [(|p| p.z, Side::Top), (|p| p.y, Side::Front), (|p| p.x, Side::Right)];
+    sides.into_iter().find(|s| is_even(s.0)).map(|s| s.1)
 }
 
 /// Runs a function for ranges of numbers on all processors.

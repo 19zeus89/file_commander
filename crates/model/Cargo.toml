@@ -6,11 +6,15 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+chardetng = "1"
+encoding_rs = "0.8"
 flate2 = "1"
+fontdb = "0.24"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 quick-xml = "0.41"
 serde_json = "1"
 spade = "2"
+ttf-parser = "0.25"
 zip = { version = ">=6, <10", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]

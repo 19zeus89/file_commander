@@ -4,16 +4,21 @@
 mod brep;
 mod dae;
 mod draw;
+mod dxf;
 mod fbx;
 mod geom;
 mod gltf;
+mod hatch;
 mod iges;
+mod letters;
 mod mesh;
+mod note;
 mod nurbs;
 mod obj;
 mod off;
 mod part21;
 mod ply;
+mod sat;
 mod stage;
 mod step;
 mod stl;
@@ -64,6 +69,7 @@ pub enum Kind {
     Tds,
     Vrml,
     X3d,
+    Dxf,
 }
 
 /// The kind of a model, judging by the name of a file; what only looks like
@@ -84,6 +90,7 @@ pub fn kind(path: &Path) -> Option<Kind> {
         "3ds" => Kind::Tds,
         "wrl" | "vrml" | "wrz" => Kind::Vrml,
         "x3d" => Kind::X3d,
+        "dxf" => Kind::Dxf,
         _ => return None,
     };
     let mut head = Vec::new();
@@ -100,6 +107,7 @@ pub fn kind(path: &Path) -> Option<Kind> {
         // Compilers use the same name for something else.
         Kind::Obj | Kind::Off | Kind::Iges if !is_text => None,
         Kind::Ply if !head.starts_with(b"ply") => None,
+        Kind::Dxf if !has(b"SECTION") && !head.starts_with(dxf::BINARY) => None,
         Kind::Tds if !head.starts_with(b"MM") => None,
         _ => Some(kind),
     }
@@ -184,6 +192,7 @@ fn read(path: &Path, kind: Kind, stop: &AtomicBool) -> Result<Model, Trouble> {
         Kind::Tds => tds::read(&data, &env, o)?,
         Kind::Vrml => vrml::read(&unpacked(data)?, &env, o)?,
         Kind::X3d => vrml::read_x3d(&data, &env, o)?,
+        Kind::Dxf => dxf::read(&data, &env, o)?,
     }
     // These have no rules about it, but most of them come from programs where
     // the axis Y goes up.

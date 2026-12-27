@@ -2,7 +2,8 @@
 //! is found, and then its colour.
 
 use crate::geom::{v3, V3};
-use crate::mesh::{share, unpack, Color, Model};
+use crate::brep::parallel;
+use crate::mesh::{share, unpack, Area, Color, Ink, Model, WIRE};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The edges of surfaces, and those of dark ones.
@@ -206,6 +207,69 @@ impl Field {
         }
     }
 
+    /// A place with any number of borders. It is even, but may be turned.
+    fn area(&self, area: &Area, points: &[[f64; 3]], id: u32) {
+        let (w, h) = (self.width as f64, self.height as f64);
+        let range = |i: usize| points.iter().map(|p| p[i]).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+        let ((left, right), (top, bottom), (far, near)) = (range(0), range(1), range(2));
+        let (y0, y1) = ((top - 0.5).ceil().max(0.0), (bottom - 0.5).floor().min(h - 1.0));
+        if y0 > y1 || right < 0.0 || left > w {
+            return;
+        }
+        let ring = |n: usize| {
+            let start = if n == 0 { 0 } else { area.ends[n - 1] as usize };
+            start..area.ends[n] as usize
+        };
+        // The plane it lies in, by all of its corners.
+        let mut across = [0.0; 3];
+        if near > far {
+            let largest = (0..area.ends.len()).map(ring).max_by_key(|r| r.len()).unwrap_or(0..0);
+            for i in largest.clone() {
+                let (a, b) = (points[i], points[if i + 1 < largest.end { i + 1 } else { largest.start }]);
+                across[0] += (a[1] - b[1]) * (a[2] + b[2]);
+                across[1] += (a[2] - b[2]) * (a[0] + b[0]);
+                across[2] += (a[0] - b[0]) * (a[1] + b[1]);
+            }
+            if across[2].abs() < 1e-9 {
+                return;
+            }
+        }
+        let depth = |x: f64, y: f64| match points.first() {
+            Some(p) if near > far => (p[2] - ((x - p[0]) * across[0] + (y - p[1]) * across[1]) / across[2]).clamp(far, near),
+            _ => near,
+        };
+        // Where the borders cross the rows, and whether they go up or down.
+        let mut crossed: Vec<(u32, f32, i8)> = Vec::new();
+        for n in 0..area.ends.len() {
+            let r = ring(n);
+            for i in r.clone() {
+                let (a, b) = (points[i], points[if i + 1 < r.end { i + 1 } else { r.start }]);
+                let (from, to) = ((a[1].min(b[1]) - 0.5).ceil().max(y0), (a[1].max(b[1]) - 0.5).ceil().min(y1 + 1.0));
+                let slope = (b[0] - a[0]) / (b[1] - a[1]);
+                let way = if a[1] < b[1] { 1 } else { -1 };
+                for y in from as i64..to as i64 {
+                    let x = a[0] + (y as f64 + 0.5 - a[1]) * slope;
+                    crossed.push((y as u32, x as f32, way));
+                }
+            }
+        }
+        crossed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        for row in crossed.chunk_by(|a, b| a.0 == b.0) {
+            let mut inside = 0i32;
+            for pair in row.windows(2) {
+                inside = if area.letters { inside + pair[0].2 as i32 } else { 1 - inside };
+                if inside == 0 {
+                    continue;
+                }
+                let y = pair[0].0 as usize;
+                let (from, to) = ((pair[0].1 as f64 - 0.5).ceil().max(0.0), (pair[1].1 as f64 - 0.5).ceil().min(w));
+                for x in from as usize..to.max(0.0) as usize {
+                    self.put(x, y, depth(x as f64 + 0.5, y as f64 + 0.5), id);
+                }
+            }
+        }
+    }
+
     fn line(&self, [mut a, mut b]: [[f64; 3]; 2], wide: f64, id: u32) {
         let (w, h) = (self.width as f64, self.height as f64);
         let (dx, dy) = ((b[0] - a[0]).abs(), (b[1] - a[1]).abs());
@@ -227,6 +291,26 @@ impl Field {
                 self.put(x, y, near, id);
             }
         }
+    }
+}
+
+/// A colour of a drawing as it can be seen on its background: what is nearly as
+/// light or as dark is changed.
+fn seen(ink: Ink, wire: Color) -> Color {
+    let bright = |[r, g, b]: Color| r as f32 * 0.3 + g as f32 * 0.59 + b as f32 * 0.11;
+    let is_dark = bright(wire) > 128.0;
+    if ink == WIRE {
+        return if is_dark { [0xe6, 0xe8, 0xeb] } else { [0x1e, 0x21, 0x26] };
+    }
+    let [_, r, g, b] = ink.to_be_bytes();
+    let own = bright([r, g, b]);
+    match is_dark {
+        true if own < 95.0 => {
+            let k = (95.0 - own) / (255.0 - own);
+            [r, g, b].map(|c| (c as f32 + (255.0 - c as f32) * k) as u8)
+        }
+        false if own > 165.0 => [r, g, b].map(|c| (c as f32 * 165.0 / own) as u8),
+        _ => [r, g, b],
     }
 }
 
@@ -280,7 +364,8 @@ impl<'a> Look<'a> {
         let mut n = mix(self.normals);
         n[2] = n[2].max(0.0);
         let len = dot(n, n).sqrt().max(1e-6);
-        let (bright, shine) = light(n.map(|v| v / len));
+        // There is no light on a sheet.
+        let (bright, shine) = if self.model.flat.is_some() { (1.0, 0.0) } else { light(n.map(|v| v / len)) };
         let i = self.id as usize;
         let material = &self.model.materials[self.model.used[i] as usize];
         let mut color = material.color.map(|c| c as f32);
@@ -337,7 +422,9 @@ pub fn draw(model: &Model, lines: &[[u32; 2]], camera: &Camera, (width, height):
         let [x, y, z] = place(p);
         [x, y, z + above]
     };
-    let wide = (style.density as f64 * times as f64 * if fine { 0.65 } else { 1.0 }).max(1.0);
+    let wide = style.density as f64 * times as f64;
+    // Lines of a drawing are equally thick everywhere.
+    let wide = if model.objects > 0 { (wide * 0.75).round() } else { wide * if fine { 0.65 } else { 1.0 } }.max(1.0);
     share(lines.len(), |range| {
         for i in range {
             if stopped(i) {
@@ -353,6 +440,32 @@ pub fn draw(model: &Model, lines: &[[u32; 2]], camera: &Camera, (width, height):
             field.line([[x - dot_size / 2.0, y, z], [x + dot_size / 2.0, y, z]], dot_size, (count + lines.len() + i) as u32);
         }
     });
+    let first_area = count + lines.len() + model.dots.len();
+    // Letters are easier to read when they lie above other places.
+    let lifted = [0.0, above / 2.0];
+    parallel(model.areas.len(), stop, |i, points: &mut Vec<[f64; 3]>| {
+        let area = &model.areas[i];
+        let (low, high) = (V3::from(area.low), V3::from(area.high));
+        let (middle, half) = ((low + high) * 0.5, (high - low) * 0.5);
+        let reach = |d: V3| ((d.x * half.x).abs() + (d.y * half.y).abs() + (d.z * half.z).abs()) * zoom;
+        let (x, y) = (middle.dot(right) * zoom + half_w, half_h - middle.dot(up) * zoom);
+        let (dx, dy) = (reach(right), reach(up));
+        if x + dx < 0.0 || x - dx > w as f64 || y + dy < 0.0 || y - dy > h as f64 {
+            return;
+        }
+        // Nobody can read such small letters, least of all while they move.
+        let thin = dy.min(dx) * 2.0;
+        if area.letters && thin < if fine { 2.0 * wide } else { 4.0 } {
+            let z = middle.dot(back) * deep + 0.49 + lifted[1];
+            let ends = if dx > dy { [[x - dx, y, z], [x + dx, y, z]] } else { [[x, y - dy, z], [x, y + dy, z]] };
+            return field.line(ends, (thin * 0.5).max(1.0), (first_area + i) as u32);
+        }
+        points.clear();
+        let end = area.ends.last().copied().unwrap_or(0);
+        points.extend((area.first..area.first + end).map(place));
+        points.iter_mut().for_each(|p| p[2] += lifted[area.letters as usize]);
+        field.area(area, points, (first_area + i) as u32);
+    });
     if stop.load(Ordering::Relaxed) {
         return None;
     }
@@ -363,7 +476,11 @@ pub fn draw(model: &Model, lines: &[[u32; 2]], camera: &Camera, (width, height):
     };
     let step = (3 * times).max(wide as usize + 1);
     // Lines stand alone where there is no surface next to them.
-    let line_color = |x: usize, y: usize| {
+    let own_lines = lines.len() - model.inks.len().min(lines.len());
+    let line_color = |x: usize, y: usize, n: usize| {
+        if let Some(ink) = n.checked_sub(own_lines).and_then(|n| model.inks.get(n)) {
+            return seen(*ink, style.wire);
+        }
         let near = [(x.wrapping_sub(step), y), (x + step, y), (x, y.wrapping_sub(step)), (x, y + step)];
         let mut near = near.iter().filter(|(x, y)| *x < w && *y < h).filter_map(|(x, y)| id(*x, *y)).filter(|i| *i < count);
         near.next().map_or(style.wire, |i| {
@@ -390,11 +507,13 @@ pub fn draw(model: &Model, lines: &[[u32; 2]], camera: &Camera, (width, height):
                             *look = Some(Look::new(model, n as u32, model.triangles[n].map(place), &axes, zoom / deep));
                         }
                         look.as_ref().map_or([0.0; 3], |l| l.color(x as f64 + 0.5, y as f64 + 0.5))
+                    } else if n >= first_area {
+                        seen(model.areas[n - first_area].ink, style.wire).map(|c| c as f32)
                     } else if n >= count + lines.len() {
                         let dot = model.dots[n - count - lines.len()] as usize;
                         model.tints.get(dot).unwrap_or(&style.wire).map(|c| c as f32)
                     } else {
-                        line_color(x, y).map(|c| c as f32)
+                        line_color(x, y, n - count).map(|c| c as f32)
                     };
                     (0..3).for_each(|c| sum[c] += color[c]);
                 }
@@ -409,7 +528,9 @@ pub fn draw(model: &Model, lines: &[[u32; 2]], camera: &Camera, (width, height):
     if stop.load(Ordering::Relaxed) {
         return None;
     }
-    compass(&mut out, width, height, [right, up, back], style.density as f64);
+    if model.flat.is_none() {
+        compass(&mut out, width, height, [right, up, back], style.density as f64);
+    }
     Some(out)
 }
 
@@ -556,6 +677,42 @@ mod tests {
             c.turn(0.37, -0.21);
         }
         assert!((c.right.cross(c.up).dot(c.back) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn drawings_have_filled_places_and_colours() {
+        let square = |a: f64, b: f64, z: f64| vec![v3(a, a, z), v3(b, a, z), v3(b, b, z), v3(a, b, z)];
+        let put = |z: f64| {
+            let mut b = Builder::default();
+            // The second line around leaves a hole, but not in a letter.
+            b.area([square(-10.0, 10.0, z), square(-5.0, 5.0, z)].into_iter().map(Vec::into_iter), 0xff0000, false);
+            b.area([square(-4.0, 1.0, z), square(-1.0, 4.0, z)].into_iter().map(Vec::into_iter), 0x0000ff, true);
+            // In the middle of a row of the picture.
+            b.line([v3(-10.0, 65.5 / 8.8, z), v3(10.0, 65.5 / 8.8, z)].into_iter(), WIRE);
+            b.drawing(3, 0);
+            b
+        };
+        let m = put(0.0).finish().unwrap();
+        assert_eq!(m.flat, Some(Side::Top));
+        let camera = Camera::new(Side::Top, V3::Z, m.size, (200.0, 200.0));
+        for fine in [false, true] {
+            let p = draw(&m, &m.lines, &camera, (200, 200), &STYLE, fine, &AtomicBool::new(false)).unwrap();
+            // 8.8 points of the picture in a unit.
+            let of = |x: f64, y: f64| at(&p, (100.0 + x * 8.8) as usize, (100.0 - y * 8.8) as usize);
+            assert_eq!((of(-7.0, 0.0), of(4.5, 0.0), of(0.0, 0.0), of(-3.0, -3.0)), ([255, 0, 0, 255], [0; 4], [0, 0, 255, 255], [0, 0, 255, 255]));
+            assert_eq!((of(5.0, 7.45), of(3.0, -3.0), at(&p, 10, 190)), ([0x1e, 0x21, 0x26, 255], [0; 4], [0; 4]));
+        }
+        // The same turned: it is not cut where it goes away from the eye.
+        let mut b = put(0.0);
+        b.add(&body::block(1.0, 1.0, 1.0), &Frame::moved(v3(0.0, 0.0, 20.0)), 0);
+        let m = b.finish().unwrap();
+        assert_eq!(m.flat, None);
+        let p = picture(&m, &Camera::new(Side::Isometric, V3::Z, m.size, (200.0, 160.0)), true);
+        let red = p.chunks(4).filter(|c| c[0] > 200 && c[1] < 20).count();
+        assert!((2700..3400).contains(&red), "{red}");
+        // Yellow cannot be seen on white, and blue not on black.
+        assert_eq!((seen(0xffff00, [80; 3])[2], seen(0xff0000, [80; 3])), (0, [255, 0, 0]));
+        assert!(seen(0xffff00, [80; 3])[0] < 200 && seen(0x0000ff, [200; 3])[0] > 50);
     }
 
     #[test]
