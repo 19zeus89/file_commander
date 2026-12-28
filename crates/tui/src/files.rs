@@ -363,6 +363,7 @@ impl App {
             _ if d.kind == DriveKind::Phone && commander_core::phone::is_lost(&d.label) => {
                 format!("{}  {}", d.label, tr("Connect the cable again"))
             }
+            _ if d.kind == DriveKind::Share && !d.volume.is_empty() => format!("{:<6} {}", d.label, d.volume),
             0 => format!("{:<6} {}", d.label, fs::show(&d.path)),
             t => format!(
                 "{:<6} {:<20} {} / {}",

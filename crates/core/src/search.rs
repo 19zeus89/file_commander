@@ -12,7 +12,8 @@ use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -383,11 +384,15 @@ impl Search {
     pub fn start(p: Params) -> Search {
         let status = Arc::new(Mutex::new(Status::default()));
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut w = Walker { params: p, all: Vec::new(), status: status.clone(), cancel: cancel.clone() };
+        let w = Worker {
+            params: p,
+            all: Mutex::default(),
+            status: status.clone(),
+            cancel: cancel.clone(),
+            large: Mutex::default(),
+        };
         std::thread::spawn(move || {
-            for root in w.params.roots.clone() {
-                w.root(&root);
-            }
+            w.walk();
             if let Some(same) = w.params.same {
                 w.duplicates(same);
             }
@@ -416,32 +421,103 @@ impl Search {
     }
 }
 
-struct Walker {
-    params: Params,
-    /// Those that may be equal, kept until the end.
-    all: Vec<Found>,
-    status: Arc<Mutex<Status>>,
-    cancel: Arc<AtomicBool>,
+/// How many files are read at the same time. The threads mostly wait for the
+/// disk; a hard disk, too, is faster if it may choose what to read next.
+fn threads(root: &Path) -> usize {
+    #[cfg(test)]
+    if let Some(n) = std::env::var("COMMANDER_THREADS").ok().and_then(|n| n.parse().ok()) {
+        return n;
+    }
+    match fs::is_phone(root) {
+        // It answers one question after the other.
+        true => 1,
+        false if fs::is_remote(root) => 4,
+        false => 8,
+    }
 }
 
-impl Walker {
+/// Reading several of them at once would only move the heads of the disk.
+const LARGE: u64 = 16 << 20;
+
+/// Work for the threads that read files.
+enum Job {
+    Text(Entry),
+    Archive(Entry),
+}
+
+struct Worker {
+    params: Params,
+    /// Those that may be equal, kept until the end.
+    all: Mutex<Vec<Found>>,
+    status: Arc<Mutex<Status>>,
+    cancel: Arc<AtomicBool>,
+    /// Belongs to the thread that reads a large file.
+    large: Mutex<()>,
+}
+
+impl Worker {
     fn stopped(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
 
-    /// A folder, or a file that the user has selected.
-    fn root(&mut self, path: &Path) {
-        match fs::metadata(path) {
-            Ok(m) if !m.is_dir() => {
-                if let Ok(e) = Entry::from_path(path) {
-                    self.item(&e);
-                }
+    fn walk(&self) {
+        for root in &self.params.roots {
+            let count = match self.params.content.is_some() || self.params.archives {
+                true => threads(root),
+                false => 1,
+            };
+            if count == 1 {
+                self.root(root, &|job| self.work(job));
+                continue;
             }
-            _ => self.dir(path, 0),
+            // Not many wait, so that the folder on the screen is the right one.
+            let (jobs, list): (SyncSender<Job>, Receiver<Job>) = sync_channel(count);
+            let list = Mutex::new(list);
+            std::thread::scope(|s| {
+                for _ in 0..count {
+                    s.spawn(|| {
+                        be_modest();
+                        loop {
+                            let job = list.lock().unwrap().recv();
+                            let Ok(job) = job else { return };
+                            self.work(job);
+                        }
+                    });
+                }
+                self.root(root, &|job| {
+                    let _ = jobs.send(job);
+                });
+                drop(jobs);
+            });
         }
     }
 
-    fn dir(&mut self, dir: &Path, level: usize) {
+    fn work(&self, job: Job) {
+        if self.stopped() {
+            return;
+        }
+        let (Job::Text(e) | Job::Archive(e)) = &job;
+        let _turn = (e.size > LARGE).then(|| self.large.lock().unwrap());
+        match &job {
+            Job::Text(e) if self.has_text(e) => self.add(e, None),
+            Job::Text(_) => {}
+            Job::Archive(e) => self.archive(&e.path),
+        }
+    }
+
+    /// A folder, or a file that the user has selected.
+    fn root(&self, path: &Path, give: &dyn Fn(Job)) {
+        match fs::metadata(path) {
+            Ok(m) if !m.is_dir() => {
+                if let Ok(e) = Entry::from_path(path) {
+                    self.item(e, give);
+                }
+            }
+            _ => self.dir(path, 0, give),
+        }
+    }
+
+    fn dir(&self, dir: &Path, level: usize, give: &dyn Fn(Job)) {
         let Ok(items) = fs::read_dir(dir) else { return };
         self.status.lock().unwrap().current = fs::show(dir);
         let mut subdirs = Vec::new();
@@ -455,27 +531,31 @@ impl Walker {
             if entry.hidden && !self.params.hidden {
                 continue;
             }
-            self.item(&entry);
             if real_dir && self.params.depth.is_none_or(|d| level < d) && self.params.names.enters(&entry.name) {
-                subdirs.push(entry.path);
+                subdirs.push(entry.path.clone());
             }
+            self.item(entry, give);
         }
         for d in subdirs {
-            self.dir(&d, level + 1);
+            self.dir(&d, level + 1, give);
         }
     }
 
-    fn item(&mut self, e: &Entry) {
+    fn item(&self, e: Entry, give: &dyn Fn(Job)) {
         self.status.lock().unwrap().scanned += 1;
-        if self.fits(e, false) && self.has_text(e) {
-            self.add(e, None);
+        let archive = self.params.archives && !e.is_dir() && archive::is_archive(&e.path);
+        if self.fits(&e, false) {
+            match self.params.content {
+                Some(_) => give(Job::Text(e.clone())),
+                None => self.add(&e, None),
+            }
         }
-        if self.params.archives && !e.is_dir() && archive::is_archive(&e.path) {
-            self.archive(&e.path);
+        if archive {
+            give(Job::Archive(e));
         }
     }
 
-    fn add(&mut self, e: &Entry, archive: Option<&Path>) {
+    fn add(&self, e: &Entry, archive: Option<&Path>) {
         let found = Found {
             path: archive.unwrap_or(&e.path).to_path_buf(),
             inner: archive.map(|_| e.path.to_string_lossy().into_owned()),
@@ -485,7 +565,7 @@ impl Walker {
             group: 0,
         };
         match self.params.same {
-            Some(_) => self.all.push(found),
+            Some(_) => self.all.lock().unwrap().push(found),
             None => self.status.lock().unwrap().found.push(found),
         }
     }
@@ -523,7 +603,7 @@ impl Walker {
         test().is_ok_and(|found| found != c.without)
     }
 
-    fn archive(&mut self, file: &Path) {
+    fn archive(&self, file: &Path) {
         self.status.lock().unwrap().current = fs::show(file);
         let Ok(index) = archive::index(file) else { return };
         let mut wanted = Vec::new();
@@ -569,9 +649,13 @@ impl Walker {
 
     // ------------------------------------------------------------ Equal files
 
-    fn duplicates(&mut self, same: Same) {
+    fn duplicates(&self, same: Same) {
         let mut seen = HashSet::new();
-        let mut all = std::mem::take(&mut self.all);
+        let mut all = std::mem::take(&mut *self.all.lock().unwrap());
+        if self.params.content.is_some() {
+            // The threads have added them as they came.
+            all.sort_by(|a, b| a.path.cmp(&b.path));
+        }
         // The folders of the user may overlap.
         all.retain(|f| seen.insert(f.path.clone()));
         let mut groups: Vec<Vec<Found>> = split(vec![all], |f| {
@@ -580,7 +664,8 @@ impl Walker {
         });
         if same.content {
             // Most of the different files differ at the beginning.
-            groups = split(groups, |f| self.sum(f, HEAD));
+            let heads = self.heads(groups.iter().flatten());
+            groups = split(groups, |f| heads.get(&f.path).copied());
             let (small, large) = groups.into_iter().partition::<Vec<_>, _>(|g| g[0].size <= HEAD);
             groups = split(large, |f| self.sum(f, u64::MAX));
             groups.extend(small);
@@ -593,6 +678,26 @@ impl Walker {
         let numbered = groups.into_iter().enumerate();
         let list = numbered.flat_map(|(i, g)| g.into_iter().map(move |f| Found { group: i + 1, ..f }));
         self.status.lock().unwrap().found = list.collect();
+    }
+
+    /// The sums of the beginnings.
+    fn heads<'a>(&self, files: impl Iterator<Item = &'a Found>) -> HashMap<PathBuf, [u8; 20]> {
+        let files: Vec<&Found> = files.collect();
+        let count = files.iter().map(|f| threads(&f.path)).min().unwrap_or(1);
+        let (next, sums) = (AtomicUsize::new(0), Mutex::new(HashMap::new()));
+        std::thread::scope(|s| {
+            for _ in 0..count {
+                s.spawn(|| {
+                    be_modest();
+                    while let Some(f) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if let Some(sum) = self.sum(f, HEAD) {
+                            sums.lock().unwrap().insert(f.path.clone(), sum);
+                        }
+                    }
+                });
+            }
+        });
+        sums.into_inner().unwrap()
     }
 
     fn sum(&self, f: &Found, limit: u64) -> Option<[u8; 20]> {
@@ -613,6 +718,15 @@ impl Walker {
 }
 
 const HEAD: u64 = 64 << 10;
+
+/// The windows come first: many threads would take all processors.
+fn be_modest() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::*;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
 
 /// Divides the groups further; those without a pair and those without a key go.
 fn split<K: std::hash::Hash + Eq>(groups: Vec<Vec<Found>>, key: impl Fn(&Found) -> Option<K>) -> Vec<Vec<Found>> {
@@ -1009,6 +1123,42 @@ mod tests {
         }
         time("duplicates, 12 000 files", "tree", Query { duplicates: true, same_name: false, same_content: true, ..all("*") });
         time("text, file of 1 GB", "big", Query { masks: "log_1g.log".into(), ..text("needle_big") });
+    }
+
+    /// Only the text: COMMANDER_TYPES is the folder, COMMANDER_THREADS how many read it.
+    #[test]
+    #[ignore = "needs a folder with files"]
+    fn speed_of_text() {
+        for root in std::env::var("COMMANDER_TYPES").unwrap().split(';') {
+            let path = crate::fs::typed(root).unwrap_or_else(|| root.into());
+            let start = std::time::Instant::now();
+            println!("{root}: {} found, {:?}", run(&path, text("needle_common")).len(), start.elapsed());
+        }
+    }
+
+    #[test]
+    fn many_files_with_text() {
+        let t = tempfile::tempdir().unwrap();
+        let mut expected = Vec::new();
+        for i in 0..300 {
+            let dir = t.path().join(format!("d{}", i % 7));
+            fs::create_dir_all(&dir).unwrap();
+            let name = format!("{i:03}.txt");
+            put(&dir, &name, if i % 3 == 0 { b"with a needle" } else { b"nothing" });
+            if i % 3 == 0 {
+                expected.push(name);
+            }
+        }
+        put(t.path(), "z.zip", &zipped(&[("in.txt", b"needle"), ("no.txt", b"-")]));
+        expected.push("in.txt".into());
+        assert_eq!(run(t.path(), Query { archives: true, ..text("needle") }), expected);
+        // Nothing hangs if nobody waits for the end.
+        for _ in 0..20 {
+            drop(Search::start(text("needle").params(vec![t.path().into()]).unwrap()));
+        }
+        // The equal ones among those with the text.
+        let q = Query { duplicates: true, same_name: false, same_content: true, ..text("needle") };
+        assert_eq!(run(t.path(), q).len(), 100);
     }
 
     fn text(text: &str) -> Query {

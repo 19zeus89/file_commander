@@ -160,6 +160,13 @@ fn step(app: &Rc<App>, word: &str, rest: &str) {
             }
             send(WindowEvent::PointerReleased { position: at(2), button });
         }
+        // Shows a drive as if it were on another computer.
+        "share" => {
+            for d in app.drives.borrow_mut().iter_mut().filter(|d| rest.contains(&d.label)) {
+                (d.kind, d.volume) = (commander_core::drives::DriveKind::Share, r"\\nas\music".into());
+            }
+            (0..2).for_each(|side| app.sync_drives(side));
+        }
         "wheel" | "zoom" => {
             let ctrl = SharedString::from(Key::Control);
             if word == "zoom" {

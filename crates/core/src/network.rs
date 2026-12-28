@@ -107,6 +107,9 @@ pub fn typed(text: &str) -> Option<PathBuf> {
 fn items(mut names: Vec<String>) -> Vec<Item> {
     names.sort_by_key(|n| n.to_lowercase());
     names.dedup_by_key(|n| n.to_lowercase());
+    // "nas" and "nas.local" are the same; numbers are an address.
+    let short: Vec<String> = names.iter().map(|n| n.to_lowercase()).filter(|n| !n.contains('.')).collect();
+    names.retain(|n| n.split_once('.').is_none_or(|(first, _)| !short.contains(&first.to_lowercase())));
     names.into_iter().map(|n| Item { name: n.into_bytes(), stat: FOLDER, target: None }).collect()
 }
 
@@ -128,11 +131,14 @@ pub fn login(_: &Path, _: isize) -> io::Result<bool> {
 #[cfg(windows)]
 mod os {
     use super::*;
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
     use std::sync::mpsc::{channel, Sender};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::*;
+    use windows_sys::Win32::NetworkManagement::IpHelper::*;
     use windows_sys::Win32::NetworkManagement::NetManagement::{NetApiBufferFree, MAX_PREFERRED_LENGTH};
     use windows_sys::Win32::NetworkManagement::WNet::*;
+    use windows_sys::Win32::Networking::WinSock::*;
     use windows_sys::Win32::Storage::FileSystem::{NetShareEnum, SHARE_INFO_1, STYPE_DISKTREE};
 
     /// Windows looks for the computers as long as it likes; somebody waits here.
@@ -167,7 +173,9 @@ mod os {
         let mut out: Vec<String> = std::env::var("COMPUTERNAME").into_iter().collect();
         let (found, all) = channel();
         let other = found.clone();
+        let third = found.clone();
         std::thread::spawn(move || neighbours(found));
+        std::thread::spawn(move || around(third));
         std::thread::spawn(move || connections(other));
         let end = Instant::now() + PATIENCE;
         while let Ok(name) = all.recv_timeout(end.saturating_duration_since(Instant::now())) {
@@ -212,6 +220,137 @@ mod os {
         if com {
             unsafe { CoUninitialize() };
         }
+    }
+
+    /// Many computers do not announce themselves, above all in a network that
+    /// Windows takes for a public one; they answer if they are asked. Only the
+    /// addresses next to the own ones are, and only in private networks.
+    fn around(found: Sender<String>) {
+        let nets = own_nets();
+        let mut known: Vec<Ipv4Addr> = nets.iter().map(|n| n.0).collect();
+        for (own, hosts) in &nets {
+            let _ = ask_names(*own, hosts, &mut known, &found);
+        }
+        // Those without NetBIOS have answered in another way: their addresses are known now.
+        let others = seen().into_iter().filter(|a| !known.contains(a) && nets.iter().any(|n| n.1.contains(a)));
+        for address in others {
+            let found = found.clone();
+            std::thread::spawn(move || {
+                let shares = SocketAddr::from((address, 445));
+                if TcpStream::connect_timeout(&shares, Duration::from_millis(800)).is_ok() {
+                    let _ = found.send(name_of(address).unwrap_or_else(|| address.to_string()));
+                }
+            });
+        }
+    }
+
+    /// The addresses of this computer and those around them, 254 at most.
+    fn own_nets() -> Vec<(Ipv4Addr, Vec<Ipv4Addr>)> {
+        let mut out = Vec::new();
+        unsafe {
+            let mut table = std::ptr::null_mut();
+            if GetUnicastIpAddressTable(AF_INET, &mut table) != 0 {
+                return out;
+            }
+            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+            for r in rows.iter().filter(|r| r.DadState == IpDadStatePreferred) {
+                let own = address(&r.Address);
+                if own.is_private() && r.OnLinkPrefixLength <= 30 {
+                    out.push((own, near(own, r.OnLinkPrefixLength)));
+                }
+            }
+            FreeMibTable(table as _);
+        }
+        out
+    }
+
+    pub(super) fn near(own: Ipv4Addr, prefix: u8) -> Vec<Ipv4Addr> {
+        let host = u32::MAX >> prefix.clamp(24, 30);
+        let net = own.to_bits() & !host;
+        (net + 1..net + host).map(Ipv4Addr::from_bits).filter(|a| *a != own).collect()
+    }
+
+    fn address(a: &SOCKADDR_INET) -> Ipv4Addr {
+        Ipv4Addr::from(unsafe { a.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes())
+    }
+
+    /// The addresses in the network that Windows has met.
+    fn seen() -> Vec<Ipv4Addr> {
+        unsafe {
+            let mut table = std::ptr::null_mut();
+            if GetIpNetTable2(AF_INET, &mut table) != 0 {
+                return Vec::new();
+            }
+            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+            let there = rows.iter().filter(|r| (NlnsProbe..=NlnsReachable).contains(&r.State));
+            let out = there.map(|r| address(&r.Address)).collect();
+            FreeMibTable(table as _);
+            out
+        }
+    }
+
+    /// Asks for the names of NetBIOS, as `nbtstat -A` does.
+    fn ask_names(
+        own: Ipv4Addr,
+        hosts: &[Ipv4Addr],
+        known: &mut Vec<Ipv4Addr>,
+        found: &Sender<String>,
+    ) -> io::Result<()> {
+        let mut question = vec![0x43, 0x4d, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 32, b'C', b'K'];
+        question.extend([b'A'; 30]);
+        question.extend([0, 0, 0x21, 0, 1]);
+        let socket = UdpSocket::bind((own, 0))?;
+        // An answer may get lost, so everybody has two chances.
+        for _ in 0..2 {
+            for h in hosts.iter().filter(|h| !known.contains(h)) {
+                let _ = socket.send_to(&question, (*h, 137));
+            }
+            let end = Instant::now() + Duration::from_millis(700);
+            let mut buf = [0; 1500];
+            loop {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                socket.set_read_timeout(Some(left))?;
+                // An error may only mean that one of them does not want to talk.
+                let Ok((n, SocketAddr::V4(from))) = socket.recv_from(&mut buf) else { continue };
+                if known.contains(from.ip()) || !hosts.contains(from.ip()) {
+                    continue;
+                }
+                if let Some(name) = netbios_name(&buf[..n]) {
+                    known.push(*from.ip());
+                    let _ = found.send(name);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The name under which the computer shares files, from its answer.
+    pub(super) fn netbios_name(answer: &[u8]) -> Option<String> {
+        const SERVER: u8 = 0x20;
+        const GROUP: u8 = 0x80;
+        let count = *answer.get(56)? as usize;
+        let mut names = answer.get(57..)?.chunks_exact(18).take(count);
+        let name = names.find(|n| n[15] == SERVER && n[16] & GROUP == 0)?;
+        let name = std::str::from_utf8(&name[..15]).ok()?.trim_end_matches([' ', '\0']);
+        let usual = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+        (!name.is_empty() && name.chars().all(usual)).then(|| name.to_string())
+    }
+
+    fn name_of(a: Ipv4Addr) -> Option<String> {
+        let mut name = [0u16; 256];
+        let code = unsafe {
+            let mut to: SOCKADDR_IN = std::mem::zeroed();
+            to.sin_family = AF_INET;
+            to.sin_addr.S_un.S_addr = u32::from_ne_bytes(a.octets());
+            let size = std::mem::size_of::<SOCKADDR_IN>() as i32;
+            let (len, none) = (name.len() as u32, std::ptr::null_mut());
+            GetNameInfoW(&to as *const _ as _, size, name.as_mut_ptr(), len, none, 0, NI_NAMEREQD as i32)
+        };
+        let name = unsafe { text(name.as_ptr()) };
+        (code == 0 && !name.is_empty() && !name.contains(['\\', '/'])).then_some(name)
     }
 
     /// The computers that are connected or will be at the next start of Windows.
@@ -322,6 +461,42 @@ mod tests {
         assert_eq!(fs::child(Path::new(r"\\nas"), "music"), Path::new(r"\\nas\music"));
         assert_eq!(fs::child(Path::new(r"\\"), "nas"), Path::new(r"\\nas"));
         assert_eq!((typed("//nas/"), typed(r"\\nas\music")), (Some(r"\\nas".into()), None));
+    }
+
+    #[test]
+    fn answers() {
+        let mut a = vec![0; 56];
+        a.push(3);
+        for (name, kind, flags) in [("OFFICE-1", 0x00, 0x04), ("WORKGROUP", 0x20, 0x84), ("OFFICE-1", 0x20, 0x04)] {
+            a.extend(format!("{name:15}").bytes());
+            a.extend([kind, flags, 0]);
+        }
+        assert_eq!(os::netbios_name(&a).as_deref(), Some("OFFICE-1"));
+        assert_eq!((os::netbios_name(&a[..80]), os::netbios_name(&a[..40])), (None, None));
+        a[57 + 36] = b'\\';
+        assert_eq!(os::netbios_name(&a), None);
+
+        let own = "192.168.1.81".parse().unwrap();
+        let all = os::near(own, 24);
+        assert_eq!((all.len(), all[0].to_string(), all[252].to_string()), (253, "192.168.1.1".into(), "192.168.1.254".into()));
+        assert_eq!((os::near(own, 16).len(), os::near(own, 30).len()), (253, 1));
+
+        let names = ["nas.local", "NAS", "mac.local", "192.168.1.5", "nas"].map(String::from).to_vec();
+        let names: Vec<_> = items(names).into_iter().map(|i| String::from_utf8(i.name).unwrap()).collect();
+        assert_eq!(names, ["192.168.1.5", "mac.local", "NAS"]);
+    }
+
+    /// Prints the computers around and what they share.
+    #[test]
+    #[ignore = "asks the network"]
+    fn neighbourhood() {
+        let start = std::time::Instant::now();
+        for i in list(&Place::Everything).unwrap() {
+            let name = String::from_utf8(i.name).unwrap();
+            println!("{:?} {name}", start.elapsed());
+            let shares = list(&Place::Computer(name)).map(|l| l.len());
+            println!("  shares: {shares:?}");
+        }
     }
 
     #[test]

@@ -312,6 +312,8 @@ impl App {
 
     fn step(self: &Rc<Self>, by: isize, mark: bool) {
         let side = self.active.get();
+        // It may be out of sight after the wheel, even if it cannot move.
+        self.bump();
         self.with_tab_mut(side, |t| {
             let from = t.cursor;
             t.move_cursor(by);

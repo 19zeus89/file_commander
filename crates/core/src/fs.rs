@@ -165,6 +165,11 @@ pub fn is_remote(path: &Path) -> bool {
     root_index(path).is_some()
 }
 
+/// Whether a phone has the file.
+pub fn is_phone(path: &Path) -> bool {
+    matches!(split(path), Some((Host::Phone(_), _)))
+}
+
 /// The root directory of another computer.
 pub fn root_of(name: &str) -> PathBuf {
     join(&Host::Computer(name.into()), b"/")
@@ -858,6 +863,7 @@ mod tests {
         let root = phone_root("my phone 5");
         assert_eq!((parent(&root), label(&root), label(&dir)), (None, "my phone 5".into(), "DCIM".into()));
         // The storage cannot be deleted, a folder in it can.
+        assert!(is_phone(&dir) && !is_phone(&root_of("my phone 5")));
         assert!(is_remote(&dir) && !is_fixed(&dir) && is_fixed(parent(&dir).unwrap()) && is_fixed(&root));
         assert_ne!(host(&root), host(&root_of("my phone 5")));
         assert!(!is_fixed(&nas(b"/")) && !is_fixed(Path::new("/home")));

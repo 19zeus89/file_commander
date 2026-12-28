@@ -215,6 +215,16 @@ fn tools() {
     };
     let q = Query { masks: "*.txt".into(), with_text: true, text: "other".into(), ..Default::default() };
     assert_eq!(Found::paths(&find(q.clone())), [t.far("d/sub/two.txt")]);
+    // Several files are read at the same time.
+    for i in 0..40 {
+        put(t.far(&format!("many/{i:02}.txt")), &format!("{} {i}", "text ".repeat(i * 500)));
+    }
+    let many = Query { folder: String::new(), with_text: true, text: "text".into(), ..Default::default() };
+    let search = Search::start(many.params(vec![t.far("many")]).unwrap());
+    while !search.poll(0).finished {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(search.poll(0).found.len(), 39);
     // The same file in an archive there.
     run(Job::Pack {
         sources: vec![t.far("d/sub")],

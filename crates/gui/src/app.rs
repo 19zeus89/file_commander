@@ -462,7 +462,7 @@ impl App {
     }
 
     /// Scrolls to the cursor after the contents were replaced.
-    fn bump(&self) {
+    pub fn bump(&self) {
         self.list_generation.set(self.list_generation.get() + 1);
     }
 
@@ -582,6 +582,7 @@ impl App {
                     DriveKind::Phone if phone::is_lost(&d.label) => 7,
                     DriveKind::Phone => 5,
                     DriveKind::Network => 6,
+                    DriveKind::Share => 8,
                     _ => 0,
                 },
             })

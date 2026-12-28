@@ -324,6 +324,7 @@ mod os {
 #[cfg(all(unix, not(target_os = "macos")))]
 mod os {
     use super::*;
+    use std::path::PathBuf;
     use std::process::Command;
 
     pub use super::unix::can_run;

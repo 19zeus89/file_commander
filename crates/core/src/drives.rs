@@ -6,6 +6,8 @@ use sysinfo::{DiskKind, DiskRefreshKind, Disks};
 pub enum DriveKind {
     Fixed,
     Removable,
+    /// A letter or a folder that leads to another computer.
+    Share,
     Home,
     /// Another computer, see [`crate::fs`].
     Remote,
@@ -133,7 +135,11 @@ fn disks() -> Vec<Drive> {
         let root = format!("{label}\\");
         let path = wide(&root);
         let ty = unsafe { GetDriveTypeW(path.as_ptr()) };
-        let kind = if matches!(ty, REMOVABLE | CD) { DriveKind::Removable } else { DriveKind::Fixed };
+        let kind = match ty {
+            REMOVABLE | CD => DriveKind::Removable,
+            REMOTE => DriveKind::Share,
+            _ => DriveKind::Fixed,
+        };
         let mut drive = Drive::place(root.into(), label, kind);
         let mut name = [0u16; 512];
         if ty == REMOTE {
@@ -183,6 +189,7 @@ fn disks() -> Vec<Drive> {
             total: d.total_space(),
             free: d.available_space(),
             kind: match d.kind() {
+                _ if is_share(&d.file_system().to_string_lossy()) => DriveKind::Share,
                 DiskKind::HDD | DiskKind::SSD if !d.is_removable() => DriveKind::Fixed,
                 _ if d.is_removable() => DriveKind::Removable,
                 _ => DriveKind::Fixed,
@@ -190,6 +197,12 @@ fn disks() -> Vec<Drive> {
         });
     }
     out
+}
+
+/// File systems of other computers.
+#[cfg(not(windows))]
+fn is_share(system: &str) -> bool {
+    ["nfs", "cifs", "smb", "afpfs", "webdav", "davfs", "fuse.sshfs"].iter().any(|s| system.starts_with(s))
 }
 
 /// Mounts that nobody browses.

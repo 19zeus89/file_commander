@@ -22,7 +22,7 @@ export struct FileIcon { image: image, side: length }
 export struct TabInfo { title: string, locked: bool }
 /// `computer` is 0 for a drive of this computer; for another one it tells about
 /// the connection: 1 none, 2 is being made, 3 works, 4 lost. 5 is a phone, 6 the
-/// network, 7 a phone whose cable has to be connected again.
+/// network, 7 a phone whose cable has to be connected again, 8 a network drive.
 export struct DriveInfo { label: string, tip: string, removable: bool, active: bool, computer: int }
 export struct BriefColumn { first: int, rows: [FileRow] }
 
@@ -280,6 +280,11 @@ export component FilePanel inherits Rectangle {
             brief-view.content-x = min(0px, max(brief-view.content-x, brief-view.visible-width - brief-view.content-width));
         }
     }
+    // The brief view goes to the side: a notch of the wheel is one column.
+    function wheel(x: length, y: length) {
+        let by = abs(x / 1px) > abs(y / 1px) ? x : y / 60px * brief-view.column;
+        brief-view.content-x = min(0px, max(brief-view.content-x + by, brief-view.visible-width - brief-view.content-width));
+    }
     property <int> generation: state.generation;
     changed cursor => { reveal(); }
     changed generation => { reveal(); }
@@ -459,7 +464,7 @@ export component FilePanel inherits Rectangle {
                                 alignment: center;
                                 Icon {
                                     size: d.computer == 4 ? 16px : 14px;
-                                    source: d.computer == 4 ? Icons.computerlost : d.computer == 5 || d.computer == 7 ? Icons.phone
+                                    source: d.computer == 8 ? Icons.netdrive : d.computer == 4 ? Icons.computerlost : d.computer == 5 || d.computer == 7 ? Icons.phone
                                         : d.computer == 6 ? Icons.network : d.computer > 0 ? Icons.computer
                                         : d.removable ? Icons.usb : Icons.drive;
                                     tint: d.computer == 4 || d.computer == 7 ? Theme.danger : d.computer == 3 ? Theme.success
@@ -716,6 +721,23 @@ export component FilePanel inherits Rectangle {
                             Panels.column-size(root.side, self.per-column);
                         }
                         init => { Panels.column-size(root.side, self.per-column); }
+                        // Below the last file and beside it.
+                        if root.state.brief: TouchArea {
+                            width: brief-view.content-width;
+                            height: brief-view.visible-height;
+                            scroll-event(e) => { root.wheel(e.delta-x, e.delta-y); return accept; }
+                            clicked => {
+                                Panels.activate(root.side);
+                                Panels.focus-list();
+                            }
+                            pointer-event(e) => {
+                                if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
+                                    Panels.context(root.side, -1,
+                                        self.absolute-position.x + self.mouse-x,
+                                        self.absolute-position.y + self.mouse-y);
+                                }
+                            }
+                        }
                         for col[c] in root.state.brief ? root.brief : []: Rectangle {
                             x: c * brief-view.column;
                             y: 0px;
@@ -755,6 +777,7 @@ export component FilePanel inherits Rectangle {
                                         }
                                     }
                                     cell := TouchArea {
+                                        scroll-event(e) => { root.wheel(e.delta-x, e.delta-y); return accept; }
                                         pointer-event(e) => {
                                             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                                                 Panels.click(root.side, col.first + r, e.modifiers.control, e.modifiers.shift);
