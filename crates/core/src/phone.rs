@@ -7,11 +7,49 @@
 
 use commander_ssh::{Item, Mode, Stat};
 use std::io::{self, SeekFrom};
+use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 /// The names of the devices that are connected now.
 pub fn list() -> Vec<String> {
     os::list()
+}
+
+/// The phones that show folders but send nothing until the cable is connected
+/// again. Windows remembers the folders, so nobody would notice it.
+static LOST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+type Listener = Box<dyn Fn() + Send + Sync>;
+static LISTENER: OnceLock<Listener> = OnceLock::new();
+
+pub fn is_lost(phone: &str) -> bool {
+    LOST.lock().unwrap().iter().any(|p| p == phone)
+}
+
+/// What to do about a phone that is lost.
+pub fn lost_text() -> String {
+    crate::tr("The device has stopped sending files. Disconnect the cable and connect it again")
+}
+
+/// Called from any thread when a phone has been lost or found.
+pub fn listen(f: impl Fn() + Send + Sync + 'static) {
+    let _ = LISTENER.set(Box::new(f));
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn set_lost(phone: &str, lost: bool) {
+    let mut all = LOST.lock().unwrap();
+    if all.iter().any(|p| p == phone) == lost {
+        return;
+    }
+    if lost {
+        all.push(phone.into());
+    } else {
+        all.retain(|p| p != phone);
+    }
+    drop(all);
+    if let Some(f) = LISTENER.get() {
+        f();
+    }
 }
 
 pub fn stat(phone: &str, path: &[u8]) -> io::Result<Stat> {
@@ -57,19 +95,24 @@ mod os {
     use crate::tr;
     use commander_ssh::FileKind;
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Condvar};
     use std::time::{Duration, Instant};
     use windows::core::{Interface, Result as Win, HSTRING, PWSTR};
     use windows::Win32::Devices::PortableDevices::*;
+    use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::*;
-    use windows::Win32::System::Variant::{VT_DATE, VT_LPWSTR};
+    use windows::Win32::System::Variant::{VT_DATE, VT_LPWSTR, VT_UI4};
     use windows::Win32::UI::Shell::SHStrDupW;
 
     /// The object that has the storages.
     const DEVICE: &str = "DEVICE";
     /// It is busy with another file.
     const BUSY: u32 = 0x8007_00aa;
+    /// The answer of MTP that all is well.
+    const OK: u32 = 0x2001;
+    /// GetPartialObject64 of Android and GetPartialObject of MTP.
+    const PARTS: [u32; 2] = [0x95c1, 0x101b];
     /// So long a listing is good for the questions about single files.
     const FRESH: Duration = Duration::from_secs(30);
 
@@ -100,9 +143,28 @@ mod os {
     struct Device {
         content: Free<IPortableDeviceContent>,
         properties: Free<IPortableDeviceProperties>,
-        /// The device has to stay open.
-        _device: Free<IPortableDevice>,
+        device: Free<IPortableDevice>,
+        /// The commands for a part of a file that are left to try. One part at a time.
+        parts: Mutex<&'static [u32]>,
+        line: Arc<Line>,
         folders: Mutex<HashMap<Vec<u8>, (Instant, Vec<Object>)>>,
+    }
+
+    /// The requests to a device go one after another; it gets stuck if they mix. A
+    /// file that is written is one request.
+    #[derive(Default)]
+    struct Line {
+        taken: Mutex<bool>,
+        free: Condvar,
+    }
+
+    struct Turn(Arc<Line>);
+
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            *self.0.taken.lock().unwrap() = false;
+            self.0.free.notify_one();
+        }
     }
 
     static OPEN: Mutex<Option<HashMap<String, Arc<Device>>>> = Mutex::new(None);
@@ -140,6 +202,12 @@ mod os {
             }
             0x8007_0002 | 0x8007_0003 | 0x8007_0490 => not_there(),
             0x8007_0005 => io::Error::new(io::ErrorKind::PermissionDenied, tr("Access is denied")),
+            // Timeout or unreachable: it still shows folders, but sends no files.
+            0x8007_0079 | 0x8007_0141 | 0x8007_05b4 => {
+                forget(phone);
+                set_lost(phone, true);
+                io::Error::new(io::ErrorKind::TimedOut, lost_text())
+            }
             BUSY => io::Error::new(io::ErrorKind::ResourceBusy, tr("The device is busy with another file")),
             0x8007_0032 | 0x8000_4001 => unsupported(),
             c if c >> 16 == 0x8007 => io::Error::from_raw_os_error((c & 0xffff) as i32),
@@ -200,6 +268,9 @@ mod os {
     pub fn list() -> Vec<String> {
         outside(|| {
             let names: Vec<String> = devices().unwrap_or_default().into_iter().map(|d| d.0).collect();
+            let lost = LOST.lock().unwrap().clone();
+            // It has to be taken away to be found again.
+            lost.iter().filter(|p| !names.contains(p)).for_each(|p| set_lost(p, false));
             // The connection to one that is gone would not work after its return.
             if let Some(all) = OPEN.lock().unwrap().as_mut() {
                 all.retain(|name, _| names.contains(name));
@@ -232,7 +303,9 @@ mod os {
             Ok(Device {
                 content: Free(content),
                 properties: Free(properties),
-                _device: Free(device),
+                device: Free(device),
+                parts: Mutex::new(&PARTS),
+                line: Default::default(),
                 folders: Default::default(),
             })
         }
@@ -274,6 +347,15 @@ mod os {
     }
 
     impl Device {
+        fn turn(&self, wait: Duration) -> Win<Turn> {
+            let taken = self.line.taken.lock().unwrap();
+            let (mut taken, _) = self.line.free.wait_timeout_while(taken, wait, |t| *t).unwrap();
+            if std::mem::replace(&mut *taken, true) {
+                return Err(windows::Win32::Foundation::ERROR_BUSY.into());
+            }
+            Ok(Turn(self.line.clone()))
+        }
+
         fn object(v: &IPortableDeviceValues, id: String) -> Object {
             unsafe {
                 let text = |key| v.GetStringValue(key).map(take).ok().filter(|t| !t.is_empty());
@@ -299,6 +381,7 @@ mod os {
         }
 
         fn children(&self, id: &str) -> Win<Vec<Object>> {
+            let _turn = self.turn(SHORT)?;
             let mut out = Vec::new();
             unsafe {
                 let keys: IPortableDeviceKeyCollection =
@@ -376,7 +459,18 @@ mod os {
                 }
             }
             let id = self.id(phone, path)?;
-            let all = self.children(&id).map_err(|e| explain(phone, e))?;
+            let all = match self.children(&id) {
+                Ok(all) => all,
+                Err(e) => {
+                    // It takes a large file now; what was there before is better
+                    // than nothing.
+                    let folders = self.folders.lock().unwrap();
+                    return match folders.get(path).filter(|_| e.code().0 as u32 == BUSY) {
+                        Some((_, all)) => Ok(f(all)),
+                        None => Err(explain(phone, e)),
+                    };
+                }
+            };
             let out = f(&all);
             self.folders.lock().unwrap().insert(path.to_vec(), (Instant::now(), all));
             Ok(out)
@@ -413,9 +507,108 @@ mod os {
             self.folders.lock().unwrap().retain(|p, _| p != path && !p.starts_with(&inside));
         }
 
+        fn command(&self, what: &PROPERTYKEY, fill: impl FnOnce(&IPortableDeviceValues) -> Win<()>) -> Win<IPortableDeviceValues> {
+            unsafe {
+                let ask = values()?;
+                ask.SetGuidValue(&WPD_PROPERTY_COMMON_COMMAND_CATEGORY, &what.fmtid)?;
+                ask.SetUnsignedIntegerValue(&WPD_PROPERTY_COMMON_COMMAND_ID, what.pid)?;
+                fill(&ask)?;
+                let answer = self.device.0.SendCommand(0, &ask)?;
+                answer.GetErrorValue(&WPD_PROPERTY_COMMON_HRESULT)?.ok()?;
+                Ok(answer)
+            }
+        }
+
+        /// One command of MTP that brings data, from the beginning to the end. The
+        /// number tells whether the device has agreed.
+        fn fetch(&self, code: u32, params: &[u32], out: &mut Vec<u8>) -> Win<u32> {
+            unsafe {
+                let list: IPortableDevicePropVariantCollection =
+                    CoCreateInstance(&PortableDevicePropVariantCollection, None, CLSCTX_INPROC_SERVER)?;
+                for p in params {
+                    let mut v = PROPVARIANT::default();
+                    let inner = &mut *v.Anonymous.Anonymous;
+                    inner.vt = VT_UI4;
+                    inner.Anonymous.ulVal = *p;
+                    list.Add(&v)?;
+                }
+                let start = patient(SHORT, || {
+                    self.command(&WPD_COMMAND_MTP_EXT_EXECUTE_COMMAND_WITH_DATA_TO_READ, |v| {
+                        v.SetUnsignedIntegerValue(&WPD_PROPERTY_MTP_EXT_OPERATION_CODE, code)?;
+                        v.SetIPortableDevicePropVariantCollectionValue(&WPD_PROPERTY_MTP_EXT_OPERATION_PARAMS, &list)
+                    })
+                })?;
+                let context = HSTRING::from(take(start.GetStringValue(&WPD_PROPERTY_MTP_EXT_TRANSFER_CONTEXT)?));
+                let total = start.GetUnsignedIntegerValue(&WPD_PROPERTY_MTP_EXT_TRANSFER_TOTAL_DATA_SIZE)? as usize;
+                let mut read = || -> Win<()> {
+                    let mut room = Vec::new();
+                    while out.len() < total {
+                        let want = (total - out.len()).min(1 << 20);
+                        room.resize(want, 0);
+                        let got = self.command(&WPD_COMMAND_MTP_EXT_READ_DATA, |v| {
+                            v.SetStringValue(&WPD_PROPERTY_MTP_EXT_TRANSFER_CONTEXT, &context)?;
+                            v.SetBufferValue(&WPD_PROPERTY_MTP_EXT_TRANSFER_DATA, &room)?;
+                            v.SetUnsignedIntegerValue(&WPD_PROPERTY_MTP_EXT_TRANSFER_NUM_BYTES_TO_READ, want as u32)
+                        })?;
+                        let (mut data, mut len) = (std::ptr::null_mut(), 0);
+                        got.GetBufferValue(&WPD_PROPERTY_MTP_EXT_TRANSFER_DATA, &mut data, &mut len)?;
+                        let n = got.GetUnsignedIntegerValue(&WPD_PROPERTY_MTP_EXT_TRANSFER_NUM_BYTES_READ).unwrap_or(len);
+                        if !data.is_null() {
+                            out.extend_from_slice(std::slice::from_raw_parts(data, n.min(len) as usize));
+                            CoTaskMemFree(Some(data as _));
+                        }
+                        if n == 0 || len == 0 {
+                            return Err(windows::Win32::Foundation::ERROR_READ_FAULT.into());
+                        }
+                    }
+                    Ok(())
+                };
+                let read = read();
+                // Also after an error, or the device waits for ever.
+                let end = self.command(&WPD_COMMAND_MTP_EXT_END_DATA_TRANSFER, |v| {
+                    v.SetStringValue(&WPD_PROPERTY_MTP_EXT_TRANSFER_CONTEXT, &context)
+                });
+                read?;
+                end?.GetUnsignedIntegerValue(&WPD_PROPERTY_MTP_EXT_RESPONSE_CODE)
+            }
+        }
+
+        /// Some bytes of a file, `None` if the device has no command for that. A
+        /// transfer of the whole file must never be left in the middle: after that
+        /// Android does not send any file until the cable is connected again.
+        fn part(&self, id: &str, at: u64, size: u32) -> Win<Option<Vec<u8>>> {
+            // The name of an object is made of its number.
+            let Some(handle) = id.strip_prefix('o').and_then(|n| u32::from_str_radix(n, 16).ok()) else {
+                return Ok(None);
+            };
+            let _turn = self.turn(SHORT)?;
+            let mut left = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+            let (low, high) = (at as u32, (at >> 32) as u32);
+            while let Some(code) = left.first() {
+                let mut out = Vec::new();
+                let answer = match code {
+                    0x95c1 => self.fetch(*code, &[handle, low, high, size], &mut out),
+                    _ if high > 0 => return Ok(None),
+                    _ => self.fetch(*code, &[handle, low, size], &mut out),
+                };
+                match answer {
+                    Ok(OK) => return Ok(Some(out)),
+                    Ok(0x2009) => return Err(windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.into()),
+                    // Not supported: by the device or by the driver.
+                    Ok(0x2005) => {}
+                    Err(e) if matches!(e.code().0 as u32, 0x8000_4001 | 0x8007_0032 | 0x8007_0057) => {}
+                    Ok(_) => return Err(windows::Win32::Foundation::ERROR_READ_FAULT.into()),
+                    Err(e) => return Err(e),
+                }
+                *left = &left[1..];
+            }
+            Ok(None)
+        }
+
         fn delete(&self, phone: &str, path: &[u8]) -> io::Result<()> {
             let id = self.id(phone, path)?;
             let run = || -> Win<()> {
+                let _turn = self.turn(SHORT)?;
                 unsafe {
                     let ids = id_list(std::slice::from_ref(&id))?;
                     let mut results = None;
@@ -528,6 +721,7 @@ mod os {
             let parent = d.id(phone, dir)?;
             let name = String::from_utf8_lossy(name).into_owned();
             let run = || -> Win<String> {
+                let _turn = d.turn(SHORT)?;
                 unsafe {
                     let v = description(&parent, &name)?;
                     v.SetGuidValue(&WPD_OBJECT_CONTENT_TYPE, &WPD_CONTENT_TYPE_FOLDER)?;
@@ -576,6 +770,7 @@ mod os {
             }
             let name = String::from_utf8_lossy(name).into_owned();
             let run = || -> Win<()> {
+                let _turn = d.turn(SHORT)?;
                 unsafe {
                     let v = values()?;
                     v.SetStringValue(&WPD_OBJECT_ORIGINAL_FILE_NAME, &HSTRING::from(&name))?;
@@ -604,6 +799,7 @@ mod os {
             let d = device(phone)?;
             let id = d.id(phone, &[b"/", storage].concat())?;
             let run = || -> Win<(u64, u64)> {
+                let _turn = d.turn(SHORT)?;
                 unsafe {
                     let v = d.properties.0.GetValues(&HSTRING::from(&id), None)?;
                     let get = |key| v.GetUnsignedLargeIntegerValue(key);
@@ -619,15 +815,18 @@ mod os {
     enum State {
         Read {
             id: String,
-            /// Closed at the end of the file: the device handles one file at a time.
-            stream: Option<Free<IStream>>,
-            /// Where the device continues.
-            at: u64,
+            /// What has been read ahead, and where it begins.
+            buf: Vec<u8>,
+            start: u64,
+            /// The size of the next part: more and more if they follow each other.
+            step: u32,
+            /// The whole file if the device cannot send parts.
+            whole: Option<std::fs::File>,
         },
         /// Nothing is there until the first byte or the end.
         New,
         /// The device wants to know the size before the contents.
-        Write { stream: Free<IStream>, left: u64 },
+        Write { stream: Free<IStream>, left: u64, turn: Turn },
         /// The size is not known, so everything is kept here first.
         Keep(std::fs::File),
         Done,
@@ -645,19 +844,28 @@ mod os {
         written: u64,
     }
 
-    /// Another file may be read for a moment, for example by the quick view.
-    fn patient<T>(mut f: impl FnMut() -> Win<T>) -> Win<T> {
-        for _ in 0..20 {
+    /// Archives are read in jumps, others from the beginning to the end.
+    const SMALL: u32 = 64 << 10;
+    const LARGE: u32 = 4 << 20;
+    /// Somebody looks at the screen, or a copy that is ready waits for its turn.
+    const SHORT: Duration = Duration::from_secs(10);
+    const LONG: Duration = Duration::from_secs(600);
+
+    /// The device handles one thing at a time, for example it takes a file.
+    fn patient<T>(wait: Duration, mut f: impl FnMut() -> Win<T>) -> Win<T> {
+        let end = Instant::now() + wait;
+        loop {
             match f() {
-                Err(e) if e.code().0 as u32 == BUSY => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) if e.code().0 as u32 == BUSY && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 other => return other,
             }
         }
-        f()
     }
 
     fn stream(d: &Device, id: &str) -> Win<IStream> {
-        patient(|| unsafe {
+        patient(SHORT, || unsafe {
             let mut out = None;
             let mut best = 0;
             let from = d.content.0.Transfer()?;
@@ -685,8 +893,7 @@ mod os {
                     if stat.kind == FileKind::Dir {
                         return Err(io::ErrorKind::IsADirectory.into());
                     }
-                    let s = stream(&d, &id).map_err(|e| explain(phone, e))?;
-                    file.state = State::Read { id, stream: Some(Free(s)), at: 0 };
+                    file.state = State::Read { id, buf: Vec::new(), start: 0, step: SMALL, whole: None };
                     file.size = Some(stat.size);
                     return Ok(file);
                 }
@@ -708,22 +915,25 @@ mod os {
             })
         }
 
-        /// Tells what will be written, so that nothing has to be kept here first.
-        pub fn expect(&mut self, size: u64, modified: Option<SystemTime>) {
+        /// Tells what will be written. If the size is known, nothing has to be kept
+        /// here first.
+        pub fn expect(&mut self, size: Option<u64>, modified: Option<SystemTime>) {
             if let State::New = self.state {
-                (self.size, self.modified) = (Some(size), modified);
+                (self.size, self.modified) = (size, modified);
             }
         }
 
         /// Asks the device to take a file.
-        fn start(&self, size: u64, wait: bool) -> io::Result<IStream> {
+        fn start(&self, size: u64, wait: bool) -> io::Result<(IStream, Turn)> {
             let d = device(&self.phone)?;
             if d.find(&self.phone, &self.path, |_| ()).is_ok() {
                 d.delete(&self.phone, &self.path)?;
             }
             let (dir, name) = split(&self.path);
             let parent = d.id(&self.phone, dir)?;
-            let run = || -> Win<IStream> {
+            let wait = if wait { LONG } else { Duration::ZERO };
+            let run = || -> Win<(IStream, Turn)> {
+                let turn = d.turn(wait)?;
                 let ask = || unsafe {
                     let v = description(&parent, &String::from_utf8_lossy(name))?;
                     v.SetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE, size)?;
@@ -740,9 +950,26 @@ mod os {
                     d.content.0.CreateObjectWithPropertiesAndData(&v, &mut out, &mut 0, std::ptr::null_mut())?;
                     out.ok_or_else(windows::core::Error::empty)
                 };
-                if wait { patient(ask) } else { ask() }
+                patient(wait, ask).map(|s| (s, turn))
             };
             run().map_err(|e| explain(&self.phone, e))
+        }
+
+        /// Ends a file that will not be complete. The device has been told the size
+        /// and gets so many bytes, or it would not answer any more.
+        fn give_up(&self, stream: Free<IStream>, mut left: u64, turn: Turn) {
+            let nothing = vec![0; 1 << 20];
+            while left > 0 {
+                match push(&stream.0, &nothing[..left.min(1 << 20) as usize]) {
+                    Ok(n) => left -= n as u64,
+                    Err(_) => return,
+                }
+            }
+            let done = self.finish(&stream.0, 0).is_ok();
+            drop((stream, turn));
+            if done {
+                let _ = device(&self.phone).and_then(|d| d.delete(&self.phone, &self.path));
+            }
         }
 
         fn finish(&self, stream: &IStream, size: u64) -> io::Result<()> {
@@ -761,52 +988,50 @@ mod os {
             Ok(())
         }
 
-        pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let (phone, place, size) = (self.phone.clone(), self.place, self.size);
-            let State::Read { id, stream: from, at } = &mut self.state else { return Err(unsupported()) };
-            if buf.is_empty() || size.is_some_and(|s| place >= s) {
+        pub fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+            let (phone, place) = (&self.phone, self.place);
+            let State::Read { id, buf, start, step, whole } = &mut self.state else { return Err(unsupported()) };
+            let size = self.size.unwrap_or(0);
+            if to.is_empty() || place >= size {
                 return Ok(0);
             }
-            let n = outside(|| -> io::Result<usize> {
-                let fail = |e| explain(&phone, e);
-                if let Some(s) = from.as_ref().filter(|_| *at != place) {
-                    let to = i64::try_from(place).map_err(|_| io::ErrorKind::InvalidInput)?;
-                    let whole: &Free<IStream> = s;
-                    if unsafe { whole.0.Seek(to, STREAM_SEEK_SET, None) }.is_ok() {
-                        *at = place;
-                    } else if *at > place {
-                        *from = None;
-                    }
+            let end = *start + buf.len() as u64;
+            if whole.is_none() && !(*start..end).contains(&place) {
+                *step = if place == end && !buf.is_empty() { (*step * 2).min(LARGE) } else { SMALL };
+                let want = (size - place).min(*step as u64) as u32;
+                let fail = |e| explain(phone, e);
+                (*buf, *whole) = outside(|| {
+                    let d = device(phone)?;
+                    Ok::<_, io::Error>(match d.part(id, place, want).map_err(fail)? {
+                        Some(part) => {
+                            set_lost(phone, false);
+                            (part, None)
+                        }
+                        None => (Vec::new(), Some(copy(&d, id).map_err(fail)??)),
+                    })
+                })?;
+                *start = place;
+            }
+            let n = match whole {
+                Some(f) => {
+                    io::Seek::seek(f, SeekFrom::Start(place))?;
+                    io::Read::read(f, to)?
                 }
-                // Not every device can jump back: from the beginning then.
-                if from.is_none() {
-                    let s = stream(&*device(&phone)?, id).map_err(fail)?;
-                    (*from, *at) = (Some(Free(s)), 0);
+                None => {
+                    let ready = buf.get((place - *start) as usize..).unwrap_or_default();
+                    let n = ready.len().min(to.len());
+                    to[..n].copy_from_slice(&ready[..n]);
+                    n
                 }
-                let Some(Free(s)) = from.as_ref() else { return Ok(0) };
-                let mut skip = Vec::new();
-                while *at < place {
-                    skip.resize((place - *at).min(256 << 10) as usize, 0);
-                    match pull(s, &mut skip).map_err(fail)? {
-                        0 => return Ok(0),
-                        n => *at += n as u64,
-                    }
-                }
-                let n = pull(s, buf).map_err(fail)?;
-                *at += n as u64;
-                if n == 0 || size.is_some_and(|size| *at >= size) {
-                    *from = None;
-                }
-                Ok(n)
-            })?;
+            };
             self.place += n as u64;
             Ok(n)
         }
 
         pub fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             if let State::New = self.state {
-                self.state = match self.size.map(|n| (n, outside(|| self.start(n, false).map(Free)))) {
-                    Some((left, Ok(stream))) => State::Write { stream, left },
+                self.state = match self.size.map(|n| (n, outside(|| self.start(n, false).map(|(s, turn)| (Free(s), turn))))) {
+                    Some((left, Ok((stream, turn)))) => State::Write { stream, left, turn },
                     // The source may be on the same device: read to the end first.
                     Some((_, Err(e))) if e.kind() == io::ErrorKind::ResourceBusy => State::Keep(tempfile::tempfile()?),
                     Some((_, Err(e))) => return Err(e),
@@ -815,7 +1040,7 @@ mod os {
             }
             let n = match &mut self.state {
                 State::Keep(f) => io::Write::write(f, buf)?,
-                State::Write { stream, left } => {
+                State::Write { stream, left, .. } => {
                     if buf.len() as u64 > *left {
                         return Err(io::Error::other(tr("The file has changed while it was copied")));
                     }
@@ -838,18 +1063,18 @@ mod os {
                     if self.size.unwrap_or(0) > 0 {
                         return Err(io::ErrorKind::UnexpectedEof.into());
                     }
-                    self.finish(&self.start(0, true)?, 0)
+                    self.finish(&self.start(0, true)?.0, 0)
                 }),
                 State::Write { left: 1.., .. } => Err(io::ErrorKind::UnexpectedEof.into()),
-                State::Write { stream, .. } => outside(|| {
-                    let s = stream;
+                State::Write { stream, turn, .. } => outside(|| {
+                    let (s, _turn) = (stream, turn);
                     self.finish(&s.0, self.written)
                 }),
                 State::Keep(mut f) => {
                     use std::io::{Read, Seek};
                     f.rewind()?;
                     outside(|| {
-                        let to = self.start(self.written, true)?;
+                        let (to, _turn) = self.start(self.written, true)?;
                         let mut buf = vec![0; 256 << 10];
                         loop {
                             let n = f.read(&mut buf)?;
@@ -908,13 +1133,27 @@ mod os {
         fn drop(&mut self) {
             // The streams end in a thread that may use them.
             let state = std::mem::replace(&mut self.state, State::Done);
-            let stream = match state {
-                State::Read { stream, .. } => stream,
-                State::Write { stream, .. } => Some(stream),
-                _ => None,
-            };
-            if stream.is_some() {
-                outside(move || drop(stream));
+            if let State::Write { stream, left, turn } = state {
+                outside(|| self.give_up(stream, left, turn));
+            }
+        }
+    }
+
+    /// The file as a whole, to the very end.
+    fn copy(d: &Device, id: &str) -> Win<io::Result<std::fs::File>> {
+        let _turn = d.turn(SHORT)?;
+        let from = stream(d, id)?;
+        let mut kept = tempfile::tempfile();
+        let mut buf = vec![0; 1 << 20];
+        loop {
+            let n = pull(&from, &mut buf)?;
+            if n == 0 {
+                return Ok(kept);
+            }
+            // A full disk is no reason to stop the device in the middle.
+            let done = kept.as_mut().map(|f| io::Write::write_all(f, &buf[..n]));
+            if let Ok(Err(e)) = done {
+                kept = Err(e);
             }
         }
     }
@@ -994,7 +1233,7 @@ mod os {
             unsupported()
         }
 
-        pub fn expect(&mut self, _: u64, _: Option<SystemTime>) {
+        pub fn expect(&mut self, _: Option<u64>, _: Option<SystemTime>) {
             match *self {}
         }
 

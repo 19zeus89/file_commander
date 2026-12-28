@@ -22,7 +22,7 @@ export struct FileIcon { image: image, side: length }
 export struct TabInfo { title: string, locked: bool }
 /// `computer` is 0 for a drive of this computer; for another one it tells about
 /// the connection: 1 none, 2 is being made, 3 works, 4 lost. 5 is a phone, 6 the
-/// network.
+/// network, 7 a phone whose cable has to be connected again.
 export struct DriveInfo { label: string, tip: string, removable: bool, active: bool, computer: int }
 export struct BriefColumn { first: int, rows: [FileRow] }
 
@@ -459,10 +459,10 @@ export component FilePanel inherits Rectangle {
                                 alignment: center;
                                 Icon {
                                     size: d.computer == 4 ? 16px : 14px;
-                                    source: d.computer == 4 ? Icons.computerlost : d.computer == 5 ? Icons.phone
+                                    source: d.computer == 4 ? Icons.computerlost : d.computer == 5 || d.computer == 7 ? Icons.phone
                                         : d.computer == 6 ? Icons.network : d.computer > 0 ? Icons.computer
                                         : d.removable ? Icons.usb : Icons.drive;
-                                    tint: d.computer == 4 ? Theme.danger : d.computer == 3 ? Theme.success
+                                    tint: d.computer == 4 || d.computer == 7 ? Theme.danger : d.computer == 3 ? Theme.success
                                         : d.active ? Theme.text : Theme.text-secondary;
                                     // Breathes while the connection is being made.
                                     opacity: d.computer == 2 ? 0.6 + 0.4 * sin(360deg * mod(animation-tick(), 1.2s) / 1.2s) : 1.0;

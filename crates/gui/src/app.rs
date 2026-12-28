@@ -9,7 +9,7 @@ use commander_core::drives::{Drive, DriveKind};
 use commander_core::ops::{Answer, Job, Op, Phase, Progress};
 use commander_core::panel::{Load, Loaded, Panel, Tab};
 use commander_core::watch::Watcher;
-use commander_core::{archive, format, fs, fsutil, network, ssh, tr, vfs, Entry, Location};
+use commander_core::{archive, format, fs, fsutil, network, phone, ssh, tr, vfs, Entry, Location};
 use commander_ui::{
     DriveInfo, FieldKind, FileRow, MainWindow, OpInfo, PanelState, Panels, TabInfo, View, SystemMenu,
 };
@@ -572,6 +572,7 @@ impl App {
                 active: here.as_ref() == Some(&d.path),
                 computer: match d.kind {
                     DriveKind::Remote => crate::computers::status_number(&d.label),
+                    DriveKind::Phone if phone::is_lost(&d.label) => 7,
                     DriveKind::Phone => 5,
                     DriveKind::Network => 6,
                     _ => 0,
@@ -1081,6 +1082,12 @@ impl App {
             let name = name.to_string();
             post(move |app| app.computer_changed(&name, status));
         });
+        phone::listen(|| {
+            post(|app| {
+                app.sync_drives(0);
+                app.sync_drives(1);
+            });
+        });
         let win = &self.win;
         macro_rules! on {
             ($obj:expr, $name:ident, |$app:ident $(, $arg:ident)*| $body:expr) => {{
@@ -1251,6 +1258,10 @@ impl App {
             return self.go_computer(side, &drive.label);
         }
         // As in the original: return to the last directory used on the drive.
+        if drive.kind == DriveKind::Phone && phone::is_lost(&drive.label) {
+            // The folders are only what Windows remembers.
+            self.toast(phone::lost_text());
+        }
         let always_root = matches!(drive.kind, DriveKind::Home | DriveKind::Network);
         let last = self.cfg.borrow().dir_history.iter().find(|d| drive.has(d) && !always_root).cloned();
         let here = drive.has(&self.location(side).work_dir());
@@ -1282,6 +1293,9 @@ impl App {
 pub fn drive_tip(d: &Drive) -> String {
     if d.kind == DriveKind::Remote {
         return format!("{}  {}", d.volume, crate::computers::status_text(&d.label));
+    }
+    if d.kind == DriveKind::Phone && phone::is_lost(&d.label) {
+        return phone::lost_text();
     }
     let mut s = if d.kind == DriveKind::Network { d.label.clone() } else { fs::show(&d.path) };
     if !d.volume.is_empty() {

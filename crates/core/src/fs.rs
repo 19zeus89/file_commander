@@ -721,7 +721,9 @@ impl File {
     pub fn expect(&mut self, from: &File) -> io::Result<()> {
         if let File::Phone(f) = self {
             let m = from.metadata()?;
-            f.expect(m.len(), m.modified().ok());
+            // A phone cannot send and take at the same time.
+            let size = (!matches!(from, File::Phone(_))).then(|| m.len());
+            f.expect(size, m.modified().ok());
         }
         Ok(())
     }

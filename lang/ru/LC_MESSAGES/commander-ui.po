@@ -1656,3 +1656,9 @@ msgstr "Устройство не показывает файлы. Разбло�
 
 msgid "The file has changed while it was copied"
 msgstr "Файл изменился во время копирования"
+
+msgid "The device has stopped sending files. Disconnect the cable and connect it again"
+msgstr "Устройство перестало передавать файлы. Отключите кабель и подключите его снова"
+
+msgid "Connect the cable again"
+msgstr "Переподключите кабель"

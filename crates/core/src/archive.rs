@@ -34,7 +34,7 @@ pub const PACK_FORMATS: [&str; 6] = ["zip", "7z", "tar", "tar.gz", "tar.xz", "ta
 pub fn detect(path: &Path) -> Option<Format> {
     let name = path.file_name()?.to_string_lossy().to_lowercase();
     let ends = |list: &[&str]| list.iter().any(|e| name.ends_with(e));
-    Some(if ends(&[".zip", ".jar", ".war", ".apk", ".cbz", ".xpi", ".whl", ".nupkg", ".vsix"]) {
+    Some(if ends(&[".zip", ".jar", ".war", ".apk", ".xapk", ".apks", ".apkm", ".cbz", ".xpi", ".whl", ".nupkg", ".vsix"]) {
         Format::Zip
     } else if ends(&[".7z"]) {
         Format::SevenZ

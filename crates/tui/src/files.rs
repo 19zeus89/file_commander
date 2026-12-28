@@ -360,6 +360,9 @@ impl App {
                 format!("{:<6} {:<20} {state}", d.label, d.volume)
             }
             _ if d.kind == DriveKind::Network => d.label.clone(),
+            _ if d.kind == DriveKind::Phone && commander_core::phone::is_lost(&d.label) => {
+                format!("{}  {}", d.label, tr("Connect the cable again"))
+            }
             0 => format!("{:<6} {}", d.label, fs::show(&d.path)),
             t => format!(
                 "{:<6} {:<20} {} / {}",
