@@ -1,4 +1,4 @@
-import { LineEdit, ProgressIndicator } from "std-widgets.slint";
+import { Button, LineEdit, ProgressIndicator } from "std-widgets.slint";
 import { Keys, Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Card, Icon, ToolButton, VLine } from "widgets.slint";
@@ -35,6 +35,16 @@ export struct OpInfo {
     detail: string,
     paused: bool,
     waiting: bool,
+}
+
+// A search without its window.
+export struct SearchCard {
+    id: int,
+    title: string,
+    detail: string,
+    place: string,
+    running: bool,
+    found: int,
 }
 
 component MenuBarButton inherits Rectangle {
@@ -142,6 +152,60 @@ component OpCard inherits Rectangle {
     }
 }
 
+component SearchCardView inherits Rectangle {
+    in property <SearchCard> info;
+    callback open;
+    callback to-panel;
+    callback stop;
+    callback close;
+    border-radius: 8px;
+    background: Theme.flyout;
+    border-width: 1px;
+    border-color: Theme.flyout-border;
+    drop-shadow-blur: 16px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: Theme.shadow;
+    // Clicks do not go to the files below.
+    TouchArea { double-clicked => { root.open(); } }
+    VerticalLayout {
+        padding: 14px;
+        padding-top: 8px;
+        spacing: 5px;
+        HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                Icon { size: 14px; source: Icons.search; }
+            }
+            Text {
+                text: root.info.title;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            ToolButton {
+                icon: Icons.close;
+                icon-size: 12px;
+                tip: @tr("Close");
+                clicked => { root.close(); }
+            }
+        }
+        Text { text: root.info.detail; font-size: 12px; color: Theme.text-secondary; overflow: elide; }
+        if root.info.running: Text { text: root.info.place; font-size: 12px; color: Theme.text-tertiary; overflow: elide; }
+        if root.info.running: ProgressIndicator { indeterminate: true; }
+        HorizontalLayout {
+            padding-top: 4px;
+            spacing: 8px;
+            Button { text: @tr("Expand"); primary: true; clicked => { root.open(); } }
+            Button { text: @tr("To panel"); enabled: root.info.found > 0; clicked => { root.to-panel(); } }
+            if root.info.running: Button { text: @tr("Stop"); clicked => { root.stop(); } }
+            Button { text: @tr("Close"); clicked => { root.close(); } }
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     in property <string> caption: "Commander";
     title: root.caption;
@@ -180,6 +244,11 @@ export component MainWindow inherits Window {
     in property <DialogState> dialog;
     in property <[Field]> dialog-fields;
     in property <[OpInfo]> operations;
+    in property <[SearchCard]> searches;
+    callback search-open(int);
+    callback search-to-panel(int);
+    callback search-stop(int);
+    callback search-close(int);
     in property <bool> quick-open;
     // The side covered by the quick view.
     in property <int> quick-side: 1;
@@ -449,6 +518,13 @@ export component MainWindow inherits Window {
             info: op;
             pause => { root.op-pause(i); }
             stop => { root.op-stop(i); }
+        }
+        for s in root.searches: SearchCardView {
+            info: s;
+            open => { root.search-open(s.id); }
+            to-panel => { root.search-to-panel(s.id); }
+            stop => { root.search-stop(s.id); }
+            close => { root.search-close(s.id); }
         }
     }
 

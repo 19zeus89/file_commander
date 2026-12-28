@@ -7,24 +7,98 @@ use commander_core::config::Template;
 use commander_core::drives::DriveKind;
 use commander_core::search::{self, Found, Query, Search};
 use commander_core::{format, fs, tr, vfs, Entry, Location};
-use commander_ui::{Calendar, SearchAttribute, SearchForm, SearchPlace, SearchRow, SearchWindow};
-use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use commander_ui::{Calendar, SearchAttribute, SearchCard, SearchForm, SearchPlace, SearchRow, SearchWindow};
+use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-struct SearchTool {
+/// The rows are made only for the part of the list that is seen.
+#[derive(Default)]
+struct Rows {
+    found: RefCell<Vec<Found>>,
+    /// The folder that is searched; the rows show the folders below it.
+    root: RefCell<PathBuf>,
+    notify: ModelNotify,
+}
+
+impl Rows {
+    fn clear(&self) {
+        self.found.borrow_mut().clear();
+        self.notify.reset();
+    }
+
+    fn extend(&self, more: Vec<Found>) {
+        let at = self.found.borrow().len();
+        let count = more.len();
+        if count > 0 {
+            self.found.borrow_mut().extend(more);
+            self.notify.row_added(at, count);
+        }
+    }
+
+    /// The folder of a file below the one that is searched, or all of it.
+    fn folder_of(&self, f: &Found) -> String {
+        let full = f.place().0.display();
+        let root = fs::show(&self.root.borrow());
+        match full.strip_prefix(root.trim_end_matches(['\\', '/'])) {
+            Some("") => ".".into(),
+            Some(rest) if rest.starts_with(['\\', '/']) => match rest.trim_matches(['\\', '/']) {
+                "" => ".".into(),
+                rest => rest.to_string(),
+            },
+            _ => full,
+        }
+    }
+}
+
+impl Model for Rows {
+    type Data = SearchRow;
+
+    fn row_count(&self) -> usize {
+        self.found.borrow().len()
+    }
+
+    fn row_data(&self, row: usize) -> Option<SearchRow> {
+        let found = self.found.borrow();
+        let f = found.get(row)?;
+        Some(SearchRow {
+            name: f.name().into(),
+            folder: self.folder_of(f).into(),
+            path: f.show().into(),
+            size: if f.is_dir { tr("Folder") } else { format::human(f.size) }.into(),
+            date: format::date(f.modified).into(),
+            group: f.group as i32,
+        })
+    }
+
+    fn model_tracker(&self) -> &dyn ModelTracker {
+        &self.notify
+    }
+}
+
+/// What can be done with the card of a search in the main window.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Card {
+    Open,
+    ToPanel,
+    Stop,
+    Close,
+}
+
+pub struct SearchTool {
+    /// Of the card.
+    id: i32,
+    in_background: Cell<bool>,
     win: SearchWindow,
     app: std::rc::Weak<App>,
     search: RefCell<Option<Search>>,
-    found: RefCell<Vec<Found>>,
-    rows: Rc<VecModel<SearchRow>>,
+    rows: Rc<Rows>,
     /// What was selected in the panel.
     selected: Vec<PathBuf>,
     folder: String,
-    root: RefCell<PathBuf>,
     /// The conditions of what is shown.
     last: RefCell<(Query, bool)>,
     /// The year and the month that the calendar shows, and the chosen day.
@@ -156,17 +230,17 @@ pub fn open(app: &Rc<App>) {
     win.set_time_units(list(search::TIME_UNITS.map(tr)));
     win.set_size_units(list(search::SIZE_UNITS.map(tr)));
     win.global::<Calendar>().set_week(list(["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map(tr)));
-    let rows = Rc::new(VecModel::default());
+    let rows = Rc::new(Rows::default());
     win.set_results(ModelRc::from(rows.clone()));
     let t = Rc::new(SearchTool {
+        id: next_id(),
+        in_background: Cell::new(false),
         win,
         app: Rc::downgrade(app),
         search: Default::default(),
-        found: Default::default(),
         rows,
         selected,
         folder,
-        root: Default::default(),
         last: Default::default(),
         month: Default::default(),
         day: Default::default(),
@@ -197,6 +271,7 @@ pub fn open(app: &Rc<App>) {
     on!(on_view, |me, i| me.view(i));
     on!(on_edit, |me, i| me.edit(i));
     on!(on_to_panel, |me| me.to_panel());
+    on!(on_to_background, |me| me.to_background());
     on!(on_browse, |me| me.browse());
     on!(on_open_places, |me| me.show_places());
     on!(on_toggle_place, |me, i| me.toggle_place(i));
@@ -229,6 +304,26 @@ pub fn open(app: &Rc<App>) {
     });
     drop(calendar);
     t.show(app);
+}
+
+fn next_id() -> i32 {
+    static LAST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// A button of a card.
+pub fn on_card(app: &Rc<App>, id: i32, what: Card) {
+    let Some(me) = app.searches.borrow().iter().find(|s| s.id == id).cloned() else { return };
+    match what {
+        Card::Open => me.expand(app),
+        Card::ToPanel => me.to_panel(),
+        Card::Stop => {
+            if let Some(s) = me.search.borrow().as_ref() {
+                s.stop();
+            }
+        }
+        Card::Close => me.drop_card(app),
+    }
 }
 
 fn today() -> chrono::NaiveDate {
@@ -397,6 +492,66 @@ impl SearchTool {
         }
     }
 
+    // ------------------------------------------------------------ Background
+
+    /// The window goes away, the search goes on in a card.
+    fn to_background(self: &Rc<Self>) {
+        let Some(app) = self.app.upgrade() else { return };
+        if self.in_background.replace(true) {
+            return;
+        }
+        let gone = Rc::as_ptr(self) as *const ();
+        app.windows.borrow_mut().retain(|w| Rc::as_ptr(w) as *const () != gone);
+        app.searches.borrow_mut().push(self.clone());
+        let (scanned, current) = match self.search.borrow().as_ref().map(|s| s.poll(usize::MAX)) {
+            Some(s) => (s.scanned, s.current),
+            None => Default::default(),
+        };
+        self.show_card(scanned, &current);
+        let _ = self.win.hide();
+    }
+
+    fn show_card(&self, scanned: u64, current: &str) {
+        let Some(app) = self.app.upgrade() else { return };
+        let running = self.win.get_running();
+        let found = self.rows.row_count();
+        let q = &self.last.borrow().0;
+        let what = if q.with_text { format!("{}, \"{}\"", q.masks, q.text) } else { q.masks.clone() };
+        let state = if running { String::new() } else { format!("{}  ·  ", tr("Finished")) };
+        let card = SearchCard {
+            id: self.id,
+            title: format!("{}: {what} — {}", tr("Search"), self.win.get_form().folder).into(),
+            detail: format!("{state}{}: {found}  ·  {}: {scanned}", tr("Found"), tr("checked")).into(),
+            place: current.into(),
+            running,
+            found: found as i32,
+        };
+        let cards = &app.search_cards;
+        match cards.iter().position(|c| c.id == self.id) {
+            Some(i) => cards.set_row_data(i, card),
+            None => cards.push(card),
+        }
+    }
+
+    fn remove_card(&self, app: &App) {
+        self.in_background.set(false);
+        app.searches.borrow_mut().retain(|s| s.id != self.id);
+        if let Some(i) = app.search_cards.iter().position(|c| c.id == self.id) {
+            app.search_cards.remove(i);
+        }
+    }
+
+    /// The search ends together with its card.
+    fn drop_card(self: &Rc<Self>, app: &Rc<App>) {
+        self.remove_card(app);
+        self.close();
+    }
+
+    fn expand(self: &Rc<Self>, app: &Rc<App>) {
+        self.remove_card(app);
+        self.clone().show(app);
+    }
+
     // ------------------------------------------------------------ Results
 
     fn say(&self, text: String) {
@@ -432,7 +587,7 @@ impl SearchTool {
             Err(e) => return self.fail(e),
         };
         // ".." of the results leads there.
-        *self.root.borrow_mut() = match first.parent() {
+        *self.rows.root.borrow_mut() = match first.parent() {
             Some(p) if is_file || self.win.get_form().only_selected => p.to_path_buf(),
             _ => first,
         };
@@ -442,8 +597,7 @@ impl SearchTool {
         self.show_history();
         *self.last.borrow_mut() = (q, self.win.get_form().only_selected);
         *self.search.borrow_mut() = Some(Search::start(params));
-        self.found.borrow_mut().clear();
-        self.rows.set_vec(Vec::new());
+        self.rows.clear();
         self.win.set_found(0);
         self.win.set_current(0);
         self.win.set_running(true);
@@ -457,7 +611,7 @@ impl SearchTool {
     }
 
     fn enter(self: &Rc<Self>) {
-        if self.found.borrow().is_empty() || (self.query(), self.win.get_form().only_selected) != *self.last.borrow() {
+        if self.rows.row_count() == 0 || (self.query(), self.win.get_form().only_selected) != *self.last.borrow() {
             self.start();
         } else {
             self.go(self.win.get_current());
@@ -465,18 +619,10 @@ impl SearchTool {
     }
 
     fn poll(&self) {
-        let known = self.found.borrow().len();
+        let known = self.rows.row_count();
         let Some(s) = self.search.borrow().as_ref().map(|s| s.poll(known)) else { return };
-        self.rows.extend(s.found.iter().map(|f| SearchRow {
-            name: f.name().into(),
-            folder: self.folder_of(f).into(),
-            path: f.show().into(),
-            size: if f.is_dir { tr("Folder") } else { format::human(f.size) }.into(),
-            date: format::date(f.modified).into(),
-            group: f.group as i32,
-        }));
-        self.found.borrow_mut().extend(s.found);
-        let count = self.found.borrow().len();
+        self.rows.extend(s.found);
+        let count = self.rows.row_count();
         self.win.set_found(count as i32);
         let total = format!("{}: {count}", tr("Found"));
         if s.finished {
@@ -486,31 +632,21 @@ impl SearchTool {
         } else {
             self.say(format!("{total}   {}", s.current));
         }
-    }
-
-    /// The folder of a file below the one that is searched, or all of it.
-    fn folder_of(&self, f: &Found) -> String {
-        let full = f.place().0.display();
-        let root = fs::show(&self.root.borrow());
-        match full.strip_prefix(root.trim_end_matches(['\\', '/'])) {
-            Some("") => ".".into(),
-            Some(rest) if rest.starts_with(['\\', '/']) => match rest.trim_matches(['\\', '/']) {
-                "" => ".".into(),
-                rest => rest.to_string(),
-            },
-            _ => full,
+        if self.in_background.get() {
+            self.show_card(s.scanned, &s.current);
         }
     }
 
     fn at(&self, i: i32) -> Option<Found> {
-        self.found.borrow().get(usize::try_from(i).ok()?).cloned()
+        self.rows.found.borrow().get(usize::try_from(i).ok()?).cloned()
     }
 
     fn go(self: &Rc<Self>, i: i32) {
         let (Some(f), Some(app)) = (self.at(i), self.app.upgrade()) else { return };
         let (location, name) = f.place();
         app.go(app.active.get(), location, name);
-        forget(&app, self);
+        // The other results stay at hand.
+        self.to_background();
     }
 
     fn view(&self, i: i32) {
@@ -538,11 +674,14 @@ impl SearchTool {
         let Some(app) = self.app.upgrade() else { return };
         let location = Location::Results {
             title: format!("{}: {}", tr("Search results"), self.win.get_form().masks),
-            items: Arc::new(Found::paths(&self.found.borrow())),
-            origin: self.root.borrow().clone(),
+            items: Arc::new(Found::paths(&self.rows.found.borrow())),
+            origin: self.rows.root.borrow().clone(),
         };
         app.go(app.active.get(), location, None);
-        forget(&app, self);
+        // A card stays until it is closed.
+        if !self.in_background.get() {
+            forget(&app, self);
+        }
     }
 }
 

@@ -1890,3 +1890,12 @@ msgstr "История"
 
 msgid "Error in the regular expression"
 msgstr "Ошибка в регулярном выражении"
+
+msgid "Expand"
+msgstr "Развернуть"
+
+msgid "To background"
+msgstr "В фон"
+
+msgid "Finished"
+msgstr "Завершён"

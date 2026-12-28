@@ -11,7 +11,7 @@ use commander_core::panel::{Load, Loaded, Panel, Tab};
 use commander_core::watch::Watcher;
 use commander_core::{archive, format, fs, fsutil, network, phone, ssh, tr, vfs, Entry, Location};
 use commander_ui::{
-    DriveInfo, FieldKind, FileRow, MainWindow, OpInfo, PanelState, Panels, TabInfo, View, SystemMenu,
+    DriveInfo, FieldKind, FileRow, MainWindow, OpInfo, PanelState, Panels, SearchCard, TabInfo, View, SystemMenu,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
@@ -63,6 +63,9 @@ pub struct App {
     pub system_menu: RefCell<(String, Vec<bool>)>,
     ops: RefCell<Vec<Running>>,
     cards: Rc<VecModel<OpInfo>>,
+    /// Searches without a window.
+    pub searches: RefCell<Vec<Rc<crate::search::SearchTool>>>,
+    pub search_cards: Rc<VecModel<SearchCard>>,
     timer: Timer,
     toast_timer: Timer,
     logins: RefCell<network::Logins>,
@@ -251,6 +254,8 @@ impl App {
             system_menu: Default::default(),
             ops: Default::default(),
             cards: Rc::new(VecModel::default()),
+            searches: Default::default(),
+            search_cards: Rc::new(VecModel::default()),
             timer: Timer::default(),
             toast_timer: Timer::default(),
             logins: RefCell::default(),
@@ -287,6 +292,7 @@ impl App {
             app.rows.borrow_mut()[side] = Some(rows);
         }
         app.win.set_operations(ModelRc::from(app.cards.clone()));
+        app.win.set_searches(ModelRc::from(app.search_cards.clone()));
         app
     }
 
@@ -296,6 +302,7 @@ impl App {
         for w in self.windows.take() {
             w.close();
         }
+        self.searches.take();
         self.close_pane();
         for r in self.ops.borrow().iter() {
             r.op.cancel();
@@ -1212,6 +1219,10 @@ impl App {
         on!(win, on_menu_opened, |app, i, x, y| app.main_menu(i as usize, x, y));
         on!(win, on_run_command, |app, text| app.run_command_line(&text));
         on!(win, on_command_key, |app, text, ctrl| app.command_line_key(&text, ctrl));
+        on!(win, on_search_open, |app, id| crate::search::on_card(&app, id, crate::search::Card::Open));
+        on!(win, on_search_to_panel, |app, id| crate::search::on_card(&app, id, crate::search::Card::ToPanel));
+        on!(win, on_search_stop, |app, id| crate::search::on_card(&app, id, crate::search::Card::Stop));
+        on!(win, on_search_close, |app, id| crate::search::on_card(&app, id, crate::search::Card::Close));
         on!(win, on_op_pause, |app, i| {
             if let Some(r) = app.ops.borrow().get(i as usize) {
                 r.op.set_paused(!r.op.is_paused());

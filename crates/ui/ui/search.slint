@@ -83,6 +83,8 @@ component HistoryEdit inherits Rectangle {
     in property <bool> enabled: true;
     callback accepted;
     callback edited;
+    // Up and Down belong to the results.
+    callback step(int);
     property <int> current: -1;
     horizontal-stretch: 1;
 
@@ -100,6 +102,10 @@ component HistoryEdit inherits Rectangle {
     FocusScope {
         capture-key-pressed(e) => {
             if (e.text == Key.DownArrow && e.modifiers.alt) { root.drop(); return accept; }
+            if (e.text == Key.DownArrow) { root.step(1); return accept; }
+            if (e.text == Key.UpArrow) { root.step(-1); return accept; }
+            if (e.text == Key.PageDown) { root.step(10); return accept; }
+            if (e.text == Key.PageUp) { root.step(-10); return accept; }
             return reject;
         }
         HorizontalLayout {
@@ -369,6 +375,8 @@ export component SearchWindow inherits Window {
     callback view(int);
     callback edit(int);
     callback to-panel();
+    // The search goes on in a small card of the main window.
+    callback to-background();
     callback leave();
     callback browse();
     callback open-places();
@@ -387,6 +395,15 @@ export component SearchWindow inherits Window {
     // The field with the focus is gone with its page.
     changed page => { scope.focus(); }
 
+    function step(by: int) { root.current = max(0, min(root.current + by, root.found - 1)); }
+    // Straight away, without the animation of the list.
+    function scroll(by: length) {
+        list.content-y = max(min(list.visible-height - root.found * 28px, 0px), min(0px, list.content-y + by));
+    }
+
+    // The wheel moves the results wherever the pointer is.
+    TouchArea { scroll-event(e) => { root.scroll(e.delta-y); return accept; } }
+
     scope := FocusScope {
         capture-key-pressed(e) => {
             if (e.modifiers.control && e.text == Key.PageDown) { root.page = mod(root.page + 1, 3); return accept; }
@@ -398,8 +415,10 @@ export component SearchWindow inherits Window {
             if (e.text == Key.F3) { root.view(root.current); return accept; }
             if (e.text == Key.F4) { root.edit(root.current); return accept; }
             if (e.text == Key.F9) { root.run(); return accept; }
-            if (e.text == Key.DownArrow) { root.current = min(root.current + 1, root.found - 1); return accept; }
-            if (e.text == Key.UpArrow) { root.current = max(root.current - 1, 0); return accept; }
+            if (e.text == Key.DownArrow) { root.step(1); return accept; }
+            if (e.text == Key.UpArrow) { root.step(-1); return accept; }
+            if (e.text == Key.PageDown) { root.step(10); return accept; }
+            if (e.text == Key.PageUp) { root.step(-10); return accept; }
             if (e.text == Key.Return) { root.enter(); return accept; }
             return reject;
         }
@@ -437,6 +456,7 @@ export component SearchWindow inherits Window {
                             placeholder: "*.txt;*.md|*.bak";
                             init => { self.select(); }
                             accepted => { root.run(); }
+                            step(by) => { root.step(by); }
                         }
                         CheckBox { text: @tr("Regular expression"); checked <=> root.form.name-regex; }
                     }
@@ -449,6 +469,7 @@ export component SearchWindow inherits Window {
                             history: root.old-folders;
                             enabled: !root.form.only-selected;
                             accepted => { root.run(); }
+                            step(by) => { root.step(by); }
                         }
                         if root.can-browse: Button {
                             text: @tr("Browse…");
@@ -525,6 +546,7 @@ export component SearchWindow inherits Window {
                             history: root.old-texts;
                             placeholder: root.form.hex ? "4D 5A ?? 00" : "";
                             accepted => { root.run(); }
+                            step(by) => { root.step(by); }
                             edited => { root.form.with-text = self.text != ""; }
                         }
                     }
@@ -671,6 +693,7 @@ export component SearchWindow inherits Window {
                     primary: true;
                     clicked => { if (root.running) { root.stop(); } else { root.run(); } }
                 }
+                Button { text: @tr("To background"); enabled: root.running || root.found > 0; clicked => { root.to-background(); } }
                 Button { text: @tr("Reset"); enabled: !root.running; clicked => { root.reset(); } }
                 Rectangle { width: 8px; }
                 Button { text: @tr("Go to file"); enabled: root.found > 0; clicked => { root.go(root.current); } }
@@ -688,7 +711,7 @@ export component SearchWindow inherits Window {
             Card {
                 vertical-stretch: 1;
                 clip: true;
-                ListView {
+                list := ListView {
                     property <int> cur: root.current;
                     changed cur => {
                         let y = self.cur * 28px;
@@ -723,6 +746,7 @@ export component SearchWindow inherits Window {
                         }
                         Cell { x: parent.width - 136px; width: 116px; height: 100%; text: r.date; color: Theme.text-secondary; }
                         row := TouchArea {
+                            scroll-event(e) => { root.scroll(e.delta-y); return accept; }
                             clicked => { root.current = i; scope.focus(); }
                             double-clicked => { root.go(i); }
                         }
