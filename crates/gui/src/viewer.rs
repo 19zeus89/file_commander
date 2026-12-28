@@ -4,7 +4,7 @@ use crate::app::{background, later, App, Child};
 use crate::article::Article;
 use crate::commands::key_name;
 use crate::grid::{Grid, Source};
-use crate::office::{document, office, Office};
+use crate::office::{document, has_tabs, office, Office};
 use crate::page::{self, Content, Face, Fonts, Marks, Pos, Scene, Sheets};
 use crate::pages::{self, Fit, Pages};
 use crate::solid::{Grip, Solid};
@@ -32,15 +32,20 @@ use std::time::{Duration, Instant};
 /// Pictures larger than this are not decoded for the quick view.
 const PICTURE_LIMIT: u64 = 64 << 20;
 
-pub fn load_picture(path: &Path, size: u64) -> Option<Image> {
-    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+/// `name` is the path with the right extension.
+pub fn load_picture(name: &Path, path: &Path, size: u64) -> Option<Image> {
+    let ext = name.extension()?.to_string_lossy().to_ascii_lowercase();
     let known = [
         "png", "jpg", "jpeg", "gif", "bmp", "webp", "svg", "ico", "tif", "tiff", "tga", "qoi",
     ];
     if !known.contains(&ext.as_str()) || size > PICTURE_LIMIT {
         return None;
     }
-    Image::load_from_path(path).ok().filter(|i| i.size().width > 0)
+    let image = match name == path {
+        true => Image::load_from_path(path),
+        false => Image::load_from_data(&std::fs::read(path).ok()?, Some(&ext)),
+    };
+    image.ok().filter(|i| i.size().width > 0)
 }
 
 fn encodings() -> ModelRc<SharedString> {
@@ -281,6 +286,8 @@ type Held = (Grip, (f32, f32), (f32, f32));
 pub struct Viewer {
     host: Host,
     path: PathBuf,
+    /// The path with the extension that fits to the contents.
+    typed: PathBuf,
     file: Rc<RefCell<FileView>>,
     grid: RefCell<Grid>,
     /// The formatted document, made when it is needed for the first time.
@@ -365,24 +372,25 @@ impl Viewer {
 
     fn new(app: &Rc<App>, file: FileView, host: Host, title: &str) -> Rc<Viewer> {
         let path = file.path.clone();
-        let picture = load_picture(&path, file.size);
+        let typed = file.typed();
+        let picture = load_picture(&typed, &path, file.size);
         let settings = app.cfg.borrow().settings.clone();
         // A list is walked through quickly, so nothing may take long there.
         let quick = !host.is_pane() || file.size <= PANE_LIMIT;
-        let known = office(&path);
+        let known = office(&typed);
         let (preview, formatted) = if is_pdf(&path) || matches!(known, Some(Office::Pages(_))) {
             (PAGES, true)
         } else if known == Some(Office::Table) {
             (TABLE, true)
         } else if known == Some(Office::Text) && !file.binary && file.size <= commander_office::TEXT_LIMIT {
             (TABLE, settings.csv)
-        } else if commander_model::kind(&path).is_some() {
+        } else if commander_model::kind_as(&typed, &path).is_some() {
             (MODEL, true)
         } else if file.binary {
             (NO_PREVIEW, false)
-        } else if is_markdown(&path) && file.size <= MARKDOWN_LIMIT {
+        } else if is_markdown(&typed) && file.size <= MARKDOWN_LIMIT {
             (MARKDOWN, settings.markdown && quick)
-        } else if is_json(&path) && file.size <= json::LIMIT {
+        } else if is_json(&typed) && file.size <= json::LIMIT {
             (JSON, settings.json && quick)
         } else {
             (NO_PREVIEW, false)
@@ -395,7 +403,12 @@ impl Viewer {
             _ => 0,
         };
         let ui = host.view();
-        ui.set_title(title.into());
+        // Says that the name is not to be trusted.
+        ui.set_title(match file.found.as_ref() {
+            Some(f) if f.picture == Some("circuit") => format!("{title}  [SignalTap]"),
+            Some(f) => format!("{title}  [{}]", f.ext.to_uppercase()),
+            None => title.to_string(),
+        }.into());
         ui.set_empty(SharedString::new());
         ui.set_encodings(encodings());
         ui.set_encoding(encoding_index(file.encoding()));
@@ -416,6 +429,7 @@ impl Viewer {
         };
         let v = Rc::new(Viewer {
             path,
+            typed,
             grid: RefCell::new(Grid::new(Source::File(file.clone()), mode == 1, wrap)),
             file,
             preview: Default::default(),
@@ -631,16 +645,16 @@ impl Viewer {
     }
 
     fn make_preview(&self) -> Option<Preview> {
-        match (self.ui().get_preview(), office(&self.path)) {
+        match (self.ui().get_preview(), office(&self.typed)) {
             (PAGES, Some(Office::Pages(kind))) => return Some(Preview::Pages(Pages::new(document(&self.path, kind)))),
             (PAGES, _) => return Some(Preview::Pages(Pages::new(Document::open(&self.path)))),
             (TABLE, Some(Office::Text)) => {
                 let encoding = self.file.borrow().encoding();
-                return Some(Preview::Table(Table::text(&self.path, encoding)));
+                return Some(Preview::Table(Table::text(&self.path, encoding, has_tabs(&self.typed))));
             }
             (TABLE, _) => return Some(Preview::Table(Table::open(&self.path))),
             (MODEL, _) => {
-                let kind = commander_model::kind(&self.path)?;
+                let kind = commander_model::kind_as(&self.typed, &self.path)?;
                 return Some(Preview::Model(Box::new(Solid::open(&self.path, kind))));
             }
             _ => {}
@@ -653,7 +667,7 @@ impl Viewer {
         let encoding = self.file.borrow().encoding();
         let source = TextDoc::load(&self.path, Some(encoding)).map(|d| d.text).unwrap_or_default();
         let article = Article::new(Doc::parse(&source), |name| match Target::of(name, &self.path) {
-            Some(Target::File(p)) => load_picture(&p, std::fs::metadata(&p).ok()?.len()),
+            Some(Target::File(p)) => load_picture(&p, &p, std::fs::metadata(&p).ok()?.len()),
             // Nothing is downloaded.
             _ => None,
         });
@@ -870,7 +884,7 @@ impl Viewer {
         match preview {
             JSON => settings.json = on,
             MARKDOWN => settings.markdown = on,
-            TABLE if office(&self.path) == Some(Office::Text) => settings.csv = on,
+            TABLE if office(&self.typed) == Some(Office::Text) => settings.csv = on,
             // Pages are always what a document is opened for.
             _ => {}
         }

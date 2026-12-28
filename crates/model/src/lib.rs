@@ -75,7 +75,12 @@ pub enum Kind {
 /// The kind of a model, judging by the name of a file; what only looks like
 /// one by its name is told by its beginning.
 pub fn kind(path: &Path) -> Option<Kind> {
-    let kind = match path.extension()?.to_string_lossy().to_lowercase().as_str() {
+    kind_as(path, path)
+}
+
+/// The same for a file that has not the right name.
+pub fn kind_as(name: &Path, path: &Path) -> Option<Kind> {
+    let kind = match name.extension()?.to_string_lossy().to_lowercase().as_str() {
         "step" | "stp" | "p21" | "stpz" | "stepz" => Kind::Step,
         "iges" | "igs" => Kind::Iges,
         "stl" => Kind::Stl,

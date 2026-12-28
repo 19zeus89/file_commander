@@ -184,17 +184,18 @@ impl Book {
         Self::start(path, None)
     }
 
-    /// A table that is a text in this encoding.
-    pub fn text(path: &Path, encoding: &str) -> Book {
-        Self::start(path, encoding_rs::Encoding::for_label(encoding.as_bytes()).or(Some(encoding_rs::UTF_8)))
+    /// A table that is a text in this encoding; `tabs` if they are between the columns.
+    pub fn text(path: &Path, encoding: &str, tabs: bool) -> Book {
+        let encoding = encoding_rs::Encoding::for_label(encoding.as_bytes()).unwrap_or(encoding_rs::UTF_8);
+        Self::start(path, Some((encoding, tabs)))
     }
 
-    fn start(path: &Path, encoding: Option<&'static encoding_rs::Encoding>) -> Book {
+    fn start(path: &Path, text: Option<(&'static encoding_rs::Encoding, bool)>) -> Book {
         let shared = Arc::new(Shared::default());
         let (own, path) = (shared.clone(), path.to_path_buf());
         std::thread::spawn(move || {
-            match encoding {
-                Some(e) => own.read_text(&path, e),
+            match text {
+                Some((encoding, tabs)) => own.read_text(&path, encoding, tabs),
                 None => own.read(&path),
             }
             own.done.store(true, Ordering::Release);
@@ -227,7 +228,7 @@ enum Source {
 }
 
 impl Shared {
-    fn read_text(&self, path: &Path, encoding: &'static encoding_rs::Encoding) {
+    fn read_text(&self, path: &Path, encoding: &'static encoding_rs::Encoding, tabs: bool) {
         let info = Info { names: vec![String::new()], ..Default::default() };
         let Ok(data) = std::fs::read(path) else {
             let _ = self.opened.set(Err(Trouble::Unreadable));
@@ -238,7 +239,6 @@ impl Shared {
             std::borrow::Cow::Borrowed(text) => text.to_string(),
         };
         drop(data);
-        let tabs = path.extension().is_some_and(|e| !e.eq_ignore_ascii_case("csv"));
         let table = Csv::new(text, tabs, &|| self.stop.load(Ordering::Relaxed)).map(|csv| Sheet {
             count: csv.rows(),
             widths: csv.widths(),

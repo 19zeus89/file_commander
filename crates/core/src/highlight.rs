@@ -195,7 +195,7 @@ impl Highlight {
 }
 
 fn paint(file: &FileView, shared: &Shared) {
-    let Some(syntax) = syntax(&file.path, &file.line(0)) else { return };
+    let Some(syntax) = syntax(&file.typed(), &file.line(0)) else { return };
     let mut painter = Painter::new(syntax);
     let mut inside = false;
     let mut n = 0;

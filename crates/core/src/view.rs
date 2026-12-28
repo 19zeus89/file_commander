@@ -1,5 +1,6 @@
 //! Reading files for the built-in viewer and editor.
 
+use crate::detect::{self, Found};
 use crate::lines::{Lines, Needle, MAX_LINE};
 use crate::tr;
 use encoding_rs::Encoding;
@@ -56,6 +57,11 @@ pub fn guess_encoding(head: &[u8], complete: bool) -> &'static Encoding {
     d.guess(None, chardetng::Utf8Detection::Deny)
 }
 
+/// The beginning of a text; its last letter may be torn.
+pub(crate) fn decode(head: &[u8]) -> String {
+    guess_encoding(head, false).decode(head).0.into_owned()
+}
+
 /// Zero bytes in something that is not UTF-16.
 pub fn is_binary(head: &[u8]) -> bool {
     let e = guess_encoding(head, false);
@@ -64,7 +70,7 @@ pub fn is_binary(head: &[u8]) -> bool {
 
 /// Whether the beginning of a file is not a text that somebody could read: there
 /// are zero bytes or many of the signs that no text has.
-fn is_unreadable(head: &[u8]) -> bool {
+pub(crate) fn is_unreadable(head: &[u8]) -> bool {
     let e = guess_encoding(head, false);
     if e == encoding_rs::UTF_16LE || e == encoding_rs::UTF_16BE {
         return false;
@@ -113,6 +119,8 @@ struct Block {
 /// lines are ready at once, the rest is counted in the background.
 pub struct FileView {
     pub path: PathBuf,
+    /// What the file is if its name is wrong or says nothing.
+    pub found: Option<Found>,
     pub size: u64,
     pub binary: bool,
     encoding: &'static Encoding,
@@ -136,6 +144,7 @@ impl FileView {
         (&mut file).take(64 * 1024).read_to_end(&mut head)?;
         let mut v = FileView {
             path: path.to_path_buf(),
+            found: detect::of_file(path, &mut file, &head),
             size,
             binary: is_unreadable(&head),
             encoding: guess_encoding(&head, head.len() as u64 == size),
@@ -152,6 +161,7 @@ impl FileView {
     pub fn share(&self) -> io::Result<FileView> {
         Ok(FileView {
             path: self.path.clone(),
+            found: self.found.clone(),
             size: self.size,
             binary: self.binary,
             encoding: self.encoding,
@@ -160,6 +170,11 @@ impl FileView {
             blocks: Mutex::default(),
             cancel: Arc::default(),
         })
+    }
+
+    /// The path with the extension that fits to the contents.
+    pub fn typed(&self) -> PathBuf {
+        self.found.as_ref().map_or_else(|| self.path.clone(), |f| f.name(&self.path))
     }
 
     pub fn encoding(&self) -> &'static str {

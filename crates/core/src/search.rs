@@ -991,6 +991,26 @@ mod tests {
         try_run(root, q).unwrap()
     }
 
+    /// Many files on a slow disk: COMMANDER_TYPES is the folder.
+    #[test]
+    #[ignore = "needs a folder with files"]
+    fn speed() {
+        let root = PathBuf::from(std::env::var("COMMANDER_TYPES").unwrap());
+        let time = |label: &str, part: &str, q: Query| {
+            let start = std::time::Instant::now();
+            let found = run(&root.join(part), q).len();
+            println!("{label:32} {found:6} found, {:?}", start.elapsed());
+        };
+        let all = |masks: &str| Query { masks: masks.into(), ..Default::default() };
+        time("names, 50 000 files", "flat", all("*.json"));
+        time("names, 600 folders", "tree", all("*.json"));
+        for label in ["text, 12 000 files", "text again"] {
+            time(label, "tree", text("needle_common"));
+        }
+        time("duplicates, 12 000 files", "tree", Query { duplicates: true, same_name: false, same_content: true, ..all("*") });
+        time("text, file of 1 GB", "big", Query { masks: "log_1g.log".into(), ..text("needle_big") });
+    }
+
     fn text(text: &str) -> Query {
         Query { with_text: true, text: text.into(), ..Default::default() }
     }

@@ -27,6 +27,11 @@ pub fn office(path: &Path) -> Option<Office> {
     })
 }
 
+/// What is between the columns of a table that is a text.
+pub fn has_tabs(path: &Path) -> bool {
+    path.extension().is_some_and(|e| !e.eq_ignore_ascii_case("csv"))
+}
+
 /// Makes pages of a text document or a presentation in the background.
 pub fn document(path: &Path, kind: Kind) -> Document {
     static LOADER: Once = Once::new();
@@ -65,6 +70,7 @@ mod tests {
         assert_eq!(office(Path::new("a.xls")), Some(Office::Table));
         assert_eq!(office(Path::new("a.csv")), Some(Office::Text));
         assert_eq!(office(Path::new("a.doc")), Some(Office::Old));
+        assert!(!has_tabs(Path::new("A.CSV")) && has_tabs(Path::new("a.tsv")) && has_tabs(Path::new("a.TAB")));
         assert_eq!((office(Path::new("a.txt")), office(Path::new("docx"))), (None, None));
     }
 }

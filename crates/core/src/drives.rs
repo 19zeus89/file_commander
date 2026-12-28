@@ -89,6 +89,28 @@ pub fn list() -> Vec<Drive> {
     out
 }
 
+/// Whether a file is on another computer. Nobody has to answer for that.
+#[cfg(windows)]
+pub fn is_network(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const REMOTE: u32 = 4;
+    let Some(Component::Prefix(prefix)) = path.components().next() else { return false };
+    match prefix.kind() {
+        Prefix::Disk(c) | Prefix::VerbatimDisk(c) => {
+            let root = [c as u16, b':' as u16, b'\\' as u16, 0];
+            unsafe { GetDriveTypeW(root.as_ptr()) == REMOTE }
+        }
+        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+        _ => false,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_network(_: &Path) -> bool {
+    false
+}
+
 /// All letters, also those of network drives and of `subst`. A reader without a
 /// card or a disc is left out; Windows tells when there is one.
 #[cfg(windows)]

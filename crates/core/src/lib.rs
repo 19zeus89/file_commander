@@ -7,6 +7,7 @@ pub mod clip;
 pub mod compare;
 pub mod config;
 pub mod drives;
+pub mod detect;
 pub mod entry;
 pub mod format;
 pub mod fs;

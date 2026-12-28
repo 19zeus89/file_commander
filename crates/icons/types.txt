@@ -37,6 +37,7 @@ slides: ppt pptx pptm pps ppsx odp
 mail: eml msg pst ost mbox vcf ics
 model: stl step stp iges igs obj 3mf amf ply fbx gltf glb dae blend 3ds max x_t x_b sat brep
 model: sldprt sldasm prtdot asmdot ipt iam f3d f3z catpart catproduct prt jt skp scad fcstd
+model: wrl vrml wrz x3d off p21 stpz stepz
 model: gcode gco nc cnc tap ngc
 drawing: dwg dxf dwt slddrw drwdot idw vsd vsdx drawio dgn
 circuit: kicad_pcb kicad_sch kicad_pro kicad_mod kicad_sym sch brd pcbdoc schdoc prjpcb schlib pcblib

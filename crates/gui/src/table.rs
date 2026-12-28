@@ -89,8 +89,8 @@ impl Table {
     }
 
     /// A table that is a text in this encoding.
-    pub fn text(path: &Path, encoding: &str) -> Table {
-        Self::new(Book::text(path, encoding))
+    pub fn text(path: &Path, encoding: &str, tabs: bool) -> Table {
+        Self::new(Book::text(path, encoding, tabs))
     }
 
     fn new(book: Book) -> Table {
@@ -555,7 +555,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.csv");
         std::fs::write(&path, b"\xe8\xec\xff;size\n\"a;b\";12\n").unwrap();
-        let mut table = Table::text(&path, "windows-1251");
+        let mut table = Table::text(&path, "windows-1251", false);
         table.resize(400.0, 200.0, 13.0, &Fake);
         await_sheet(&mut table);
         assert_eq!((table.count(), table.columns(), table.trouble()), (2, 2, None));
@@ -563,7 +563,7 @@ mod tests {
         assert!(!painted(&table, Default::default(), None).runs.is_empty());
         // Even an empty file is a table.
         std::fs::write(&path, "").unwrap();
-        let mut table = Table::text(&path, "UTF-8");
+        let mut table = Table::text(&path, "UTF-8", true);
         table.resize(400.0, 200.0, 13.0, &Fake);
         await_sheet(&mut table);
         assert_eq!((table.count(), table.trouble()), (0, None));
