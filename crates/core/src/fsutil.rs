@@ -426,10 +426,17 @@ fn quote_sh(s: &str) -> String {
 /// Starts an external program with a file as the argument. `command` may have
 /// its own arguments and quotes: `"C:\Program Files\x.exe" -n`.
 pub fn run_with_file(command: &str, file: &Path) -> io::Result<()> {
-    let mut parts = split_command(command).into_iter();
+    // A path with spaces is easily written without quotes.
+    let whole = Path::new(command.trim()).is_file();
+    let parts = if whole { vec![command.trim().to_string()] } else { split_command(command) };
+    let mut parts = parts.into_iter();
     let Some(program) = parts.next() else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
+    #[cfg(windows)]
+    if let Some(id) = program.strip_prefix(crate::programs::APPS) {
+        return crate::programs::activate(id, file);
+    }
     let mut c = Command::new(program);
     c.args(parts).arg(file);
     if let Some(dir) = file.parent() {

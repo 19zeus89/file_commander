@@ -15,7 +15,7 @@ use commander_core::json::{self, is_json, Json};
 use commander_core::lines::{search, Hit, Lines, Needle};
 use commander_core::markdown::{is_markdown, Doc, Target};
 use commander_core::view::{FileView, TextDoc, ENCODINGS};
-use commander_core::{clip, format, fs, fsutil, tr};
+use commander_core::{clip, format, fs, fsutil, programs, tr};
 use commander_pdf::{is_pdf, Document, Trouble};
 use commander_ui::{EditorWindow, MainWindow, PageBox, PagePicture, PageRun, View, ViewerWindow};
 use slint::platform::WindowEvent;
@@ -94,8 +94,13 @@ pub fn edit(app: &Rc<App>, path: &Path) {
     }
     let external = app.cfg.borrow().settings.editor.trim().to_string();
     if !external.is_empty() {
-        if let Err(e) = fsutil::run_with_file(&external, path) {
-            app.error(format!("{external}\n{e}"));
+        let started = match external.as_str() {
+            programs::SYSTEM => programs::edit(path),
+            _ => fsutil::run_with_file(&external, path),
+        };
+        if let Err(e) = started {
+            let name = if external == programs::SYSTEM { tr("The one of the system") } else { external };
+            app.error(format!("{name}\n{e}"));
         }
         return;
     }

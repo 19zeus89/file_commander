@@ -1257,6 +1257,7 @@ dependencies = [
  "tempfile",
  "trash",
  "two-face",
+ "windows",
  "windows-sys 0.61.2",
  "zip",
  "zstd",

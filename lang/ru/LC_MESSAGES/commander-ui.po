@@ -934,8 +934,23 @@ msgstr "Shift+F8 делает наоборот"
 msgid "Ask for the target before copying and moving"
 msgstr "Спрашивать, куда копировать и перемещать"
 
-msgid "External editor"
-msgstr "Внешний редактор"
+msgid "Editor for F4"
+msgstr "Редактор для F4"
+
+msgid "Built-in"
+msgstr "Встроенный"
+
+msgid "The one of the system"
+msgstr "Системный"
+
+msgid "Another program"
+msgstr "Другая программа"
+
+msgid "Program and its arguments"
+msgstr "Программа и её аргументы"
+
+msgid "Search the installed ones"
+msgstr "Поиск по установленным"
 
 msgid "Empty: the built-in one"
 msgstr "Пусто: встроенный"

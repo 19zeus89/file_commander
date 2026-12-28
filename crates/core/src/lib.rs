@@ -20,6 +20,7 @@ pub mod markdown;
 pub mod mask;
 pub mod ops;
 pub mod panel;
+pub mod programs;
 pub mod rename;
 pub mod search;
 pub mod sort;

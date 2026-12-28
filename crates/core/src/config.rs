@@ -49,7 +49,7 @@ pub struct Settings {
     pub brief_name_length: usize,
     pub brief_whole_names: usize,
     pub single_click_open: bool,
-    /// Empty means the built-in one.
+    /// Empty means the built-in one; the editor can also be [`crate::programs::SYSTEM`].
     pub editor: String,
     pub viewer: String,
     /// Markdown files are shown formatted (the eye in the viewer).

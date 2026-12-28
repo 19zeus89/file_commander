@@ -595,12 +595,16 @@ export struct SettingsForm {
     attributes: bool,
     name-length: int,
     whole-names: int,
+    // 0: the built-in one, 1: the one of the system, 2: the program in `editor`.
+    editor-kind: int,
     editor: string,
     viewer: string,
     font-size: int,
 }
 
 export struct KeyInfo { keys: string, title: string }
+// `command` is what the setting becomes, `place` is what is shown.
+export struct ProgramInfo { name: string, place: string, command: string }
 
 component NavItem inherits Rectangle {
     in property <image> icon;
@@ -643,8 +647,14 @@ export component SettingsWindow inherits Window {
     in property <[string]> name-lengths;
     in property <[KeyInfo]> keys;
     in property <string> config-path;
+    // The name of the program of the system for texts.
+    in property <string> system-editor;
+    // The installed programs that match the filter.
+    in property <[ProgramInfo]> programs;
+    in property <bool> programs-ready;
     in-out property <int> page;
     callback changed();
+    callback filter-programs(string);
     callback leave();
 
     FocusScope {
@@ -768,9 +778,43 @@ export component SettingsWindow inherits Window {
                                 Switch { checked <=> root.form.confirm-copy; toggled => { root.changed(); } }
                             }
                             SettingRow {
-                                title: @tr("External editor");
-                                description: @tr("Empty: the built-in one");
-                                LineEdit { width: 300px; text <=> root.form.editor; edited => { root.changed(); } }
+                                title: @tr("Editor for F4");
+                                description: root.form.editor-kind == 1 ? root.system-editor : "";
+                                ComboBox { width: 300px; model: [@tr("Built-in"), @tr("The one of the system"), @tr("Another program")]; current-index <=> root.form.editor-kind; selected => { root.changed(); } }
+                            }
+                            if root.form.editor-kind == 2: Card {
+                                border-radius: 4px;
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        LineEdit { horizontal-stretch: 2; placeholder-text: @tr("Program and its arguments"); text <=> root.form.editor; edited => { root.changed(); } }
+                                        LineEdit { horizontal-stretch: 1; placeholder-text: @tr("Search the installed ones"); edited(t) => { root.filter-programs(t); } }
+                                    }
+                                    Rectangle {
+                                        height: 224px;
+                                        if !root.programs-ready: Spinner { width: 28px; height: 28px; indeterminate: true; }
+                                        if root.programs-ready && root.programs.length == 0: Text { text: @tr("Nothing found"); color: Theme.text-secondary; }
+                                        ListView {
+                                            for p in root.programs: Rectangle {
+                                                property <bool> chosen: p.command == root.form.editor;
+                                                height: 32px;
+                                                border-radius: 4px;
+                                                background: chosen ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                                                Rectangle { visible: parent.chosen; x: 0px; width: 3px; height: 16px; border-radius: 1.5px; background: Theme.accent; }
+                                                HorizontalLayout {
+                                                    padding-left: 12px;
+                                                    padding-right: 16px;
+                                                    spacing: 16px;
+                                                    Cell { text: p.name; width: 40%; }
+                                                    Cell { text: p.place; font-size: 12px; color: Theme.text-tertiary; horizontal-stretch: 1; }
+                                                }
+                                                touch := TouchArea { clicked => { root.form.editor = p.command; root.changed(); } }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             SettingRow {
                                 title: @tr("External viewer");

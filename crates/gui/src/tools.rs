@@ -11,9 +11,9 @@ use commander_core::ops::Job;
 use commander_core::rename::{self, Case, Preview, Rules, Source};
 use commander_core::search::{Params, Search};
 use commander_core::view::TextDoc;
-use commander_core::{format, fs, i18n, tr, vfs, Entry, Location};
+use commander_core::{format, fs, i18n, programs, tr, vfs, Entry, Location};
 use commander_ui::{
-    DiffLine, DiffWindow, KeyInfo, RenameForm, RenameRow, RenameWindow, SearchForm, SearchWindow,
+    DiffLine, DiffWindow, KeyInfo, ProgramInfo, RenameForm, RenameRow, RenameWindow, SearchForm, SearchWindow,
     SettingsForm, SettingsWindow, SyncForm, SyncRow, SyncWindow,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -713,6 +713,8 @@ fn show_diff(app: &Rc<App>, a: &Path, b: &Path, rows: Vec<compare::DiffRow>) {
 
 struct SettingsTool {
     win: SettingsWindow,
+    programs: RefCell<Vec<ProgramInfo>>,
+    filter: RefCell<String>,
 }
 
 window!(SettingsTool, SettingsWindow, |_this| {});
@@ -746,7 +748,12 @@ pub fn open_settings(app: &Rc<App>, page: i32) {
                 0 => 0,
                 n => (1..NAME_LENGTHS.len()).min_by_key(|&i| NAME_LENGTHS[i].abs_diff(n)).unwrap() as i32,
             },
-            editor: s.editor.as_str().into(),
+            editor_kind: match s.editor.trim() {
+                "" => 0,
+                programs::SYSTEM => 1,
+                _ => 2,
+            },
+            editor: if s.editor.trim() == programs::SYSTEM { "".into() } else { s.editor.as_str().into() },
             viewer: s.viewer.as_str().into(),
             font_size: s.font_size.round() as i32,
         }
@@ -754,8 +761,24 @@ pub fn open_settings(app: &Rc<App>, page: i32) {
     win.set_form(form);
     win.set_page(page);
     win.set_config_path(commander_core::config::Config::dir().display().to_string().into());
-    let t = Rc::new(SettingsTool { win });
+    let t = Rc::new(SettingsTool { win, programs: Default::default(), filter: Default::default() });
     t.texts();
+    let me = Rc::downgrade(&t);
+    t.win.on_filter_programs(move |text| {
+        if let Some(me) = me.upgrade() {
+            me.filter.replace(text.trim().to_lowercase());
+            me.show_programs();
+        }
+    });
+    let me = Rc::downgrade(&t);
+    let find = || (programs::system_name(), programs::installed());
+    crate::app::background(find, move |_, (system, all)| {
+        let Some(me) = me.upgrade() else { return };
+        me.win.set_system_editor(system.unwrap_or_default().into());
+        me.programs.replace(all.into_iter().map(program_info).collect());
+        me.win.set_programs_ready(true);
+        me.show_programs();
+    });
     let (me, a) = (Rc::downgrade(&t), Rc::downgrade(app));
     t.win.on_changed(move || {
         let me = me.clone();
@@ -769,7 +792,20 @@ pub fn open_settings(app: &Rc<App>, page: i32) {
     t.show(app);
 }
 
+fn program_info(p: programs::Program) -> ProgramInfo {
+    // Programs from the store have no file.
+    let store = p.command.contains("shell:AppsFolder");
+    let place = if store { "Microsoft Store" } else { p.command.trim_matches('"') };
+    ProgramInfo { name: p.name.into(), place: place.into(), command: p.command.into() }
+}
+
 impl SettingsTool {
+    fn show_programs(&self) {
+        let filter = self.filter.borrow();
+        let fits = |p: &&ProgramInfo| p.name.to_lowercase().contains(&*filter);
+        self.win.set_programs(model(self.programs.borrow().iter().filter(fits).cloned().collect()));
+    }
+
     /// Strings that come from the program and not from the markup.
     fn texts(&self) {
         let mut languages = vec![SharedString::from(tr("Like in the system"))];
@@ -826,7 +862,11 @@ impl SettingsTool {
             s.show_attributes = f.attributes;
             s.brief_whole_names = f.whole_names.clamp(8, 255) as usize;
             s.brief_name_length = NAME_LENGTHS.get(f.name_length as usize).copied().unwrap_or(0);
-            s.editor = f.editor.trim().into();
+            s.editor = match f.editor_kind {
+                0 => String::new(),
+                1 => programs::SYSTEM.into(),
+                _ => f.editor.trim().into(),
+            };
             s.viewer = f.viewer.trim().into();
             s.font_size = f.font_size.clamp(9, 24) as f32;
             old != s.language
