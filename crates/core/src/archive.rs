@@ -294,6 +294,64 @@ fn open_7z(file: &Path) -> io::Result<sevenz_rust2::ArchiveReader<BufReader<File
     sevenz_rust2::ArchiveReader::new(BufReader::new(File::open(file)?), pass).map_err(sz_err)
 }
 
+/// Reads the wanted files one after another until the function says `false`. Files
+/// with an unknown password are left out.
+pub fn read_each(
+    file: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+    each: &mut dyn FnMut(&str, &mut dyn Read) -> bool,
+) -> io::Result<()> {
+    match detect_deep(file)? {
+        Format::Zip => {
+            let mut zip = open_zip(file)?;
+            let pass = password(file);
+            for i in 0..zip.len() {
+                let (path, encrypted) = {
+                    let f = zip.by_index_raw(i).map_err(zip_err)?;
+                    let name = zip_name(f.name_raw(), f.name().map(|n| n.into_owned()).map_err(zip_err));
+                    (norm(&name), f.encrypted())
+                };
+                if !wanted(&path) {
+                    continue;
+                }
+                let f = match &pass {
+                    Some(p) if encrypted => zip.by_index_decrypt(i, p.as_bytes()),
+                    _ => zip.by_index(i),
+                };
+                if let Ok(mut f) = f {
+                    if !each(&path, &mut f) {
+                        break;
+                    }
+                }
+            }
+        }
+        Format::SevenZ => {
+            let read = open_7z(file)?.for_each_entries(|e, data| {
+                let path = norm(e.name());
+                Ok(e.is_directory() || !wanted(&path) || each(&path, data))
+            });
+            read.map_err(sz_err)?;
+        }
+        Format::Tar(codec) => {
+            let mut tar = tar::Archive::new(decoder(codec, File::open(file)?)?);
+            for e in tar.entries()? {
+                let mut e = e?;
+                let path = norm(&e.path()?.to_string_lossy());
+                if wanted(&path) && !each(&path, &mut e) {
+                    break;
+                }
+            }
+        }
+        Format::Single(codec) => {
+            let path = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            if wanted(&path) {
+                each(&path, &mut decoder(codec, File::open(file)?)?);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Marks errors that a password can fix.
 #[derive(Debug)]
 pub struct NeedPassword;

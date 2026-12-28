@@ -16,6 +16,7 @@ mod platform;
 mod rows;
 #[cfg(feature = "script")]
 mod script;
+mod search;
 #[cfg(windows)]
 mod shell;
 mod solid;

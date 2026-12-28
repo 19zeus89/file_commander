@@ -700,9 +700,6 @@ msgstr "Где искать"
 msgid "File masks"
 msgstr "Маски файлов"
 
-msgid "Containing text"
-msgstr "С текстом"
-
 msgid "Subdirectories"
 msgstr "Во вложенных папках"
 
@@ -796,14 +793,8 @@ msgstr "По средней длине в папке"
 msgid "Up to {} characters"
 msgstr "До {} символов"
 
-msgid "Size from, KB"
-msgstr "Размер от, КБ"
-
 msgid "to"
 msgstr "до"
-
-msgid "Not older than, days"
-msgstr "Не старше, дней"
 
 msgid "Go to file"
 msgstr "Перейти к файлу"
@@ -1662,3 +1653,240 @@ msgstr "Устройство перестало передавать файлы.
 
 msgid "Connect the cable again"
 msgstr "Переподключите кабель"
+
+msgid "General"
+msgstr "Общие параметры"
+
+msgid "Advanced"
+msgstr "Дополнительно"
+
+msgid "Search templates"
+msgstr "Шаблоны поиска"
+
+msgid "Find files"
+msgstr "Искать файлы"
+
+msgid "Browse…"
+msgstr "Обзор…"
+
+msgid "Drives…"
+msgstr "Диски…"
+
+msgid "Only selected files and folders"
+msgstr "Только в выделенных файлах и папках"
+
+msgid "In archives too"
+msgstr "Искать и в архивах"
+
+msgid "Subfolders"
+msgstr "Вложенные папки"
+
+msgid "With text"
+msgstr "С текстом"
+
+msgid "Whole words"
+msgstr "Только слова целиком"
+
+msgid "Hex code"
+msgstr "HEX-код"
+
+msgid "Office documents (docx, xlsx, odt…) and EPUB"
+msgstr "Документы Office (docx, xlsx, odt…) и EPUB"
+
+msgid "Files WITHOUT this text"
+msgstr "Файлы, НЕ содержащие этот текст"
+
+msgid "Date between"
+msgstr "Дата между"
+
+msgid "and"
+msgstr "и"
+
+msgid "Not older than"
+msgstr "Не старше"
+
+msgid "Older than"
+msgstr "Старше"
+
+msgid "File size"
+msgstr "Размер файла"
+
+msgid "from…to"
+msgstr "от…до"
+
+msgid "Find duplicates: files that are equal"
+msgstr "Поиск дубликатов: искать одинаковые файлы"
+
+msgid "by name"
+msgstr "по имени"
+
+msgid "by size"
+msgstr "по размеру"
+
+msgid "by contents"
+msgstr "по содержимому"
+
+msgid "Dash: does not matter; check: is set; empty: is not set"
+msgstr "Чёрточка — не важно, галочка — есть, пусто — нет"
+
+msgid "There are no templates yet. Set up a search, then give it a name and save it."
+msgstr "Шаблонов пока нет. Настройте поиск, дайте ему имя и сохраните."
+
+msgid "Template name"
+msgstr "Имя шаблона"
+
+msgid "Save the current search"
+msgstr "Сохранить текущий поиск"
+
+msgid "Load"
+msgstr "Загрузить"
+
+msgid "Start search"
+msgstr "Начать поиск"
+
+msgid "dd.mm.yyyy"
+msgstr "дд.мм.гггг"
+
+msgid "Calendar"
+msgstr "Календарь"
+
+msgid "All (unlimited)"
+msgstr "Все (без ограничения)"
+
+msgid "Only this folder"
+msgstr "Только сама папка"
+
+msgid "Levels below"
+msgstr "Уровней вглубь"
+
+msgid "The template has been saved"
+msgstr "Шаблон сохранён"
+
+msgid "Template"
+msgstr "Шаблон"
+
+msgid "Choose where to search"
+msgstr "Укажите, где искать"
+
+msgid "Compressed"
+msgstr "Сжатый"
+
+msgid "Encrypted"
+msgstr "Зашифрованный"
+
+msgid "minutes"
+msgstr "минут"
+
+msgid "hours"
+msgstr "часов"
+
+msgid "days"
+msgstr "дней"
+
+msgid "weeks"
+msgstr "недель"
+
+msgid "months"
+msgstr "месяцев"
+
+msgid "years"
+msgstr "лет"
+
+msgid "KB"
+msgstr "КБ"
+
+msgid "MB"
+msgstr "МБ"
+
+msgid "GB"
+msgstr "ГБ"
+
+msgid "Not a number"
+msgstr "Это не число"
+
+msgid "Not a date"
+msgstr "Это не дата"
+
+msgid "No file can be smaller"
+msgstr "Файлов меньше не бывает"
+
+msgid "Choose at least one encoding"
+msgstr "Выберите хотя бы одну кодировку"
+
+msgid "The hex code has to look like this: 4D 5A ?? 00"
+msgstr "HEX-код должен выглядеть так: 4D 5A ?? 00"
+
+msgid "January"
+msgstr "Январь"
+
+msgid "February"
+msgstr "Февраль"
+
+msgid "March"
+msgstr "Март"
+
+msgid "April"
+msgstr "Апрель"
+
+msgid "May"
+msgstr "Май"
+
+msgid "June"
+msgstr "Июнь"
+
+msgid "July"
+msgstr "Июль"
+
+msgid "August"
+msgstr "Август"
+
+msgid "September"
+msgstr "Сентябрь"
+
+msgid "October"
+msgstr "Октябрь"
+
+msgid "November"
+msgstr "Ноябрь"
+
+msgid "December"
+msgstr "Декабрь"
+
+msgid "Mo"
+msgstr "Пн"
+
+msgid "Tu"
+msgstr "Вт"
+
+msgid "We"
+msgstr "Ср"
+
+msgid "Th"
+msgstr "Чт"
+
+msgid "Fr"
+msgstr "Пт"
+
+msgid "Sa"
+msgstr "Сб"
+
+msgid "Su"
+msgstr "Вс"
+
+msgid "Date from (dd.mm.yyyy)"
+msgstr "Дата от (дд.мм.гггг)"
+
+msgid "Date to (dd.mm.yyyy)"
+msgstr "Дата до (дд.мм.гггг)"
+
+msgid "Unit"
+msgstr "Единица"
+
+msgid "Any"
+msgstr "Любой"
+
+msgid "History"
+msgstr "История"
+
+msgid "Error in the regular expression"
+msgstr "Ошибка в регулярном выражении"

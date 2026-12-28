@@ -828,7 +828,18 @@ impl App {
         inner: PathBuf,
         then: impl FnOnce(&Rc<App>, PathBuf) + 'static,
     ) {
-        let Location::Archive { file, inner: base } = self.location(side) else { return };
+        if let Location::Archive { file, inner: base } = self.location(side) {
+            self.unpack_from(file, base, inner, then);
+        }
+    }
+
+    pub fn unpack_from(
+        self: &Rc<Self>,
+        file: PathBuf,
+        base: String,
+        inner: PathBuf,
+        then: impl FnOnce(&Rc<App>, PathBuf) + 'static,
+    ) {
         let dest = match fsutil::temp_dir() {
             Ok(d) => d,
             Err(e) => return self.error(e.to_string()),

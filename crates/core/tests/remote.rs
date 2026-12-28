@@ -5,7 +5,7 @@ use commander_core::archive::{self, PackOptions};
 use commander_core::checksum::Algo;
 use commander_core::compare::{self, SyncOptions};
 use commander_core::ops::*;
-use commander_core::search::{Params, Search};
+use commander_core::search::{Found, Query, Search};
 use commander_core::vfs::{self, Location};
 use commander_core::{fs, fsutil, rename};
 use commander_ssh::testing::{Options, TestServer};
@@ -206,24 +206,32 @@ fn tools() {
     put(t.far("d/sub/two.txt"), "other words");
     put(t.far("d/three.log"), "words");
 
-    let search = Search::start(Params {
-        roots: vec![t.far("d")],
-        masks: "*.txt".into(),
-        text: "other".into(),
-        text_case: false,
-        text_regex: false,
-        subdirs: true,
-        hidden: true,
-        min_size: None,
-        max_size: None,
-        newer: None,
-        older: None,
-    })
-    .unwrap();
-    while !search.poll(0).finished {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(search.poll(0).found, [t.far("d/sub/two.txt")]);
+    let find = |q: Query| {
+        let search = Search::start(q.params(vec![t.far("d")]).unwrap());
+        while !search.poll(0).finished {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        search.poll(0).found
+    };
+    let q = Query { masks: "*.txt".into(), with_text: true, text: "other".into(), ..Default::default() };
+    assert_eq!(Found::paths(&find(q.clone())), [t.far("d/sub/two.txt")]);
+    // The same file in an archive there.
+    run(Job::Pack {
+        sources: vec![t.far("d/sub")],
+        target: t.far("d/p.zip"),
+        prefix: String::new(),
+        options: PackOptions::default(),
+        moving: false,
+    });
+    let found = find(Query { archives: true, ..q.clone() });
+    let inner: Vec<_> = found.iter().filter_map(|f| f.inner.as_deref()).collect();
+    assert_eq!((found.len(), &inner[..]), (2, &["sub/two.txt"][..]));
+    fs::remove_file(t.far("d/p.zip")).unwrap();
+    // Equal files.
+    put(t.far("d/sub/copy.txt"), "some words");
+    let same = Query { duplicates: true, same_name: false, same_content: true, ..Default::default() };
+    assert_eq!(find(same).len(), 2);
+    fs::remove_file(t.far("d/sub/copy.txt")).unwrap();
 
     let output = t.far("d/sums.sha256");
     run(Job::Checksum { sources: vec![t.far("d/one.txt"), t.far("d/sub")], algo: Algo::Sha256, output: output.clone() });

@@ -15,6 +15,7 @@ path = "src/main.rs"
 script = ["slint/unstable-winit-030"]
 
 [dependencies]
+chrono = "0.4"
 commander-core = { workspace = true }
 commander-icons = { workspace = true }
 commander-model = { workspace = true }

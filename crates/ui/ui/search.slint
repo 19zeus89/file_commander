@@ -1,0 +1,742 @@
+import { Button, CheckBox, ComboBox, LineEdit, ListView, ScrollView } from "std-widgets.slint";
+import { Keys, Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Card, Icon, ToolButton } from "widgets.slint";
+import { Cell, Label } from "tools.slint";
+
+export struct SearchForm {
+    masks: string,
+    name-regex: bool,
+    folder: string,
+    only-selected: bool,
+    archives: bool,
+    hidden: bool,
+    depth: int,
+
+    with-text: bool,
+    text: string,
+    words: bool,
+    match-case: bool,
+    regex: bool,
+    hex: bool,
+    without: bool,
+    ansi: bool,
+    oem: bool,
+    utf16: bool,
+    utf8: bool,
+    office: bool,
+
+    by-date: bool,
+    date-from: string,
+    date-to: string,
+    by-newer: bool,
+    newer: string,
+    newer-unit: int,
+    by-older: bool,
+    older: string,
+    older-unit: int,
+
+    by-size: bool,
+    size-kind: int,
+    size: string,
+    size-to: string,
+    size-unit: int,
+
+    duplicates: bool,
+    same-name: bool,
+    same-size: bool,
+    same-content: bool,
+}
+
+export struct SearchRow { name: string, folder: string, path: string, size: string, date: string, group: int }
+export struct SearchPlace { label: string, path: string, checked: bool }
+// 0: does not matter, 1: is set, 2: is not set.
+export struct SearchAttribute { title: string, state: int }
+
+// The month that the list of days shows.
+export global Calendar {
+    in property <string> title;
+    in property <[string]> week;
+    // Zeros before the first day.
+    in property <[int]> days;
+    in property <int> today;
+    in property <int> chosen;
+    // Shows the month of a date.
+    callback open(string);
+    callback turn(int);
+    callback pick(int) -> string;
+}
+
+// What drops down from a field.
+component Drop inherits Rectangle {
+    background: Theme.flyout;
+    border-width: 1px;
+    border-color: Theme.flyout-border;
+    border-radius: 8px;
+}
+
+// A text field that remembers.
+component HistoryEdit inherits Rectangle {
+    in-out property <string> text <=> edit.text;
+    in property <[string]> history;
+    in property <string> placeholder <=> edit.placeholder-text;
+    in property <bool> enabled: true;
+    callback accepted;
+    callback edited;
+    property <int> current: -1;
+    horizontal-stretch: 1;
+
+    // The text is not there yet when the field is made.
+    property <bool> selecting;
+    public function select() { edit.focus(); root.selecting = true; }
+    Timer { interval: 1ms; running: root.selecting; triggered => { root.selecting = false; edit.select-all(); } }
+    function drop() { if (root.enabled && root.history.length > 0) { root.current = -1; popup.show(); } }
+    function take(i: int) {
+        if (i >= 0 && i < root.history.length) { edit.text = root.history[i]; root.edited(); }
+        popup.close();
+        edit.focus();
+    }
+
+    FocusScope {
+        capture-key-pressed(e) => {
+            if (e.text == Key.DownArrow && e.modifiers.alt) { root.drop(); return accept; }
+            return reject;
+        }
+        HorizontalLayout {
+            spacing: 2px;
+            edit := LineEdit {
+                enabled: root.enabled;
+                accepted => { root.accepted(); }
+                edited => { root.edited(); }
+            }
+            ToolButton {
+                icon: Icons.down;
+                icon-size: 12px;
+                enabled: root.enabled && root.history.length > 0;
+                tip: @tr("History") + " (Alt+↓)";
+                clicked => { root.drop(); }
+            }
+        }
+    }
+    popup := PopupWindow {
+        y: root.height + 2px;
+        width: root.width;
+        height: min(root.history.length, 10) * 30px + 8px;
+        close-policy: close-on-click-outside;
+        forward-focus: keys;
+        Drop {
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if (e.text == Key.DownArrow) { root.current = min(root.current + 1, root.history.length - 1); }
+                    else if (e.text == Key.UpArrow) { root.current = max(root.current - 1, 0); }
+                    else if (e.text == Key.Return) { root.take(root.current); }
+                    else if (e.text == Key.Escape) { root.take(-1); }
+                    return accept;
+                }
+                VerticalLayout {
+                    padding: 4px;
+                    ListView {
+                        property <int> cur: root.current;
+                        changed cur => {
+                            let y = max(self.cur, 0) * 30px;
+                            if (y < -self.content-y) { self.content-y = -y; }
+                            else if (y + 30px > -self.content-y + self.visible-height) { self.content-y = -(y + 30px - self.visible-height); }
+                        }
+                        for h[i] in root.history: Rectangle {
+                            height: 30px;
+                            border-radius: 4px;
+                            background: i == root.current ? Theme.selected : t.has-hover ? Theme.hover : transparent;
+                            Cell { x: 10px; width: parent.width - 20px; height: 100%; text: h; }
+                            t := TouchArea { clicked => { root.take(i); } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component DateEdit inherits Rectangle {
+    in-out property <string> text <=> edit.text;
+    callback accepted;
+    callback edited;
+    width: 170px;
+    HorizontalLayout {
+        spacing: 2px;
+        edit := LineEdit {
+            placeholder-text: @tr("dd.mm.yyyy");
+            accepted => { root.accepted(); }
+            edited => { root.edited(); }
+        }
+        ToolButton {
+            icon: Icons.calendar;
+            tip: @tr("Calendar");
+            clicked => { Calendar.open(edit.text); popup.show(); }
+        }
+    }
+    popup := PopupWindow {
+        y: root.height + 2px;
+        width: 276px;
+        height: 284px;
+        close-policy: close-on-click-outside;
+        forward-focus: keys;
+        Drop {
+            keys := FocusScope {
+                key-pressed(e) => {
+                    if (e.text == Key.Escape) { popup.close(); }
+                    else if (e.text == Key.PageUp) { Calendar.turn(-1); }
+                    else if (e.text == Key.PageDown) { Calendar.turn(1); }
+                    return accept;
+                }
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 4px;
+                        ToolButton { icon: Icons.left; icon-size: 12px; clicked => { Calendar.turn(-1); } }
+                        Text {
+                            text: Calendar.title;
+                            font-weight: 600;
+                            color: Theme.text;
+                            horizontal-stretch: 1;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        ToolButton { icon: Icons.right; icon-size: 12px; clicked => { Calendar.turn(1); } }
+                    }
+                    Rectangle {
+                        for d[i] in Calendar.week: Text {
+                            x: i * 36px;
+                            y: 0;
+                            width: 36px;
+                            height: 24px;
+                            text: d;
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        for d[i] in Calendar.days: Rectangle {
+                            x: mod(i, 7) * 36px + 2px;
+                            y: 26px + floor(i / 7) * 32px;
+                            width: 32px;
+                            height: 30px;
+                            border-radius: 4px;
+                            visible: d > 0;
+                            background: d == Calendar.chosen ? Theme.accent : t.has-hover ? Theme.hover : transparent;
+                            border-width: d == Calendar.today ? 1px : 0px;
+                            border-color: Theme.accent;
+                            Text {
+                                text: d;
+                                color: d == Calendar.chosen ? Theme.on-accent : Theme.text;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            t := TouchArea {
+                                clicked => {
+                                    edit.text = Calendar.pick(d);
+                                    root.edited();
+                                    // Nothing of the list is left after this.
+                                    popup.close();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A check box that can also say "does not matter".
+component TriBox inherits Rectangle {
+    in property <string> text;
+    in property <int> state;
+    callback clicked;
+    accessible-role: checkbox;
+    accessible-label: text;
+    accessible-checkable: true;
+    accessible-checked: state == 1;
+    accessible-action-default => { root.clicked(); }
+    height: 26px;
+    HorizontalLayout {
+        spacing: 12px;
+        Rectangle {
+            width: 18px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 2px;
+            background: root.state == 1 ? Theme.accent : touch.has-hover ? Theme.hover : Theme.control;
+            border-width: root.state == 1 ? 0px : 1px;
+            border-color: root.state == 0 ? Theme.text-disabled : Theme.text-secondary;
+            if root.state == 1: Icon { size: 14px; source: Icons.check; tint: Theme.on-accent; }
+            if root.state == 0: Rectangle { width: 8px; height: 2px; border-radius: 1px; background: Theme.text-tertiary; }
+        }
+        Text {
+            text: root.text;
+            color: root.state == 0 ? Theme.text-secondary : Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+component TabHead inherits Rectangle {
+    in property <string> text;
+    in property <bool> current;
+    // Something on the page is in use.
+    in property <bool> marked;
+    callback clicked;
+    accessible-role: tab;
+    accessible-label: text;
+    accessible-action-default => { root.clicked(); }
+    height: 34px;
+    border-radius: 4px;
+    background: touch.has-hover ? Theme.hover : transparent;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        Text {
+            text: root.text;
+            font-size: 14px;
+            font-weight: root.current ? 600 : 400;
+            color: root.current ? Theme.text : Theme.text-secondary;
+            vertical-alignment: center;
+        }
+        if root.marked: Rectangle {
+            width: 6px;
+            Rectangle { width: 6px; height: 6px; border-radius: 3px; background: Theme.accent; }
+        }
+    }
+    if root.current: Rectangle {
+        y: parent.height - 3px;
+        width: 20px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+component Caption inherits Text {
+    font-weight: 600;
+    color: Theme.text;
+    vertical-alignment: center;
+}
+
+export component SearchWindow inherits Window {
+    title: @tr("Search");
+    icon: Icons.app;
+    preferred-width: 880px;
+    preferred-height: 760px;
+    min-width: 800px;
+    min-height: 560px;
+    background: Theme.window;
+    default-font-size: 13px;
+    default-font-family: Theme.font;
+
+    in-out property <SearchForm> form;
+    in-out property <[SearchAttribute]> attributes;
+    in property <[string]> depths;
+    in property <[string]> time-units;
+    in property <[string]> size-units;
+    in property <[string]> old-masks;
+    in property <[string]> old-texts;
+    in property <[string]> old-folders;
+    in property <[SearchPlace]> places;
+    in property <int> selected-count;
+    in property <bool> can-browse;
+    in property <[string]> templates;
+    in-out property <int> template: -1;
+    in-out property <string> template-name;
+
+    in property <[SearchRow]> results;
+    in property <int> found;
+    in property <bool> running;
+    in property <string> status;
+    in property <bool> failed;
+    in-out property <int> current;
+    in-out property <int> page;
+
+    callback run();
+    // Return: a search with new conditions, otherwise the found file.
+    callback enter();
+    callback stop();
+    callback reset();
+    callback go(int);
+    callback view(int);
+    callback edit(int);
+    callback to-panel();
+    callback leave();
+    callback browse();
+    callback open-places();
+    callback toggle-place(int);
+    callback save-template(string);
+    callback load-template(int);
+    callback delete-template(int);
+
+    property <bool> any-attribute;
+    public function check-attributes() {
+        root.any-attribute = root.attributes[0].state + root.attributes[1].state + root.attributes[2].state
+            + root.attributes[3].state + root.attributes[4].state + root.attributes[5].state + root.attributes[6].state > 0;
+    }
+    property <length> label-width: 120px;
+    property <length> line: 32px;
+    // The field with the focus is gone with its page.
+    changed page => { scope.focus(); }
+
+    scope := FocusScope {
+        capture-key-pressed(e) => {
+            if (e.modifiers.control && e.text == Key.PageDown) { root.page = mod(root.page + 1, 3); return accept; }
+            if (e.modifiers.control && e.text == Key.PageUp) { root.page = mod(root.page + 2, 3); return accept; }
+            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+        }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { if (root.running) { root.stop(); } else { root.leave(); } return accept; }
+            if (e.text == Key.F3) { root.view(root.current); return accept; }
+            if (e.text == Key.F4) { root.edit(root.current); return accept; }
+            if (e.text == Key.F9) { root.run(); return accept; }
+            if (e.text == Key.DownArrow) { root.current = min(root.current + 1, root.found - 1); return accept; }
+            if (e.text == Key.UpArrow) { root.current = max(root.current - 1, 0); return accept; }
+            if (e.text == Key.Return) { root.enter(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 16px;
+            padding-top: 8px;
+            spacing: 10px;
+            HorizontalLayout {
+                vertical-stretch: 0;
+                alignment: start;
+                spacing: 4px;
+                TabHead { text: @tr("General"); current: root.page == 0; clicked => { root.page = 0; } }
+                TabHead {
+                    text: @tr("Advanced");
+                    current: root.page == 1;
+                    marked: root.form.by-date || root.form.by-newer || root.form.by-older || root.form.by-size
+                        || root.form.duplicates || root.any-attribute;
+                    clicked => { root.page = 1; }
+                }
+                TabHead { text: @tr("Search templates"); current: root.page == 2; clicked => { root.page = 2; } }
+            }
+            Card {
+                height: 314px;
+                if root.page == 0: VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+                    alignment: start;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        height: root.line;
+                        Label { text: @tr("Find files"); width: root.label-width; }
+                        HistoryEdit {
+                            text <=> root.form.masks;
+                            history: root.old-masks;
+                            placeholder: "*.txt;*.md|*.bak";
+                            init => { self.select(); }
+                            accepted => { root.run(); }
+                        }
+                        CheckBox { text: @tr("Regular expression"); checked <=> root.form.name-regex; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        height: root.line;
+                        Label { text: @tr("Search in"); width: root.label-width; }
+                        HistoryEdit {
+                            text <=> root.form.folder;
+                            history: root.old-folders;
+                            enabled: !root.form.only-selected;
+                            accepted => { root.run(); }
+                        }
+                        if root.can-browse: Button {
+                            text: @tr("Browse…");
+                            enabled: !root.form.only-selected;
+                            clicked => { root.browse(); }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 0;
+                            Button {
+                                text: @tr("Drives…");
+                                enabled: !root.form.only-selected;
+                                clicked => { root.open-places(); places.show(); }
+                            }
+                            places := PopupWindow {
+                                x: parent.width - self.width;
+                                y: root.line + 2px;
+                                width: 240px;
+                                height: min(root.places.length, 10) * 32px + 16px;
+                                close-policy: close-on-click-outside;
+                                forward-focus: place-keys;
+                                Drop {
+                                    place-keys := FocusScope {
+                                        key-pressed(e) => {
+                                            if (e.text == Key.Escape || e.text == Key.Return) { places.close(); }
+                                            return accept;
+                                        }
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            ListView {
+                                                for p[i] in root.places: Rectangle {
+                                                    height: 32px;
+                                                    HorizontalLayout {
+                                                        padding-left: 6px;
+                                                        CheckBox {
+                                                            text: p.label;
+                                                            checked: p.checked;
+                                                            toggled => { root.toggle-place(i); }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        height: root.line;
+                        padding-left: root.label-width + 10px;
+                        spacing: 18px;
+                        CheckBox {
+                            text: root.selected-count > 0 ? @tr("Only selected files and folders") + " (" + root.selected-count + ")" : @tr("Only selected files and folders");
+                            enabled: root.selected-count > 0;
+                            checked <=> root.form.only-selected;
+                        }
+                        CheckBox { text: @tr("In archives too"); enabled: !root.form.duplicates; checked <=> root.form.archives; }
+                        CheckBox { text: @tr("Hidden files"); checked <=> root.form.hidden; }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        height: root.line;
+                        Label { text: @tr("Subfolders"); width: root.label-width; }
+                        ComboBox { width: 260px; model: root.depths; current-index <=> root.form.depth; }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        height: root.line;
+                        CheckBox { text: @tr("With text"); width: root.label-width; checked <=> root.form.with-text; }
+                        HistoryEdit {
+                            text <=> root.form.text;
+                            history: root.old-texts;
+                            placeholder: root.form.hex ? "4D 5A ?? 00" : "";
+                            accepted => { root.run(); }
+                            edited => { root.form.with-text = self.text != ""; }
+                        }
+                    }
+                    GridLayout {
+                        padding-left: root.label-width + 10px;
+                        spacing-horizontal: 12px;
+                        spacing-vertical: 8px;
+                        Row {
+                            CheckBox { text: @tr("Whole words"); enabled: root.form.with-text && !root.form.hex; checked <=> root.form.words; }
+                            CheckBox { text: @tr("Match case"); enabled: root.form.with-text && !root.form.hex; checked <=> root.form.match-case; }
+                            CheckBox { text: @tr("Regular expression"); enabled: root.form.with-text && !root.form.hex; checked <=> root.form.regex; }
+                            CheckBox { text: @tr("Hex code"); enabled: root.form.with-text; checked <=> root.form.hex; }
+                        }
+                        Row {
+                            CheckBox { text: "ANSI (Windows)"; enabled: root.form.with-text && !root.form.hex; checked <=> root.form.ansi; }
+                            CheckBox { text: "ASCII (DOS)"; enabled: root.form.with-text && !root.form.hex; checked <=> root.form.oem; }
+                            CheckBox { text: "UTF-16"; enabled: root.form.with-text && !root.form.hex; checked <=> root.form.utf16; }
+                            CheckBox { text: "UTF-8"; enabled: root.form.with-text && !root.form.hex; checked <=> root.form.utf8; }
+                        }
+                        Row {
+                            CheckBox { colspan: 2; text: @tr("Office documents (docx, xlsx, odt…) and EPUB"); enabled: root.form.with-text && !root.form.hex; checked <=> root.form.office; }
+                            CheckBox { colspan: 2; text: @tr("Files WITHOUT this text"); enabled: root.form.with-text; checked <=> root.form.without; }
+                        }
+                    }
+                }
+                if root.page == 1: HorizontalLayout {
+                    padding: 16px;
+                    spacing: 24px;
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            height: root.line;
+                            spacing: 8px;
+                            CheckBox { text: @tr("Date between"); width: 130px; checked <=> root.form.by-date; }
+                            DateEdit { text <=> root.form.date-from; edited => { root.form.by-date = true; } accepted => { root.run(); } }
+                            Label { text: @tr("and"); }
+                            DateEdit { text <=> root.form.date-to; edited => { root.form.by-date = true; } accepted => { root.run(); } }
+                        }
+                        HorizontalLayout {
+                            height: root.line;
+                            spacing: 8px;
+                            CheckBox { text: @tr("Not older than"); width: 130px; checked <=> root.form.by-newer; }
+                            LineEdit { width: 90px; text <=> root.form.newer; edited => { root.form.by-newer = true; } accepted => { root.run(); } }
+                            ComboBox { width: 130px; model: root.time-units; current-index <=> root.form.newer-unit; selected => { root.form.by-newer = true; } }
+                        }
+                        HorizontalLayout {
+                            height: root.line;
+                            spacing: 8px;
+                            CheckBox { text: @tr("Older than"); width: 130px; checked <=> root.form.by-older; }
+                            LineEdit { width: 90px; text <=> root.form.older; edited => { root.form.by-older = true; } accepted => { root.run(); } }
+                            ComboBox { width: 130px; model: root.time-units; current-index <=> root.form.older-unit; selected => { root.form.by-older = true; } }
+                        }
+                        HorizontalLayout {
+                            height: root.line;
+                            spacing: 8px;
+                            CheckBox { text: @tr("File size"); width: 130px; checked <=> root.form.by-size; }
+                            ComboBox { width: 90px; model: ["=", ">", "<", @tr("from…to")]; current-index <=> root.form.size-kind; selected => { root.form.by-size = true; } }
+                            LineEdit { width: 90px; text <=> root.form.size; edited => { root.form.by-size = true; } accepted => { root.run(); } }
+                            if root.form.size-kind == 3: Label { text: "–"; }
+                            if root.form.size-kind == 3: LineEdit { width: 90px; text <=> root.form.size-to; edited => { root.form.by-size = true; } accepted => { root.run(); } }
+                            ComboBox { width: 90px; model: root.size-units; current-index <=> root.form.size-unit; selected => { root.form.by-size = true; } }
+                        }
+                        HorizontalLayout {
+                            height: root.line;
+                            CheckBox { text: @tr("Find duplicates: files that are equal"); checked <=> root.form.duplicates; }
+                        }
+                        HorizontalLayout {
+                            padding-left: 30px;
+                            spacing: 20px;
+                            alignment: start;
+                            CheckBox { text: @tr("by name"); enabled: root.form.duplicates; checked <=> root.form.same-name; }
+                            CheckBox { text: @tr("by size"); enabled: root.form.duplicates; checked <=> root.form.same-size; }
+                            CheckBox { text: @tr("by contents"); enabled: root.form.duplicates; checked <=> root.form.same-content; }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout {
+                        width: 200px;
+                        alignment: start;
+                        spacing: 4px;
+                        Caption { text: @tr("Attributes"); height: 26px; }
+                        for a[i] in root.attributes: TriBox {
+                            text: a.title;
+                            state: a.state;
+                            clicked => { root.attributes[i].state = mod(a.state + 1, 3); root.check-attributes(); }
+                        }
+                        Text {
+                            text: @tr("Dash: does not matter; check: is set; empty: is not set");
+                            font-size: 11px;
+                            wrap: word-wrap;
+                            color: Theme.text-tertiary;
+                        }
+                    }
+                }
+                if root.page == 2: HorizontalLayout {
+                    padding: 16px;
+                    spacing: 16px;
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-width: 1px;
+                        border-color: Theme.control-border;
+                        border-radius: 4px;
+                        if root.templates.length == 0: Text {
+                            width: parent.width - 40px;
+                            text: @tr("There are no templates yet. Set up a search, then give it a name and save it.");
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+                        VerticalLayout {
+                            padding: 4px;
+                            ListView {
+                                for name[i] in root.templates: Rectangle {
+                                    height: 30px;
+                                    border-radius: 4px;
+                                    background: i == root.template ? Theme.selected : t.has-hover ? Theme.hover : transparent;
+                                    Cell { x: 10px; width: parent.width - 20px; height: 100%; text: name; }
+                                    t := TouchArea {
+                                        clicked => { root.template = i; root.template-name = name; }
+                                        double-clicked => { root.load-template(i); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        width: 240px;
+                        spacing: 10px;
+                        alignment: start;
+                        Label { text: @tr("Template name"); }
+                        LineEdit { text <=> root.template-name; accepted => { root.save-template(root.template-name); } }
+                        Button { text: @tr("Save the current search"); enabled: root.template-name != ""; clicked => { root.save-template(root.template-name); } }
+                        Button { text: @tr("Load"); enabled: root.template >= 0; clicked => { root.load-template(root.template); } }
+                        Button { text: @tr("Delete"); enabled: root.template >= 0; clicked => { root.delete-template(root.template); } }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                vertical-stretch: 0;
+                Button {
+                    text: root.running ? @tr("Stop") : @tr("Start search");
+                    primary: true;
+                    clicked => { if (root.running) { root.stop(); } else { root.run(); } }
+                }
+                Button { text: @tr("Reset"); enabled: !root.running; clicked => { root.reset(); } }
+                Rectangle { width: 8px; }
+                Button { text: @tr("Go to file"); enabled: root.found > 0; clicked => { root.go(root.current); } }
+                Button { text: @tr("View"); enabled: root.found > 0; clicked => { root.view(root.current); } }
+                Button { text: @tr("Edit"); enabled: root.found > 0; clicked => { root.edit(root.current); } }
+                Button { text: @tr("Show in panel"); enabled: root.found > 0; clicked => { root.to-panel(); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Text {
+                text: root.status;
+                color: root.failed ? Theme.danger : Theme.text-secondary;
+                vertical-stretch: 0;
+                overflow: elide;
+            }
+            Card {
+                vertical-stretch: 1;
+                clip: true;
+                ListView {
+                    property <int> cur: root.current;
+                    changed cur => {
+                        let y = self.cur * 28px;
+                        if (y < -self.content-y) { self.content-y = -y; }
+                        else if (y + 28px > -self.content-y + self.visible-height) { self.content-y = -(y + 28px - self.visible-height); }
+                    }
+                    for r[i] in root.results: Rectangle {
+                        height: 28px;
+                        // Equal files stand together.
+                        background: mod(r.group, 2) == 1 ? Theme.selected : transparent;
+                        Rectangle {
+                            x: 4px;
+                            width: parent.width - 18px;
+                            border-radius: 4px;
+                            background: i == root.current ? Theme.mark : row.has-hover ? Theme.hover : transparent;
+                        }
+                        Cell { x: 14px; width: (parent.width - 274px) * 0.45; height: 100%; text: r.name; }
+                        Cell {
+                            x: 24px + (parent.width - 274px) * 0.45;
+                            width: (parent.width - 274px) * 0.55;
+                            height: 100%;
+                            text: r.folder;
+                            color: Theme.text-secondary;
+                        }
+                        Cell {
+                            x: parent.width - 240px;
+                            width: 90px;
+                            height: 100%;
+                            text: r.size;
+                            color: Theme.text-secondary;
+                            horizontal-alignment: right;
+                        }
+                        Cell { x: parent.width - 136px; width: 116px; height: 100%; text: r.date; color: Theme.text-secondary; }
+                        row := TouchArea {
+                            clicked => { root.current = i; scope.focus(); }
+                            double-clicked => { root.go(i); }
+                        }
+                    }
+                }
+            }
+            Text {
+                visible: root.found > 0;
+                text: root.results[root.current].path;
+                font-size: 12px;
+                color: Theme.text-secondary;
+                vertical-stretch: 0;
+                overflow: elide;
+            }
+        }
+    }
+}

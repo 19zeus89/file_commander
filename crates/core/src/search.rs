@@ -1,30 +1,367 @@
-use crate::mask::MaskList;
+//! Search for files: by name, date, size, attributes and contents, also inside of
+//! archives, and the search for equal files.
+
+use crate::archive;
 use crate::fs::{self, File};
-use std::io::Read;
+use crate::mask::MaskList;
+use crate::tr;
+use crate::{Entry, Location};
+use chrono::{Local, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone};
+use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+/// The attributes in the order of [`Query::attributes`].
+pub const ATTRIBUTES: [&str; 7] =
+    ["Archive attribute", "Read-only", "Hidden", "System", "Folder", "Compressed", "Encrypted"];
+const FOLDER: usize = 4;
+pub const TIME_UNITS: [&str; 6] = ["minutes", "hours", "days", "weeks", "months", "years"];
+pub const SIZE_UNITS: [&str; 4] = ["bytes", "KB", "MB", "GB"];
+
+/// What the user has typed; it can be saved as a template.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Query {
+    /// Several folders are separated by `;`.
+    pub folder: String,
+    pub masks: String,
+    pub name_regex: bool,
+    pub archives: bool,
+    pub hidden: bool,
+    /// How many levels below the folder are looked at.
+    pub depth: Option<usize>,
+
+    pub with_text: bool,
+    pub text: String,
+    pub words: bool,
+    pub case: bool,
+    pub regex: bool,
+    pub hex: bool,
+    /// Files that do not have the text.
+    pub without: bool,
+    pub ansi: bool,
+    pub oem: bool,
+    pub utf16: bool,
+    pub utf8: bool,
+    /// Also the texts of docx, xlsx, odt, epub and so on.
+    pub office: bool,
+
+    pub by_date: bool,
+    pub date_from: String,
+    pub date_to: String,
+    /// Not older than; the units are [`TIME_UNITS`].
+    pub by_newer: bool,
+    pub newer: String,
+    pub newer_unit: usize,
+    pub by_older: bool,
+    pub older: String,
+    pub older_unit: usize,
+
+    pub by_size: bool,
+    /// Equal, larger, smaller, between.
+    pub size_kind: usize,
+    pub size: String,
+    pub size_to: String,
+    pub size_unit: usize,
+
+    /// Has to be set, must not be set or does not matter.
+    pub attributes: [Option<bool>; 7],
+
+    pub duplicates: bool,
+    pub same_name: bool,
+    pub same_size: bool,
+    pub same_content: bool,
+}
+
+impl Default for Query {
+    fn default() -> Self {
+        Query {
+            folder: String::new(),
+            masks: "*".into(),
+            name_regex: false,
+            archives: false,
+            hidden: true,
+            depth: None,
+            with_text: false,
+            text: String::new(),
+            words: false,
+            case: false,
+            regex: false,
+            hex: false,
+            without: false,
+            ansi: true,
+            oem: true,
+            utf16: true,
+            utf8: true,
+            office: true,
+            by_date: false,
+            date_from: String::new(),
+            date_to: String::new(),
+            by_newer: false,
+            newer: "1".into(),
+            newer_unit: 2,
+            by_older: false,
+            older: "1".into(),
+            older_unit: 2,
+            by_size: false,
+            size_kind: 0,
+            size: "1".into(),
+            size_to: String::new(),
+            size_unit: 1,
+            attributes: [None; 7],
+            duplicates: false,
+            same_name: true,
+            same_size: true,
+            same_content: false,
+        }
+    }
+}
+
+impl Query {
+    /// Prepares the search in the folders and files; the error is for the user.
+    pub fn params(&self, roots: Vec<PathBuf>) -> Result<Params, String> {
+        let mut p = Params {
+            roots,
+            names: Names::new(&self.masks, self.name_regex)?,
+            archives: self.archives && !self.duplicates,
+            hidden: self.hidden,
+            depth: self.depth,
+            content: None,
+            newer: None,
+            older: None,
+            min_size: None,
+            max_size: None,
+            attributes: self.attributes,
+            same: self.duplicates.then_some(Same {
+                name: self.same_name || !self.same_size && !self.same_content,
+                size: self.same_size || self.same_content,
+                content: self.same_content,
+            }),
+        };
+        if self.with_text && !self.text.is_empty() {
+            p.content = Some(Arc::new(Content::new(self)?));
+        }
+        self.dates(&mut p)?;
+        if self.by_size {
+            let unit = 1024f64.powi(self.size_unit.min(3) as i32);
+            let n = number(&self.size)?;
+            let bytes = |n: f64| (n * unit) as u64;
+            match self.size_kind {
+                // As it is shown: 5 MB is everything that is rounded to it.
+                0 if self.size_unit > 0 => {
+                    p.min_size = Some(bytes((n - 0.5).max(0.0)));
+                    p.max_size = Some(bytes(n + 0.5).saturating_sub(1));
+                }
+                0 => (p.min_size, p.max_size) = (Some(n as u64), Some(n as u64)),
+                1 => p.min_size = Some(bytes(n).saturating_add(1)),
+                2 if n <= 0.0 => return Err(tr("No file can be smaller")),
+                2 => p.max_size = Some(bytes(n).saturating_sub(1)),
+                _ => (p.min_size, p.max_size) = (Some(bytes(n)), Some(bytes(number(&self.size_to)?))),
+            }
+        }
+        Ok(p)
+    }
+
+    fn dates(&self, p: &mut Params) -> Result<(), String> {
+        let mut newer = |t: Option<SystemTime>| p.newer = p.newer.max(t);
+        if self.by_date && !self.date_from.trim().is_empty() {
+            newer(moment(parse_date(&self.date_from)?.0));
+        }
+        if self.by_newer {
+            newer(Some(ago(&self.newer, self.newer_unit)?));
+        }
+        let mut older = |t: Option<SystemTime>| p.older = p.older.into_iter().chain(t).min();
+        if self.by_date && !self.date_to.trim().is_empty() {
+            let (time, whole_day) = parse_date(&self.date_to)?;
+            let step = if whole_day { TimeDelta::days(1) } else { TimeDelta::minutes(1) };
+            older(time.checked_add_signed(step).and_then(moment));
+        }
+        if self.by_older {
+            older(Some(ago(&self.older, self.older_unit)?));
+        }
+        Ok(())
+    }
+}
+
+fn number(text: &str) -> Result<f64, String> {
+    let n = text.trim().replace(',', ".").parse::<f64>().ok();
+    n.filter(|n| n.is_finite() && *n >= 0.0).ok_or_else(|| format!("{}: \"{text}\"", tr("Not a number")))
+}
+
+/// "28.12.2026", "2026-12-28", also with a time; tells whether there is no time.
+pub fn parse_date(text: &str) -> Result<(NaiveDateTime, bool), String> {
+    let text = text.trim().replace('/', ".");
+    let (day, time) = text.split_once(' ').unwrap_or((&text, ""));
+    let date = ["%d.%m.%Y", "%Y-%m-%d"].iter().find_map(|f| NaiveDate::parse_from_str(day, f).ok());
+    // "26" means 2026.
+    let date = date.and_then(|d| {
+        use chrono::Datelike;
+        if d.year() < 100 { d.with_year(d.year() + 2000) } else { Some(d) }
+    });
+    let time = match time.trim() {
+        "" => Some(NaiveTime::MIN),
+        t => ["%H:%M", "%H:%M:%S"].iter().find_map(|f| NaiveTime::parse_from_str(t, f).ok()),
+    };
+    match (date, time) {
+        (Some(d), Some(t)) => Ok((d.and_time(t), !text.contains(' '))),
+        _ => Err(format!("{}: \"{text}\"", tr("Not a date"))),
+    }
+}
+
+fn moment(t: NaiveDateTime) -> Option<SystemTime> {
+    Local.from_local_datetime(&t).earliest().map(SystemTime::from)
+}
+
+fn ago(text: &str, unit: usize) -> Result<SystemTime, String> {
+    let n = number(text)?;
+    let now = Local::now();
+    let far = || format!("{}: \"{text}\"", tr("Not a number"));
+    let minutes = [1.0, 60.0, 1440.0, 10080.0];
+    let time = match minutes.get(unit) {
+        Some(m) => TimeDelta::try_milliseconds((n * m * 60_000.0) as i64).and_then(|d| now.checked_sub_signed(d)),
+        None => {
+            let months = if unit == 4 { n } else { n * 12.0 };
+            now.checked_sub_months(Months::new(months as u32))
+        }
+    };
+    // Windows has no times before 1601.
+    time.filter(|t| t.timestamp() > -11_000_000_000).map(SystemTime::from).ok_or_else(far)
+}
+
+/// The reason is in the last line, a picture of the place comes before it.
+fn bad_regex(e: regex::Error) -> String {
+    let text = e.to_string();
+    let reason = text.lines().last().unwrap_or_default().trim_start_matches("error: ");
+    format!("{}: {reason}", tr("Error in the regular expression"))
+}
+
+/// Which names are wanted.
+#[derive(Clone, Debug)]
+enum Names {
+    Masks { masks: MaskList, not_in: MaskList },
+    Regex(regex::Regex),
+}
+
+impl Names {
+    fn new(text: &str, is_regex: bool) -> Result<Names, String> {
+        if is_regex {
+            let re = regex::RegexBuilder::new(text).case_insensitive(true).build();
+            return re.map(Names::Regex).map_err(bad_regex);
+        }
+        // A part of a name is enough, only "name" in quotes is the whole one.
+        let part = |m: &str| match m.trim() {
+            "" => String::new(),
+            m if m.len() > 1 && m.starts_with('"') && m.ends_with('"') => m[1..m.len() - 1].into(),
+            m if m.contains(['*', '?']) => m.into(),
+            m => format!("*{m}*"),
+        };
+        let parts = |s: &str| s.split(';').map(part).filter(|m| !m.is_empty()).collect::<Vec<_>>();
+        let (inc, exc) = text.split_once('|').unwrap_or((text, ""));
+        // `|name\` keeps out of the folders with the name.
+        let (dirs, files): (Vec<&str>, Vec<&str>) =
+            exc.split(';').map(str::trim).partition(|m| m.ends_with(['\\', '/']));
+        let not_in = dirs.iter().map(|d| d.trim_end_matches(['\\', '/'])).filter(|d| !d.is_empty());
+        let masks = format!("{}|{}", parts(inc).join(";"), parts(&files.join(";")).join(";"));
+        Ok(Names::Masks {
+            masks: MaskList::new(&masks, false),
+            not_in: MaskList::new(&format!("|{}", not_in.collect::<Vec<_>>().join(";")), false),
+        })
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Names::Masks { masks, .. } => masks.matches(name),
+            Names::Regex(re) => re.is_match(name),
+        }
+    }
+
+    fn enters(&self, dir: &str) -> bool {
+        match self {
+            Names::Masks { not_in, .. } => not_in.matches(dir),
+            Names::Regex(_) => true,
+        }
+    }
+}
+
+/// What equal files have in common.
+#[derive(Clone, Copy, Debug)]
+struct Same {
+    name: bool,
+    size: bool,
+    content: bool,
+}
+
+/// A checked [`Query`].
 #[derive(Clone, Debug)]
 pub struct Params {
-    pub roots: Vec<PathBuf>,
-    pub masks: String,
-    /// Text to be found inside the files.
-    pub text: String,
-    pub text_case: bool,
-    pub text_regex: bool,
-    pub subdirs: bool,
-    pub hidden: bool,
-    pub min_size: Option<u64>,
-    pub max_size: Option<u64>,
-    pub newer: Option<SystemTime>,
-    pub older: Option<SystemTime>,
+    roots: Vec<PathBuf>,
+    names: Names,
+    archives: bool,
+    hidden: bool,
+    depth: Option<usize>,
+    content: Option<Arc<Content>>,
+    newer: Option<SystemTime>,
+    /// This moment itself is too late.
+    older: Option<SystemTime>,
+    min_size: Option<u64>,
+    max_size: Option<u64>,
+    attributes: [Option<bool>; 7],
+    same: Option<Same>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Found {
+    /// The file, or the archive that has it.
+    pub path: PathBuf,
+    pub inner: Option<String>,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub is_dir: bool,
+    /// Equal files have the same number.
+    pub group: usize,
+}
+
+impl Found {
+    pub fn show(&self) -> String {
+        match &self.inner {
+            Some(i) => format!("{}/{i}", fs::show(&self.path)).replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR),
+            None => fs::show(&self.path),
+        }
+    }
+
+    pub fn name(&self) -> String {
+        self.place().1.unwrap_or_else(|| self.show())
+    }
+
+    /// Where it lies and its name there.
+    pub fn place(&self) -> (Location, Option<String>) {
+        match &self.inner {
+            Some(inner) => {
+                let (dir, name) = inner.rsplit_once('/').unwrap_or(("", inner));
+                (Location::Archive { file: self.path.clone(), inner: dir.into() }, Some(name.into()))
+            }
+            None => {
+                let dir = self.path.parent().unwrap_or(&self.path);
+                (Location::Local(dir.to_path_buf()), self.path.file_name().map(fs::show_name))
+            }
+        }
+    }
+
+    /// What a panel can show.
+    pub fn paths(all: &[Found]) -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
+        all.iter().map(|f| &f.path).filter(|p| seen.insert(*p)).cloned().collect()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Status {
-    pub found: Vec<PathBuf>,
+    pub found: Vec<Found>,
     pub scanned: u64,
     pub current: String,
     pub finished: bool,
@@ -43,30 +380,22 @@ impl Drop for Search {
 }
 
 impl Search {
-    pub fn start(p: Params) -> Result<Search, String> {
-        let content = match p.text.is_empty() {
-            true => None,
-            false => Some(content_pattern(&p)?),
-        };
+    pub fn start(p: Params) -> Search {
         let status = Arc::new(Mutex::new(Status::default()));
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut w = Walker {
-            masks: MaskList::new(&p.masks, false),
-            params: p,
-            content,
-            status: status.clone(),
-            cancel: cancel.clone(),
-            buf: Vec::new(),
-        };
+        let mut w = Walker { params: p, all: Vec::new(), status: status.clone(), cancel: cancel.clone() };
         std::thread::spawn(move || {
             for root in w.params.roots.clone() {
-                w.dir(&root);
+                w.root(&root);
+            }
+            if let Some(same) = w.params.same {
+                w.duplicates(same);
             }
             let mut s = w.status.lock().unwrap();
             s.finished = true;
             s.current.clear();
         });
-        Ok(Search { status, cancel })
+        Search { status, cancel }
     }
 
     pub fn stop(&self) {
@@ -75,211 +404,823 @@ impl Search {
 
     /// Results starting from index `from`; the rest of the status as is.
     pub fn poll(&self, from: usize) -> Status {
+        // It may take a while until the thread notices.
+        let stopped = self.cancel.load(Ordering::Relaxed);
         let s = self.status.lock().unwrap();
         Status {
             found: s.found.get(from..).unwrap_or_default().to_vec(),
             scanned: s.scanned,
             current: s.current.clone(),
-            finished: s.finished,
+            finished: s.finished || stopped,
         }
     }
 }
-
-const CHUNK: usize = 1 << 20;
-/// Longest match that can cross a chunk boundary.
-const OVERLAP: usize = 4096;
 
 struct Walker {
     params: Params,
-    masks: MaskList,
-    content: Option<regex::bytes::Regex>,
+    /// Those that may be equal, kept until the end.
+    all: Vec<Found>,
     status: Arc<Mutex<Status>>,
     cancel: Arc<AtomicBool>,
-    buf: Vec<u8>,
 }
 
 impl Walker {
-    fn dir(&mut self, dir: &Path) {
-        let Ok(items) = fs::read_dir(dir) else { return };
-        self.status.lock().unwrap().current = fs::show(&dir);
-        let mut subdirs = Vec::new();
-        for item in items.flatten() {
-            if self.cancel.load(Ordering::Relaxed) {
-                return;
+    fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// A folder, or a file that the user has selected.
+    fn root(&mut self, path: &Path) {
+        match fs::metadata(path) {
+            Ok(m) if !m.is_dir() => {
+                if let Ok(e) = Entry::from_path(path) {
+                    self.item(&e);
+                }
             }
-            let Ok(meta) = item.metadata() else { continue };
-            let path = item.path();
-            let real_dir = meta.is_dir() && !meta.file_type().is_symlink();
-            let entry = crate::Entry::from_item(&item, &meta, None);
-            if entry.hidden && !self.params.hidden {
-                continue;
-            }
-            self.status.lock().unwrap().scanned += 1;
-            if self.accept(&entry) {
-                self.status.lock().unwrap().found.push(path.clone());
-            }
-            if real_dir && self.params.subdirs {
-                subdirs.push(path);
-            }
-        }
-        for d in subdirs {
-            self.dir(&d);
+            _ => self.dir(path, 0),
         }
     }
 
-    fn accept(&mut self, e: &crate::Entry) -> bool {
+    fn dir(&mut self, dir: &Path, level: usize) {
+        let Ok(items) = fs::read_dir(dir) else { return };
+        self.status.lock().unwrap().current = fs::show(dir);
+        let mut subdirs = Vec::new();
+        for item in items.flatten() {
+            if self.stopped() {
+                return;
+            }
+            let Ok(meta) = item.metadata() else { continue };
+            let real_dir = meta.is_dir() && !meta.file_type().is_symlink();
+            let entry = Entry::from_item(&item, &meta, None);
+            if entry.hidden && !self.params.hidden {
+                continue;
+            }
+            self.item(&entry);
+            if real_dir && self.params.depth.is_none_or(|d| level < d) && self.params.names.enters(&entry.name) {
+                subdirs.push(entry.path);
+            }
+        }
+        for d in subdirs {
+            self.dir(&d, level + 1);
+        }
+    }
+
+    fn item(&mut self, e: &Entry) {
+        self.status.lock().unwrap().scanned += 1;
+        if self.fits(e, false) && self.has_text(e) {
+            self.add(e, None);
+        }
+        if self.params.archives && !e.is_dir() && archive::is_archive(&e.path) {
+            self.archive(&e.path);
+        }
+    }
+
+    fn add(&mut self, e: &Entry, archive: Option<&Path>) {
+        let found = Found {
+            path: archive.unwrap_or(&e.path).to_path_buf(),
+            inner: archive.map(|_| e.path.to_string_lossy().into_owned()),
+            size: e.size,
+            modified: e.modified,
+            is_dir: e.is_dir(),
+            group: 0,
+        };
+        match self.params.same {
+            Some(_) => self.all.push(found),
+            None => self.status.lock().unwrap().found.push(found),
+        }
+    }
+
+    /// Everything that is known without reading the file.
+    fn fits(&self, e: &Entry, packed: bool) -> bool {
         let p = &self.params;
-        if !self.masks.matches(&e.name) {
+        if !p.names.matches(&e.name) {
             return false;
         }
-        let sized = p.min_size.is_some() || p.max_size.is_some();
-        if e.is_dir() && (sized || self.content.is_some()) {
+        let only_files = p.min_size.is_some() || p.max_size.is_some() || p.content.is_some() || p.same.is_some();
+        if e.is_dir() && only_files {
             return false;
         }
         if p.min_size.is_some_and(|m| e.size < m) || p.max_size.is_some_and(|m| e.size > m) {
             return false;
         }
-        if p.newer.is_some_and(|t| e.modified < Some(t))
-            || p.older.is_some_and(|t| e.modified > Some(t))
+        if (p.newer.is_some() || p.older.is_some())
+            && !e.modified.is_some_and(|t| p.newer.is_none_or(|n| t >= n) && p.older.is_none_or(|o| t < o))
         {
             return false;
         }
-        self.content.is_none() || self.contains(&e.path)
+        p.attributes.iter().enumerate().all(|(i, want)| want.is_none_or(|w| w == has_attribute(e, i, packed)))
     }
 
-    fn contains(&mut self, path: &Path) -> bool {
-        let Some(re) = &self.content else { return true };
-        let Ok(mut f) = File::open(path) else { return false };
-        self.buf.clear();
-        loop {
-            if self.cancel.load(Ordering::Relaxed) {
+    fn has_text(&self, e: &Entry) -> bool {
+        let Some(c) = self.params.content.clone() else { return true };
+        let test = || -> io::Result<bool> {
+            if c.office.is_some() && is_office(&e.name) && c.in_office(File::open(&e.path)?, &self.cancel)? {
+                return Ok(true);
+            }
+            c.is_in(&mut File::open(&e.path)?, &self.cancel)
+        };
+        // Nothing is known about a file that cannot be read.
+        test().is_ok_and(|found| found != c.without)
+    }
+
+    fn archive(&mut self, file: &Path) {
+        self.status.lock().unwrap().current = fs::show(file);
+        let Ok(index) = archive::index(file) else { return };
+        let mut wanted = Vec::new();
+        for i in &index.items {
+            let name = i.path.rsplit('/').next().unwrap_or(&i.path);
+            let mut e = Entry::parent(PathBuf::from(&i.path));
+            e.kind = if i.is_dir { crate::entry::Kind::Dir } else { crate::entry::Kind::File };
+            (e.name, e.size, e.modified) = (name.to_string(), i.size, i.modified);
+            self.status.lock().unwrap().scanned += 1;
+            if self.fits(&e, true) {
+                wanted.push(e);
+            }
+        }
+        let Some(content) = self.params.content.clone() else {
+            return wanted.iter().for_each(|e| self.add(e, Some(file)));
+        };
+        let wanted: HashMap<String, Entry> =
+            wanted.into_iter().map(|e| (e.path.to_string_lossy().into_owned(), e)).collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let _ = archive::read_each(file, &|path| wanted.contains_key(path), &mut |path, data| {
+            if self.stopped() {
                 return false;
             }
-            let keep = self.buf.len().min(OVERLAP);
-            self.buf.drain(..self.buf.len() - keep);
-            match (&mut f).take(CHUNK as u64).read_to_end(&mut self.buf) {
-                Ok(0) | Err(_) => return false,
-                Ok(_) => {}
+            let Some(e) = wanted.get(path) else { return true };
+            let cancel = self.cancel.clone();
+            let mut test = || -> io::Result<bool> {
+                if content.office.is_some() && is_office(&e.name) && e.size <= IN_MEMORY {
+                    let mut whole = Vec::new();
+                    data.take(IN_MEMORY).read_to_end(&mut whole)?;
+                    let inside = content.in_office(Cursor::new(&whole), &cancel).unwrap_or(false);
+                    return Ok(inside || content.is_in(&mut &whole[..], &cancel)?);
+                }
+                content.is_in(data, &cancel)
+            };
+            if test().is_ok_and(|found| found != content.without) {
+                self.add(e, Some(file));
             }
-            if re.is_match(&self.buf) {
-                return true;
+            true
+        });
+    }
+
+    // ------------------------------------------------------------ Equal files
+
+    fn duplicates(&mut self, same: Same) {
+        let mut seen = HashSet::new();
+        let mut all = std::mem::take(&mut self.all);
+        // The folders of the user may overlap.
+        all.retain(|f| seen.insert(f.path.clone()));
+        let mut groups: Vec<Vec<Found>> = split(vec![all], |f| {
+            let name = f.path.file_name().map(|n| fs::show_name(n).to_lowercase());
+            Some((name.filter(|_| same.name), same.size.then_some(f.size)))
+        });
+        if same.content {
+            // Most of the different files differ at the beginning.
+            groups = split(groups, |f| self.sum(f, HEAD));
+            let (small, large) = groups.into_iter().partition::<Vec<_>, _>(|g| g[0].size <= HEAD);
+            groups = split(large, |f| self.sum(f, u64::MAX));
+            groups.extend(small);
+        }
+        if self.stopped() {
+            return;
+        }
+        let name = |f: &Found| f.path.file_name().map(|n| fs::show_name(n).to_lowercase());
+        groups.sort_by_cached_key(|g| (name(&g[0]), g[0].path.clone()));
+        let numbered = groups.into_iter().enumerate();
+        let list = numbered.flat_map(|(i, g)| g.into_iter().map(move |f| Found { group: i + 1, ..f }));
+        self.status.lock().unwrap().found = list.collect();
+    }
+
+    fn sum(&self, f: &Found, limit: u64) -> Option<[u8; 20]> {
+        self.status.lock().unwrap().current = fs::show(&f.path);
+        let mut from = File::open(&f.path).ok()?.take(limit);
+        let mut sum = Sha1::new();
+        let mut buf = vec![0; 256 << 10];
+        loop {
+            if self.stopped() {
+                return None;
+            }
+            match from.read(&mut buf).ok()? {
+                0 => return Some(sum.finalize().into()),
+                n => sum.update(&buf[..n]),
             }
         }
     }
 }
 
-/// Matches the text in UTF-8, UTF-16 and the legacy Cyrillic/Latin code pages
-/// at once. A regular expression is applied to UTF-8 only.
-fn content_pattern(p: &Params) -> Result<regex::bytes::Regex, String> {
-    if p.text_regex {
-        return regex::bytes::RegexBuilder::new(&p.text)
-            .case_insensitive(!p.text_case)
-            .multi_line(true)
-            .build()
-            .map_err(|e| e.to_string());
-    }
-    let mut variants: Vec<String> = Vec::new();
-    let mut add = |encode: &dyn Fn(char) -> Option<Vec<u8>>| {
-        let mut pattern = String::new();
-        for c in p.text.chars() {
-            let mut forms = vec![c];
-            if !p.text_case {
-                forms.extend(c.to_lowercase());
-                forms.extend(c.to_uppercase());
+const HEAD: u64 = 64 << 10;
+
+/// Divides the groups further; those without a pair and those without a key go.
+fn split<K: std::hash::Hash + Eq>(groups: Vec<Vec<Found>>, key: impl Fn(&Found) -> Option<K>) -> Vec<Vec<Found>> {
+    let mut out = Vec::new();
+    for g in groups {
+        let mut parts: HashMap<K, Vec<Found>> = HashMap::new();
+        for f in g {
+            if let Some(k) = key(&f) {
+                parts.entry(k).or_default().push(f);
             }
-            let mut codes: Vec<String> = Vec::new();
-            for f in forms {
-                let Some(bytes) = encode(f) else { return };
-                let code: String = bytes.iter().map(|b| format!("\\x{b:02x}")).collect();
-                if !codes.contains(&code) {
-                    codes.push(code);
+        }
+        out.extend(parts.into_values().filter(|p| p.len() > 1));
+    }
+    out
+}
+
+fn has_attribute(e: &Entry, which: usize, packed: bool) -> bool {
+    if which == FOLDER {
+        return e.is_dir();
+    }
+    if packed {
+        return false;
+    }
+    let windows = cfg!(windows) && e.attrs & fs::UNIX_MODE == 0;
+    match which {
+        1 if !windows => e.attrs & 0o222 == 0,
+        2 if !windows => e.hidden,
+        _ => windows && e.attrs & [0x20, 0x1, 0x2, 0x4, 0x10, 0x800, 0x4000][which] != 0,
+    }
+}
+
+// ---------------------------------------------------------------- Contents
+
+const CHUNK: usize = 1 << 20;
+/// Longest match that can cross a chunk boundary.
+const OVERLAP: usize = 4096;
+/// Documents inside of archives are unpacked here.
+const IN_MEMORY: u64 = 64 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Code {
+    /// The pattern does not depend on it.
+    Any,
+    Utf8,
+    Utf16 { big: bool },
+    Single(&'static encoding_rs::Encoding),
+}
+
+type Bytes = regex::bytes::Regex;
+
+#[derive(Debug)]
+struct Content {
+    patterns: Vec<(Code, Bytes)>,
+    /// The patterns want texts in UTF-8, the files have to be decoded.
+    decode: bool,
+    /// Letters must not touch the text.
+    words: bool,
+    without: bool,
+    /// For the texts of documents.
+    office: Option<Bytes>,
+}
+
+impl Content {
+    fn new(q: &Query) -> Result<Content, String> {
+        if q.hex {
+            let re = hex_pattern(&q.text)?;
+            let patterns = vec![(Code::Any, re)];
+            return Ok(Content { patterns, decode: false, words: false, without: q.without, office: None });
+        }
+        let mut codes = Vec::new();
+        if q.utf8 {
+            codes.push(Code::Utf8);
+        }
+        if q.utf16 {
+            codes.extend([Code::Utf16 { big: false }, Code::Utf16 { big: true }]);
+        }
+        if q.ansi {
+            codes.extend([Code::Single(encoding_rs::WINDOWS_1251), Code::Single(encoding_rs::WINDOWS_1252)]);
+        }
+        if q.oem {
+            codes.push(Code::Single(encoding_rs::IBM866));
+        }
+        if codes.is_empty() {
+            return Err(tr("Choose at least one encoding"));
+        }
+        if q.regex {
+            let text = if q.words { format!(r"\b(?:{})\b", q.text) } else { q.text.clone() };
+            let build = regex::bytes::RegexBuilder::new(&text).case_insensitive(!q.case).multi_line(true).build();
+            let re = build.map_err(bad_regex)?;
+            return Ok(Content {
+                patterns: codes.into_iter().map(|c| (c, re.clone())).collect(),
+                decode: true,
+                words: false,
+                without: q.without,
+                office: q.office.then_some(re),
+            });
+        }
+        let build = |p: &str| {
+            regex::bytes::RegexBuilder::new(p).unicode(false).size_limit(50 << 20).build().map_err(bad_regex)
+        };
+        let mut variants: Vec<(Code, String)> = Vec::new();
+        for code in codes {
+            if let Some(v) = variant(&q.text, q.case, code) {
+                // Latin letters are the same everywhere.
+                if q.words || !variants.iter().any(|o| o.1 == v) {
+                    variants.push((code, v));
                 }
             }
-            pattern += &format!("(?:{})", codes.join("|"));
         }
-        if !variants.contains(&pattern) {
-            variants.push(pattern);
+        let patterns = if q.words {
+            variants.iter().map(|(c, v)| Ok((*c, build(v)?))).collect::<Result<_, String>>()?
+        } else {
+            let all: Vec<&str> = variants.iter().map(|v| &*v.1).collect();
+            vec![(Code::Any, build(&all.join("|"))?)]
+        };
+        let own = variant(&q.text, q.case, Code::Utf8).unwrap_or_default();
+        let office = if q.office { Some(build(&own)?) } else { None };
+        Ok(Content { patterns, decode: false, words: q.words, without: q.without, office })
+    }
+
+    fn is_in(&self, from: &mut dyn Read, cancel: &AtomicBool) -> io::Result<bool> {
+        let mut buf = Vec::new();
+        let mut first = true;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let keep = buf.len().min(OVERLAP);
+            buf.drain(..buf.len() - keep);
+            let n = (&mut *from).take(CHUNK as u64).read_to_end(&mut buf)?;
+            if n == 0 && !first {
+                return Ok(false);
+            }
+            if self.is_in_part(&buf, first, n < CHUNK) {
+                return Ok(true);
+            }
+            if n < CHUNK {
+                return Ok(false);
+            }
+            first = false;
+        }
+    }
+
+    fn is_in_part(&self, buf: &[u8], first: bool, last: bool) -> bool {
+        let one = |re: &Bytes| re.is_match(buf);
+        if !self.decode && !self.words {
+            return self.patterns.iter().any(|p| one(&p.1));
+        }
+        // A text that is right in UTF-8 is not read as something else.
+        let utf8 = self.patterns.iter().any(|p| p.0 == Code::Utf8) && is_utf8(buf);
+        self.patterns.iter().any(|(code, re)| {
+            if utf8 && matches!(code, Code::Single(_)) {
+                return false;
+            }
+            if self.words {
+                return is_word(re, buf, *code, first, last);
+            }
+            match code {
+                Code::Any | Code::Utf8 => one(re),
+                Code::Utf16 { big } => {
+                    let enc = if *big { encoding_rs::UTF_16BE } else { encoding_rs::UTF_16LE };
+                    // Spaces and line ends have a zero there.
+                    buf.contains(&0) && re.is_match(enc.decode_without_bom_handling(buf).0.as_bytes())
+                }
+                Code::Single(enc) => re.is_match(enc.decode_without_bom_handling(buf).0.as_bytes()),
+            }
+        })
+    }
+
+    /// The texts of a document that is a zip file with XML.
+    fn in_office(&self, from: impl Read + Seek, cancel: &AtomicBool) -> io::Result<bool> {
+        let Some(re) = &self.office else { return Ok(false) };
+        let mut zip = zip::ZipArchive::new(BufReader::new(from)).map_err(io::Error::other)?;
+        for i in 0..zip.len() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let Ok(part) = zip.by_index(i) else { continue };
+            let name = String::from_utf8_lossy(part.name_raw()).to_lowercase();
+            if ![".xml", ".xhtml", ".html", ".htm"].iter().any(|e| name.ends_with(e)) {
+                continue;
+            }
+            let mut xml = Vec::new();
+            if part.take(2 * IN_MEMORY).read_to_end(&mut xml).is_err() {
+                continue;
+            }
+            let text = xml_text(&encoding_rs::UTF_8.decode(&xml).0);
+            let found = match self.words {
+                true => is_word(re, text.as_bytes(), Code::Utf8, true, true),
+                false => re.is_match(text.as_bytes()),
+            };
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The text as bytes of a code, `None` if the code has no such letters.
+fn variant(text: &str, case: bool, code: Code) -> Option<String> {
+    let encode = |c: char| -> Option<Vec<u8>> {
+        match code {
+            Code::Any | Code::Utf8 => Some(c.to_string().into_bytes()),
+            Code::Utf16 { big } => {
+                let bytes = |u: &u16| if big { u.to_be_bytes() } else { u.to_le_bytes() };
+                Some(c.encode_utf16(&mut [0; 2]).iter().flat_map(bytes).collect())
+            }
+            Code::Single(enc) => {
+                let text = c.to_string();
+                let (bytes, _, failed) = enc.encode(&text);
+                (!failed).then(|| bytes.into_owned())
+            }
         }
     };
-    add(&|c| Some(c.to_string().into_bytes()));
-    add(&|c| Some(c.encode_utf16(&mut [0; 2]).iter().flat_map(|u| u.to_le_bytes()).collect()));
-    for enc in [encoding_rs::WINDOWS_1251, encoding_rs::IBM866, encoding_rs::WINDOWS_1252] {
-        add(&|c| {
-            let text = c.to_string();
-            let (bytes, _, failed) = enc.encode(&text);
-            (!failed).then(|| bytes.into_owned())
-        });
+    let mut pattern = String::new();
+    for c in text.chars() {
+        let mut forms = vec![c];
+        if !case {
+            forms.extend(c.to_lowercase());
+            forms.extend(c.to_uppercase());
+        }
+        let mut codes: Vec<String> = Vec::new();
+        for f in forms {
+            let code: String = encode(f)?.iter().map(|b| format!("\\x{b:02x}")).collect();
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        pattern += &format!("(?:{})", codes.join("|"));
     }
-    regex::bytes::RegexBuilder::new(&variants.join("|"))
-        .unicode(false)
-        .size_limit(50 << 20)
-        .build()
-        .map_err(|e| e.to_string())
+    Some(pattern)
+}
+
+/// "4D 5A ?? 00": bytes, `??` is any of them.
+fn hex_pattern(text: &str) -> Result<Bytes, String> {
+    let digits: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut pattern = String::from("(?s-u)");
+    for pair in digits.chunks(2) {
+        match pair {
+            ['?', '?'] => pattern.push('.'),
+            [a, b] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() => pattern += &format!("\\x{a}{b}"),
+            _ => return Err(tr("The hex code has to look like this: 4D 5A ?? 00")),
+        }
+    }
+    regex::bytes::RegexBuilder::new(&pattern).size_limit(50 << 20).build().map_err(|e| e.to_string())
+}
+
+/// The ends of a part may be in the middle of a letter.
+fn is_utf8(buf: &[u8]) -> bool {
+    let from = buf.iter().take(4).take_while(|b| **b & 0xc0 == 0x80).count();
+    match std::str::from_utf8(&buf[from..]) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none(),
+    }
+}
+
+fn is_word(re: &Bytes, buf: &[u8], code: Code, first: bool, last: bool) -> bool {
+    let letter = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let decode = |b: &[u8]| -> Option<char> {
+        match code {
+            Code::Any | Code::Utf8 => None,
+            Code::Utf16 { big } => {
+                let b = b.try_into().ok()?;
+                char::from_u32(if big { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) } as u32)
+            }
+            Code::Single(enc) => enc.decode_without_bom_handling(b).0.chars().next(),
+        }
+    };
+    let width = if matches!(code, Code::Utf16 { .. }) { 2 } else { 1 };
+    let mut at = 0;
+    while let Some(m) = re.find_at(buf, at) {
+        at = m.start() + 1;
+        // The neighbours are in the part before or after, and it has this place, too.
+        if m.start() < 4 && !first || m.end() + 4 > buf.len() && !last {
+            continue;
+        }
+        let (before, after) = match code {
+            Code::Any | Code::Utf8 => {
+                let from = (1..=4).filter_map(|n| buf.get(m.start().checked_sub(n)?..m.start()));
+                let before = from.filter_map(|b| std::str::from_utf8(b).ok()).find_map(|s| s.chars().next_back());
+                let to = (1..=4).filter_map(|n| buf.get(m.end()..m.end() + n));
+                let after = to.filter_map(|b| std::str::from_utf8(b).ok()).find_map(|s| s.chars().next());
+                // What is not UTF-8 here is a letter of another code, as a rule.
+                let other = |b: Option<&u8>| b.map(|_| 'x');
+                (before.or(other(buf[..m.start()].last())), after.or(other(buf.get(m.end()))))
+            }
+            _ => (
+                m.start().checked_sub(width).and_then(|s| decode(&buf[s..m.start()])),
+                buf.get(m.end()..m.end() + width).and_then(decode),
+            ),
+        };
+        if !letter(before) && !letter(after) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_office(name: &str) -> bool {
+    const KNOWN: [&str; 17] = [
+        "docx", "docm", "dotx", "xlsx", "xlsm", "xltx", "pptx", "pptm", "ppsx", "odt", "ods", "odp", "odg", "ott",
+        "ots", "otp", "epub",
+    ];
+    KNOWN.contains(&crate::entry::split_ext(name).1.to_lowercase().as_str())
+}
+
+/// Only the texts, every paragraph and cell in a line of its own. Word divides
+/// words as it likes, so other tags leave nothing.
+fn xml_text(xml: &str) -> String {
+    const LINES: [&str; 23] = [
+        "p", "br", "cr", "tab", "si", "is", "c", "v", "row", "tr", "td", "th", "li", "div", "h", "h1", "h2", "h3",
+        "h4", "title", "table-cell", "line-break", "s",
+    ];
+    let mut out = String::with_capacity(xml.len() / 4);
+    let mut rest = xml;
+    while let Some(i) = rest.find(['<', '&']) {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        if rest.starts_with('&') {
+            let end = rest.bytes().take(12).position(|b| b == b';');
+            let c = end.and_then(|e| entity(&rest[1..e]));
+            out.push(c.unwrap_or('&'));
+            rest = &rest[if c.is_some() { end.unwrap_or(0) + 1 } else { 1 }..];
+            continue;
+        }
+        let end = if rest.starts_with("<!--") { rest.find("-->").map(|e| e + 2) } else { rest.find('>') };
+        let Some(end) = end else { return out };
+        let tag = rest[1..end].trim_start_matches('/');
+        let name = tag.split([' ', '/', '\t', '\r', '\n']).next().unwrap_or_default();
+        let name = name.rsplit(':').next().unwrap_or_default();
+        if LINES.contains(&name) {
+            out.push(if name == "s" { ' ' } else { '\n' });
+        }
+        rest = &rest[end + 1..];
+    }
+    out + rest
+}
+
+fn entity(name: &str) -> Option<char> {
+    match name {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some('\u{a0}'),
+        _ => {
+            let n = name.strip_prefix('#')?;
+            let hex = n.strip_prefix(['x', 'X']);
+            char::from_u32(hex.map_or_else(|| n.parse(), |h| u32::from_str_radix(h, 16)).ok()?)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::io::Write;
 
-    fn params(root: &Path) -> Params {
-        Params {
-            roots: vec![root.to_path_buf()],
-            masks: String::new(),
-            text: String::new(),
-            text_case: false,
-            text_regex: false,
-            subdirs: true,
-            hidden: true,
-            min_size: None,
-            max_size: None,
-            newer: None,
-            older: None,
-        }
-    }
-
-    fn run(p: Params) -> Vec<String> {
-        let s = Search::start(p).unwrap();
+    fn try_run(root: &Path, q: Query) -> Result<Vec<String>, String> {
+        let s = Search::start(q.params(vec![root.to_path_buf()])?);
         while !s.poll(0).finished {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        let mut names: Vec<String> = s
-            .poll(0)
-            .found
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
+        let name = |f: &Found| f.show().rsplit(['/', '\\']).next().unwrap().to_string();
+        let mut names: Vec<String> = s.poll(0).found.iter().map(name).collect();
+        if !q.duplicates {
+            names.sort();
+        }
+        Ok(names)
+    }
+
+    fn run(root: &Path, q: Query) -> Vec<String> {
+        try_run(root, q).unwrap()
+    }
+
+    fn text(text: &str) -> Query {
+        Query { with_text: true, text: text.into(), ..Default::default() }
+    }
+
+    fn put(dir: &Path, name: &str, data: &[u8]) {
+        fs::write(dir.join(name), data).unwrap();
+    }
+
+    fn zipped(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in files {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn utf16(s: &str) -> Vec<u8> {
+        s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    fn example() -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("sub/deep")).unwrap();
+        put(t.path(), "a.txt", "Привет, мир".as_bytes());
+        put(t.path(), "b.txt", &encoding_rs::WINDOWS_1251.encode("скажи ПРИВЕТ").0);
+        put(t.path(), "sub/c.txt", &utf16("xпривет"));
+        put(t.path(), "sub/deep/d.txt", b"deep");
+        put(t.path(), "e.bin", &[0; 100]);
+        t
     }
 
     #[test]
-    fn names_sizes_contents() {
-        let t = tempfile::tempdir().unwrap();
-        fs::create_dir(t.path().join("sub")).unwrap();
-        let w = |n: &str, d: &[u8]| fs::write(t.path().join(n), d).unwrap();
-        w("a.txt", "Привет, мир".as_bytes());
-        w("b.txt", &encoding_rs::WINDOWS_1251.encode("скажи ПРИВЕТ").0);
-        w("sub/c.txt", &"xпривет".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
-        w("d.bin", &[0; 100]);
+    fn names_and_depth() {
+        let t = example();
+        let find = |masks: &str| run(t.path(), Query { masks: masks.into(), ..Default::default() });
+        assert_eq!(find("*.txt"), ["a.txt", "b.txt", "c.txt", "d.txt"]);
+        assert_eq!(find("ee"), ["deep"]);
+        assert_eq!(find("\"a.txt\";e.b"), ["a.txt", "e.bin"]);
+        assert_eq!(find("*.txt|a;b"), ["c.txt", "d.txt"]);
+        assert_eq!(find("*.txt|deep\\"), ["a.txt", "b.txt", "c.txt"]);
+        let q = Query { masks: "*.txt".into(), ..Default::default() };
+        assert_eq!(run(t.path(), Query { depth: Some(0), ..q.clone() }), ["a.txt", "b.txt"]);
+        assert_eq!(run(t.path(), Query { depth: Some(1), ..q.clone() }), ["a.txt", "b.txt", "c.txt"]);
+        // A selected file.
+        assert_eq!(run(&t.path().join("a.txt"), q), ["a.txt"]);
+        let q = Query { masks: r"^[ab]\.TXT$".into(), name_regex: true, ..Default::default() };
+        assert_eq!(run(t.path(), q.clone()), ["a.txt", "b.txt"]);
+        let error = try_run(t.path(), Query { masks: "(".into(), ..q }).unwrap_err();
+        assert!(error.ends_with(": unclosed group"), "{error}");
+    }
 
-        let p = Params { masks: "*.txt".into(), ..params(t.path()) };
-        assert_eq!(run(p), ["a.txt", "b.txt", "c.txt"]);
-        let p = Params { text: "привет".into(), ..params(t.path()) };
-        assert_eq!(run(p.clone()), ["a.txt", "b.txt", "c.txt"]);
-        assert_eq!(run(Params { text_case: true, ..p.clone() }), ["c.txt"]);
-        assert_eq!(run(Params { subdirs: false, ..p }), ["a.txt", "b.txt"]);
-        let p = Params { min_size: Some(100), ..params(t.path()) };
-        assert_eq!(run(p), ["d.bin"]);
-        let p = Params { text: "прив.т".into(), text_regex: true, ..params(t.path()) };
-        assert_eq!(run(p), ["a.txt"]);
+    #[test]
+    fn texts() {
+        let t = example();
+        let find = |q: Query| run(t.path(), q);
+        assert_eq!(find(text("привет")), ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(find(Query { case: true, ..text("привет") }), ["c.txt"]);
+        assert_eq!(find(Query { words: true, ..text("привет") }), ["a.txt", "b.txt"]);
+        assert_eq!(find(Query { regex: true, ..text("прив.т") }), ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(find(Query { regex: true, words: true, ..text("прив.т") }), ["a.txt", "b.txt"]);
+        assert_eq!(find(Query { without: true, ..text("привет") }), ["d.txt", "e.bin"]);
+        assert_eq!(find(Query { utf8: false, ansi: false, oem: false, ..text("привет") }), ["c.txt"]);
+        assert_eq!(find(Query { utf8: false, utf16: false, ..text("привет") }), ["b.txt"]);
+        assert_eq!(find(Query { hex: true, ..text("64 65 ?? 70") }), ["d.txt"]);
+        assert_eq!(find(Query { hex: true, ..text("0000") }), ["e.bin"]);
+        for bad in ["6", "xy", "4D5"] {
+            assert!(try_run(t.path(), Query { hex: true, ..text(bad) }).is_err(), "{bad}");
+        }
+        let none = Query { utf8: false, utf16: false, ansi: false, oem: false, ..text("a") };
+        assert!(try_run(t.path(), none).is_err());
+        // The text is not asked for.
+        assert_eq!(find(Query { with_text: false, masks: "*.bin".into(), ..text("x") }), ["e.bin"]);
+    }
+
+    #[test]
+    fn words_have_ends() {
+        let t = tempfile::tempdir().unwrap();
+        put(t.path(), "latin", "котcat".as_bytes());
+        put(t.path(), "ansi", &encoding_rs::WINDOWS_1251.encode("котcat").0);
+        put(t.path(), "wide", &utf16("the cat."));
+        put(t.path(), "good", b"cats, cat");
+        assert_eq!(run(t.path(), Query { words: true, ..text("cat") }), ["good", "wide"]);
     }
 
     #[test]
     fn match_across_chunks() {
         let t = tempfile::tempdir().unwrap();
-        let mut data = vec![b'.'; CHUNK - 3];
-        data.extend(b"needle");
-        fs::write(t.path().join("big"), data).unwrap();
-        assert_eq!(run(Params { text: "needle".into(), ..params(t.path()) }), ["big"]);
+        // The neighbours are in another part, too.
+        for (i, shift) in [0, 1, 3, 6, 7].into_iter().enumerate() {
+            let mut data = vec![b'.'; CHUNK - shift];
+            data.extend(b"needle");
+            data.extend(vec![b'.'; if i % 2 == 0 { 0 } else { CHUNK }]);
+            put(t.path(), &format!("{i}"), &data);
+        }
+        put(t.path(), "joined", &[&vec![b'x'; CHUNK][..], b"needle"].concat());
+        assert_eq!(run(t.path(), text("needle")), ["0", "1", "2", "3", "4", "joined"]);
+        assert_eq!(run(t.path(), Query { words: true, ..text("needle") }), ["0", "1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn sizes_and_attributes() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join("dir")).unwrap();
+        for n in [0, 100, 1000, 1024, 3000, 10_000] {
+            put(t.path(), &n.to_string(), &vec![0; n]);
+        }
+        let size = |kind, size: &str, to: &str, unit| {
+            let q = Query { by_size: true, size_kind: kind, size: size.into(), size_to: to.into(), ..Default::default() };
+            try_run(t.path(), Query { size_unit: unit, ..q })
+        };
+        assert_eq!(size(0, "100", "", 0).unwrap(), ["100"]);
+        assert_eq!(size(0, "1", "", 1).unwrap(), ["1000", "1024"]);
+        assert_eq!(size(1, "1", "", 1).unwrap(), ["10000", "3000"]);
+        assert_eq!(size(2, "1", "", 1).unwrap(), ["0", "100", "1000"]);
+        assert_eq!(size(3, "0,5", "3", 1).unwrap(), ["1000", "1024", "3000"]);
+        assert!(size(3, "1", "", 1).is_err() && size(0, "x", "", 0).is_err() && size(2, "0", "", 0).is_err());
+
+        let mut readonly = fs::metadata(t.path().join("100")).unwrap().permissions();
+        readonly.set_readonly(true);
+        fs::set_permissions(t.path().join("100"), readonly).unwrap();
+        let find = |which: usize, on| {
+            let mut q = Query::default();
+            q.attributes[which] = Some(on);
+            run(t.path(), q)
+        };
+        assert_eq!((find(1, true), find(FOLDER, true)), (vec!["100".into()], vec!["dir".into()]));
+        assert_eq!((find(1, false).len(), find(FOLDER, false).len(), find(6, true).len()), (6, 6, 0));
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut p = fs::metadata(t.path().join("100")).unwrap().permissions();
+            p.set_readonly(false);
+            fs::set_permissions(t.path().join("100"), p).unwrap();
+        }
+    }
+
+    #[test]
+    fn dates() {
+        let t = tempfile::tempdir().unwrap();
+        for (name, date) in [("may", "20.05.2024 23:30"), ("june", "2024-06-01"), ("now", "")] {
+            put(t.path(), name, b"");
+            if !date.is_empty() {
+                let time = moment(parse_date(date).unwrap().0).unwrap();
+                filetime::set_file_mtime(t.path().join(name), time.into()).unwrap();
+            }
+        }
+        let between = |a: &str, b: &str| {
+            let q = Query { by_date: true, date_from: a.into(), date_to: b.into(), ..Default::default() };
+            try_run(t.path(), q)
+        };
+        assert_eq!(between("20.05.2024", "20.05.24").unwrap(), ["may"]);
+        assert_eq!(between("", "01/06/2024").unwrap(), ["june", "may"]);
+        assert_eq!(between("20.05.2024 23:31", "").unwrap(), ["june", "now"]);
+        assert!(between("31.02.2024", "").is_err() && between("", "soon").is_err());
+        let q = Query { by_newer: true, newer: "2".into(), newer_unit: 1, ..Default::default() };
+        assert_eq!(run(t.path(), q), ["now"]);
+        let q = Query { by_older: true, older: "1".into(), older_unit: 4, ..Default::default() };
+        assert_eq!(run(t.path(), q.clone()), ["june", "may"]);
+        // More than there have been.
+        assert!(try_run(t.path(), Query { older: "9999".into(), older_unit: 5, ..q }).is_err());
+    }
+
+    #[test]
+    fn archives_and_documents() {
+        let t = tempfile::tempdir().unwrap();
+        let word = "<w:p><w:r><w:t>Дого</w:t></w:r><w:r><w:t>вор &#8470;5 &amp; акт</w:t></w:r></w:p><w:p><w:t>end</w:t></w:p>";
+        let doc = zipped(&[("word/document.xml", word.as_bytes()), ("x.bin", b"secret")]);
+        put(t.path(), "doc.docx", &doc);
+        let all = zipped(&[("in/one.txt", b"needle"), ("in/two.txt", b"hay"), ("doc2.docx", &doc)]);
+        put(t.path(), "pack.zip", &all);
+        let q = Query { masks: "*.txt".into(), ..Default::default() };
+        assert!(run(t.path(), q.clone()).is_empty());
+        assert_eq!(run(t.path(), Query { archives: true, ..q }), ["one.txt", "two.txt"]);
+        assert_eq!(run(t.path(), Query { archives: true, ..text("needle") }), ["one.txt"]);
+        let find = |s: &str| run(t.path(), Query { archives: true, words: true, ..text(s) });
+        assert_eq!(find("договор №5 & акт"), ["doc.docx", "doc2.docx"]);
+        assert!(find("актend").is_empty() && find("говор").is_empty());
+        assert!(run(t.path(), Query { office: false, ..text("договор") }).is_empty());
+        let s = Search::start(Query { archives: true, ..text("needle") }.params(vec![t.path().into()]).unwrap());
+        while !s.poll(0).finished {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let f = s.poll(0).found.remove(0);
+        assert_eq!((f.path, f.inner.as_deref()), (t.path().join("pack.zip"), Some("in/one.txt")));
+    }
+
+    #[test]
+    fn equal_files() {
+        let t = tempfile::tempdir().unwrap();
+        for d in ["x", "y", "z"] {
+            fs::create_dir(t.path().join(d)).unwrap();
+        }
+        let big = |end: u8| [vec![7; 100_000], vec![end]].concat();
+        for (name, data) in [
+            ("x/a.txt", &b"one"[..]),
+            ("y/A.TXT", b"two"),
+            ("z/a.txt", b"three"),
+            ("x/big", &big(1)),
+            ("y/copy", &big(1)),
+            ("z/other", &big(2)),
+        ] {
+            put(t.path(), name, data);
+        }
+        let find = |same_name, same_size, same_content| {
+            run(t.path(), Query { duplicates: true, same_name, same_size, same_content, ..Default::default() })
+        };
+        assert_eq!(find(true, false, false).len(), 3);
+        let mut two = find(true, true, false);
+        two.sort();
+        assert_eq!(two, ["A.TXT", "a.txt"]);
+        assert_eq!(find(false, true, false).len(), 5);
+        let mut same = find(false, false, true);
+        same.sort();
+        assert_eq!(same, ["big", "copy"]);
+        // The same folder twice does not make copies.
+        let q = Query { duplicates: true, same_name: false, same_content: true, ..Default::default() };
+        let s = Search::start(q.params(vec![t.path().join("x"), t.path().join("x")]).unwrap());
+        while !s.poll(0).finished {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(s.poll(0).found.is_empty());
+    }
+
+    #[test]
+    fn templates_are_kept() {
+        let mut q = text("x");
+        q.attributes[2] = Some(true);
+        q.depth = Some(3);
+        let json = serde_json::to_string(&q).unwrap();
+        assert_eq!(serde_json::from_str::<Query>(&json).unwrap(), q);
+        assert_eq!(serde_json::from_str::<Query>("{}").unwrap(), Query::default());
     }
 }

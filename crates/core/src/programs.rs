@@ -15,6 +15,9 @@ pub struct Program {
     pub command: String,
 }
 
+#[cfg(windows)]
+pub use os::pick_folder;
+
 /// The installed programs by name. It takes a moment.
 pub fn installed() -> Vec<Program> {
     let mut all = os::installed();
@@ -51,6 +54,7 @@ mod os {
     use super::*;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
     use windows::core::{HSTRING, PCWSTR, PWSTR};
     use windows::Win32::Storage::EnhancedStorage::{
         PKEY_AppUserModel_ID, PKEY_Link_Arguments, PKEY_Link_TargetParsingPath,
@@ -91,6 +95,25 @@ mod os {
             c if c >> 16 == 0x8007 => io::Error::from_raw_os_error((c & 0xffff) as i32),
             _ => io::Error::other(e.message()),
         }
+    }
+
+    /// The dialog of the system; blocks until it is closed.
+    pub fn pick_folder(owner: isize, start: &Path) -> Option<PathBuf> {
+        use windows::Win32::Foundation::HWND;
+        let _com = Com::new();
+        let ask = || -> windows::core::Result<PathBuf> {
+            unsafe {
+                let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
+                dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+                let start = HSTRING::from(start.as_os_str());
+                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&start, None) {
+                    let _ = dialog.SetFolder(&item);
+                }
+                dialog.Show(Some(HWND(owner as _)))?;
+                Ok(PathBuf::from(take(dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?)))
+            }
+        };
+        ask().ok()
     }
 
     pub fn installed() -> Vec<Program> {
@@ -301,7 +324,6 @@ mod os {
 #[cfg(all(unix, not(target_os = "macos")))]
 mod os {
     use super::*;
-    use std::path::PathBuf;
     use std::process::Command;
 
     pub use super::unix::can_run;

@@ -1,4 +1,4 @@
-//! Separate windows: search, multi-rename, synchronisation, comparison and
+//! Separate windows: multi-rename, synchronisation, comparison and
 //! settings.
 
 use crate::app::{background, later, theme_index, App, Child};
@@ -9,20 +9,18 @@ use commander_core::compare::{self, Action, Stat, SyncItem, SyncOptions};
 use commander_core::config::{SizeFormat, Theme};
 use commander_core::ops::Job;
 use commander_core::rename::{self, Case, Preview, Rules, Source};
-use commander_core::search::{Params, Search};
 use commander_core::view::TextDoc;
-use commander_core::{format, fs, i18n, programs, tr, vfs, Entry, Location};
+use commander_core::{format, fs, i18n, programs, tr, vfs};
 use commander_ui::{
-    DiffLine, DiffWindow, KeyInfo, ProgramInfo, RenameForm, RenameRow, RenameWindow, SearchForm, SearchWindow,
+    DiffLine, DiffWindow, KeyInfo, ProgramInfo, RenameForm, RenameRow, RenameWindow,
     SettingsForm, SettingsWindow, SyncForm, SyncRow, SyncWindow,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
 
 fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(v))
@@ -80,165 +78,7 @@ macro_rules! new_window {
     };
 }
 
-// ---------------------------------------------------------------- Search
-
-struct SearchTool {
-    win: SearchWindow,
-    search: RefCell<Option<Search>>,
-    found: RefCell<Vec<PathBuf>>,
-    rows: Rc<VecModel<SharedString>>,
-    root: RefCell<PathBuf>,
-    timer: Timer,
-}
-
-window!(SearchTool, SearchWindow, |this| {
-    this.timer.stop();
-    this.search.take();
-});
-
-pub fn open_search(app: &Rc<App>) {
-    let win = new_window!(app, SearchWindow);
-    win.set_form(SearchForm {
-        folder: fs::show(&app.work_dir()).into(),
-        masks: "*".into(),
-        subdirs: true,
-        hidden: true,
-        ..Default::default()
-    });
-    let rows = Rc::new(VecModel::default());
-    win.set_results(ModelRc::from(rows.clone()));
-    let t = Rc::new(SearchTool {
-        win,
-        search: Default::default(),
-        found: Default::default(),
-        rows,
-        root: Default::default(),
-        timer: Timer::default(),
-    });
-
-    let me = Rc::downgrade(&t);
-    t.win.on_start(move || me.upgrade().unwrap().start());
-    let me = Rc::downgrade(&t);
-    t.win.on_stop(move || {
-        if let Some(s) = me.upgrade().unwrap().search.borrow().as_ref() {
-            s.stop();
-        }
-    });
-    let file = |t: &Rc<SearchTool>| {
-        let me = Rc::downgrade(t);
-        move |i: i32| -> Option<PathBuf> {
-            me.upgrade()?.found.borrow().get(usize::try_from(i).ok()?).cloned()
-        }
-    };
-    let (get, a, me) = (file(&t), Rc::downgrade(app), Rc::downgrade(&t));
-    t.win.on_go(move |i| {
-        let (Some(p), Some(app), Some(me)) = (get(i), a.upgrade(), me.upgrade()) else { return };
-        let name = p.file_name().map(fs::show_name);
-        let dir = p.parent().unwrap_or(&p).to_path_buf();
-        app.go(app.active.get(), Location::Local(dir), name);
-        forget(&app, &me);
-    });
-    let (get, a) = (file(&t), Rc::downgrade(app));
-    t.win.on_view(move |i| {
-        if let (Some(p), Some(_)) = (get(i), a.upgrade()) {
-            background(move || Entry::from_path(&p).ok(), |app, e| {
-                if let Some(e) = e.filter(|e| !e.is_dir()) {
-                    app.with_file(&e, |app, path| crate::viewer::view(app, &path));
-                }
-            });
-        }
-    });
-    let (get, a) = (file(&t), Rc::downgrade(app));
-    t.win.on_edit(move |i| {
-        if let (Some(p), Some(app)) = (get(i).filter(|p| fs::is_remote(p) || p.is_file()), a.upgrade()) {
-            crate::viewer::edit(&app, &p);
-        }
-    });
-    let (a, me) = (Rc::downgrade(app), Rc::downgrade(&t));
-    t.win.on_to_panel(move || {
-        let (Some(app), Some(me)) = (a.upgrade(), me.upgrade()) else { return };
-        let location = Location::Results {
-            title: format!("{}: {}", tr("Search results"), me.win.get_form().masks),
-            items: Arc::new(me.found.borrow().clone()),
-            origin: me.root.borrow().clone(),
-        };
-        app.go(app.active.get(), location, None);
-        forget(&app, &me);
-    });
-    t.show(app);
-}
-
-impl SearchTool {
-    fn start(self: &Rc<Self>) {
-        if self.win.get_running() {
-            return;
-        }
-        let form = self.win.get_form();
-        let kb = |s: &SharedString| s.trim().parse::<f64>().ok().map(|n| (n * 1024.0) as u64);
-        let roots: Vec<PathBuf> = form
-            .folder
-            .split(';')
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| vfs::resolve_input(Path::new(""), s))
-            .collect();
-        if let Some(bad) = roots.iter().find(|r| !fs::is_remote(r) && !r.is_dir()) {
-            let text = format!("{}: {}", tr("The path does not exist"), fs::show(bad));
-            return self.win.set_status(text.into());
-        }
-        *self.root.borrow_mut() = roots.first().cloned().unwrap_or_default();
-        let days = form.days.trim().parse::<f64>().ok().filter(|d| *d >= 0.0);
-        let params = Params {
-            roots,
-            masks: form.masks.to_string(),
-            text: form.text.to_string(),
-            text_case: form.match_case,
-            text_regex: form.regex,
-            subdirs: form.subdirs,
-            hidden: form.hidden,
-            min_size: kb(&form.min_size),
-            max_size: kb(&form.max_size),
-            newer: days.and_then(|d| {
-                SystemTime::now().checked_sub(Duration::from_secs_f64((d * 86400.0).min(1e10)))
-            }),
-            older: None,
-        };
-        let search = match Search::start(params) {
-            Ok(s) => s,
-            Err(e) => return self.win.set_status(e.into()),
-        };
-        *self.search.borrow_mut() = Some(search);
-        self.found.borrow_mut().clear();
-        self.rows.set_vec(Vec::new());
-        self.win.set_found(0);
-        self.win.set_current(0);
-        self.win.set_running(true);
-        let me = Rc::downgrade(self);
-        self.timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
-            if let Some(me) = me.upgrade() {
-                me.poll();
-            }
-        });
-    }
-
-    fn poll(&self) {
-        let known = self.found.borrow().len();
-        let Some(s) = self.search.borrow().as_ref().map(|s| s.poll(known)) else { return };
-        for p in &s.found {
-            self.rows.push(fs::show(p).into());
-        }
-        self.found.borrow_mut().extend(s.found);
-        let count = self.found.borrow().len();
-        self.win.set_found(count as i32);
-        let total = format!("{}: {count}", tr("Found"));
-        if s.finished {
-            self.timer.stop();
-            self.win.set_running(false);
-            self.win.set_status(format!("{total}, {}: {}", tr("checked"), s.scanned).into());
-        } else {
-            self.win.set_status(format!("{total}   {}", s.current).into());
-        }
-    }
-}
+pub(crate) use {new_window, window};
 
 // ---------------------------------------------------------------- Multi-rename
 

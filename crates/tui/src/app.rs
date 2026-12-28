@@ -992,9 +992,18 @@ impl App {
         inner: PathBuf,
         then: impl FnOnce(&mut App, PathBuf) + 'static,
     ) {
-        let Location::Archive { file, inner: base } = self.tab(self.active).location.clone() else {
-            return;
-        };
+        if let Location::Archive { file, inner: base } = self.tab(self.active).location.clone() {
+            self.unpack_from(file, base, inner, then);
+        }
+    }
+
+    pub fn unpack_from(
+        &mut self,
+        file: PathBuf,
+        base: String,
+        inner: PathBuf,
+        then: impl FnOnce(&mut App, PathBuf) + 'static,
+    ) {
         let dest = match fsutil::temp_dir() {
             Ok(d) => d,
             Err(e) => return self.error(e.to_string()),

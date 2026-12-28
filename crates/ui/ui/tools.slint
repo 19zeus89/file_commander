@@ -3,163 +3,16 @@ import { Keys, Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Card, Heading, Icon, SettingRow, ToolButton } from "widgets.slint";
 
-component Label inherits Text {
+export component Label inherits Text {
     color: Theme.text-secondary;
     vertical-alignment: center;
     horizontal-stretch: 0;
 }
 
-component Cell inherits Text {
+export component Cell inherits Text {
     color: Theme.text;
     vertical-alignment: center;
     overflow: elide;
-}
-
-// ---------------------------------------------------------------- Search
-
-export struct SearchForm {
-    folder: string,
-    masks: string,
-    text: string,
-    match-case: bool,
-    regex: bool,
-    subdirs: bool,
-    hidden: bool,
-    min-size: string,
-    max-size: string,
-    days: string,
-}
-
-export component SearchWindow inherits Window {
-    title: @tr("Search");
-    icon: Icons.app;
-    preferred-width: 820px;
-    preferred-height: 640px;
-    min-width: 620px;
-    min-height: 420px;
-    background: Theme.window;
-    default-font-size: 13px;
-    default-font-family: Theme.font;
-
-    in-out property <SearchForm> form;
-    in property <[string]> results;
-    in property <int> found;
-    in property <bool> running;
-    in property <string> status;
-    in-out property <int> current;
-
-    callback start();
-    callback stop();
-    callback go(int);
-    callback view(int);
-    callback edit(int);
-    callback to-panel();
-    callback leave();
-
-    FocusScope {
-        capture-key-pressed(e) => {
-            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
-        }
-        key-pressed(e) => {
-            if (e.text == Key.Escape) { if (root.running) { root.stop(); } else { root.leave(); } return accept; }
-            if (e.text == Key.F3) { root.view(root.current); return accept; }
-            if (e.text == Key.F4) { root.edit(root.current); return accept; }
-            if (e.text == Key.F9) { root.start(); return accept; }
-            if (e.text == Key.DownArrow) { root.current = min(root.current + 1, root.found - 1); return accept; }
-            if (e.text == Key.UpArrow) { root.current = max(root.current - 1, 0); return accept; }
-            if (e.text == Key.Return) { if (root.found > 0 && !root.running) { root.go(root.current); } return accept; }
-            return reject;
-        }
-        VerticalLayout {
-            padding: 16px;
-            spacing: 12px;
-            Card {
-                vertical-stretch: 0;
-                VerticalLayout {
-                    padding: 16px;
-                    spacing: 10px;
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Label { text: @tr("File masks"); width: 110px; }
-                        LineEdit {
-                            text <=> root.form.masks;
-                            placeholder-text: "*.txt;*.md|*.bak";
-                            init => { self.focus(); self.select-all(); }
-                            accepted => { root.start(); }
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Label { text: @tr("Search in"); width: 110px; }
-                        LineEdit { text <=> root.form.folder; accepted => { root.start(); } }
-                        CheckBox { text: @tr("Subdirectories"); checked <=> root.form.subdirs; }
-                        CheckBox { text: @tr("Hidden files"); checked <=> root.form.hidden; }
-                    }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Label { text: @tr("Containing text"); width: 110px; }
-                        LineEdit { text <=> root.form.text; accepted => { root.start(); } }
-                        CheckBox { text: @tr("Match case"); checked <=> root.form.match-case; }
-                        CheckBox { text: @tr("Regular expression"); checked <=> root.form.regex; }
-                    }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Label { text: @tr("Size from, KB"); width: 110px; }
-                        LineEdit { text <=> root.form.min-size; min-width: 80px; }
-                        Label { text: @tr("to"); }
-                        LineEdit { text <=> root.form.max-size; min-width: 80px; }
-                        Label { text: @tr("Not older than, days"); }
-                        LineEdit { text <=> root.form.days; min-width: 80px; }
-                    }
-                }
-            }
-            HorizontalLayout {
-                spacing: 8px;
-                vertical-stretch: 0;
-                Button {
-                    text: root.running ? @tr("Stop") : @tr("Start");
-                    primary: true;
-                    clicked => { if (root.running) { root.stop(); } else { root.start(); } }
-                }
-                Button { text: @tr("Go to file"); enabled: root.found > 0; clicked => { root.go(root.current); } }
-                Button { text: @tr("View"); enabled: root.found > 0; clicked => { root.view(root.current); } }
-                Button { text: @tr("Show in panel"); enabled: root.found > 0; clicked => { root.to-panel(); } }
-                Text {
-                    text: root.status;
-                    color: Theme.text-secondary;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    overflow: elide;
-                }
-            }
-            Card {
-                vertical-stretch: 1;
-                clip: true;
-                list := ListView {
-                    property <int> cur: root.current;
-                    changed cur => {
-                        let y = self.cur * 28px;
-                        if (y < -self.content-y) { self.content-y = -y; }
-                        else if (y + 28px > -self.content-y + self.visible-height) { self.content-y = -(y + 28px - self.visible-height); }
-                    }
-                    for r[i] in root.results: Rectangle {
-                        height: 28px;
-                        Rectangle {
-                            x: 4px;
-                            width: parent.width - 18px;
-                            border-radius: 4px;
-                            background: i == root.current ? Theme.selected : t.has-hover ? Theme.hover : transparent;
-                        }
-                        Cell { x: 14px; width: parent.width - 32px; text: r; }
-                        t := TouchArea {
-                            clicked => { root.current = i; }
-                            double-clicked => { root.go(i); }
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------- Multi-rename

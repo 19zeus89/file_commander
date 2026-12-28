@@ -1268,6 +1268,7 @@ dependencies = [
 name = "commander-gui"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "commander-core",
  "commander-icons",
  "commander-model",

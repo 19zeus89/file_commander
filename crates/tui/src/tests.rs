@@ -252,6 +252,37 @@ fn search_for_files() {
 }
 
 #[test]
+fn search_with_more_conditions() {
+    let mut r = Run::new();
+    // Bad conditions are told and can be corrected.
+    r.keys("Alt+F7");
+    r.wait_for("Whole words");
+    r.keys("Tab Tab Tab Tab Tab Tab Tab Tab Tab Tab Tab Tab Tab Enter");
+    r.wait_for("by contents");
+    r.text("soon");
+    r.keys("Enter");
+    r.wait_for("Not a date");
+    r.keys("Enter");
+    r.wait_for("Whole words");
+    r.keys("Esc");
+    assert!(r.app.pages.is_empty());
+
+    std::fs::write(r.left().join("same1.bin"), b"twins").unwrap();
+    std::fs::write(r.left().join("same2.bin"), b"twins").unwrap();
+    let q = commander_core::search::Query {
+        folder: r.left().to_string_lossy().into_owned(),
+        duplicates: true,
+        same_name: false,
+        same_content: true,
+        ..Default::default()
+    };
+    crate::find::Find::start(&mut r.app, q);
+    r.wait_for("Found: 2");
+    let screen = r.screen();
+    assert!(screen.contains("1  ") && screen.contains("same2.bin"), "{screen}");
+}
+
+#[test]
 fn menu_mouse_and_command_line() {
     let mut r = Run::new();
     r.screen();

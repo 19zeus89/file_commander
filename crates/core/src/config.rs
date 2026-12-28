@@ -141,6 +141,14 @@ pub struct Session {
     pub view_right: Option<ViewMode>,
 }
 
+/// A search under a name.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Template {
+    pub name: String,
+    #[serde(default)]
+    pub query: crate::search::Query,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -150,6 +158,10 @@ pub struct Config {
     pub servers: Vec<commander_ssh::Server>,
     pub dir_history: Vec<PathBuf>,
     pub command_history: Vec<String>,
+    /// What has been looked for, the last first.
+    pub search_masks: Vec<String>,
+    pub search_texts: Vec<String>,
+    pub searches: Vec<Template>,
     /// The two programs remember their windows separately.
     pub gui: Session,
     pub tui: Session,
@@ -194,6 +206,20 @@ impl Config {
         self.dir_history.retain(|d| d != dir);
         self.dir_history.insert(0, dir.to_path_buf());
         self.dir_history.truncate(HISTORY);
+    }
+
+    pub fn remember_search(&mut self, q: &crate::search::Query) {
+        let keep = |list: &mut Vec<String>, text: &str| {
+            list.retain(|t| t != text);
+            list.insert(0, text.to_string());
+            list.truncate(HISTORY);
+        };
+        if !matches!(q.masks.trim(), "" | "*" | "*.*") {
+            keep(&mut self.search_masks, &q.masks);
+        }
+        if q.with_text && !q.text.is_empty() {
+            keep(&mut self.search_texts, &q.text);
+        }
     }
 
     pub fn remember_command(&mut self, cmd: &str) {

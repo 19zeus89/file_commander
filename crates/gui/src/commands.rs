@@ -768,7 +768,7 @@ impl App {
                 self.sync_marks(1);
             }
 
-            "Search" => crate::tools::open_search(self),
+            "Search" => crate::search::open(self),
             "MultiRename" => crate::tools::open_rename(self),
             "SyncDirs" => crate::tools::open_sync(self),
             "CompareContents" => crate::tools::compare_files(self),
