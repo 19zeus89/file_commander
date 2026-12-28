@@ -799,7 +799,7 @@ impl App {
                 }
             }
             "OpenInSystem" => match self.work_dir() {
-                d if fs::is_remote(&d) => self.toast(tr("The system cannot show a folder of another computer")),
+                d if fs::is_remote(&d) => self.toast(tr("The system cannot show this folder")),
                 d => self.launch(&d),
             },
             "ConnectComputer" => self.add_computer(),

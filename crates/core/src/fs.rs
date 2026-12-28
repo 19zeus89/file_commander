@@ -1,12 +1,16 @@
-//! The functions of `std::fs` for the files of this computer and of those that
-//! are reached over SSH.
+//! The functions of `std::fs` for the files of this computer, of those that are
+//! reached over SSH and of phones that are connected by a cable.
 //!
 //! A remote file has a path, too: `\\ssh:\name\home\user` on Windows and
 //! `/ssh:/name/home/user` elsewhere. Nothing real can have such a path, so every
 //! part of the program can handle it like any other one, as long as it opens
-//! files only here. People see and type `ssh://name/home/user`.
+//! files only here. People see and type `ssh://name/home/user`. The files of a
+//! phone are in `\\phone:\name\storage`, shown as `phone://name/storage`.
+//!
+//! The network is here, too: `\\` has the computers and `\\computer` its shares;
+//! what is inside of a share are usual paths for Windows.
 
-use crate::tr;
+use crate::{network, phone, tr};
 use commander_ssh as ssh;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -15,11 +19,18 @@ use std::time::SystemTime;
 
 pub use std::fs::Permissions;
 
+/// The one who has the files that are not on this computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Host {
+    Computer(String),
+    Phone(String),
+}
+
 #[cfg(windows)]
-const ROOT: &str = r"\\ssh:\";
+const ROOTS: [&str; 2] = [r"\\ssh:\", r"\\phone:\"];
 #[cfg(not(windows))]
-const ROOT: &str = "/ssh:/";
-const SCHEME: &str = "ssh://";
+const ROOTS: [&str; 2] = ["/ssh:/", "/phone:/"];
+const SCHEMES: [&str; 2] = ["ssh://", "phone://"];
 const SEP: char = std::path::MAIN_SEPARATOR;
 
 /// Marks the attributes of an entry as a Unix mode, on Windows too.
@@ -59,7 +70,7 @@ fn decode(text: &str) -> Vec<u8> {
 }
 
 /// The path of a file on another computer. Nothing leads above its root.
-fn join(name: &str, path: &[u8]) -> PathBuf {
+fn join(host: &Host, path: &[u8]) -> PathBuf {
     let mut parts: Vec<&[u8]> = Vec::new();
     for part in path.split(|b| *b == b'/') {
         match part {
@@ -69,47 +80,112 @@ fn join(name: &str, path: &[u8]) -> PathBuf {
         }
     }
     let parts: Vec<String> = parts.into_iter().map(encode).collect();
-    PathBuf::from(format!("{ROOT}{name}{SEP}{}", parts.join(std::path::MAIN_SEPARATOR_STR)))
+    let (at, name) = host.place();
+    PathBuf::from(format!("{}{name}{SEP}{}", ROOTS[at], parts.join(std::path::MAIN_SEPARATOR_STR)))
 }
 
 /// The name of the computer and the path there.
-fn split(path: &Path) -> Option<(String, Vec<u8>)> {
+fn split(path: &Path) -> Option<(Host, Vec<u8>)> {
     // Quick for the local ones.
-    if !path.as_os_str().as_encoded_bytes().starts_with(ROOT.as_bytes()) {
-        return None;
-    }
+    let at = root_index(path)?;
     let text = path.as_os_str().to_string_lossy();
-    let rest = &text[ROOT.len()..];
+    let rest = &text[ROOTS[at].len()..];
     let (name, inner) = rest.split_once(['/', '\\']).unwrap_or((rest, ""));
     let inner = inner.replace(['/', SEP], &SEP.to_string());
     let mut out = vec![b'/'];
     out.extend(decode(inner.trim_matches(SEP)));
-    Some((name.to_string(), out))
+    Some((Host::new(at, name), out))
 }
 
-/// The name of the computer if it is not this one.
-pub fn computer(path: &Path) -> Option<String> {
+fn root_index(path: &Path) -> Option<usize> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    ROOTS.iter().position(|r| bytes.starts_with(r.as_bytes()))
+}
+
+impl Host {
+    fn new(at: usize, name: &str) -> Host {
+        if at == 0 { Host::Computer(name.into()) } else { Host::Phone(name.into()) }
+    }
+
+    /// The index in `ROOTS` and the name.
+    fn place(&self) -> (usize, &str) {
+        match self {
+            Host::Computer(n) => (0, n),
+            Host::Phone(n) => (1, n),
+        }
+    }
+
+    fn stat(&self, path: &[u8], follow: bool) -> io::Result<Metadata> {
+        match self {
+            Host::Computer(n) if follow => ssh::stat(n, path).map(Metadata::Remote).map_err(readable),
+            Host::Computer(n) => ssh::lstat(n, path).map(Metadata::Remote).map_err(readable),
+            Host::Phone(n) => phone::stat(n, path).map(Metadata::Plain),
+        }
+    }
+}
+
+/// Who has the file if it is not this computer.
+pub fn host(path: &Path) -> Option<Host> {
     split(path).map(|s| s.0)
 }
 
+/// A short name of a directory for a tab or a button.
+pub fn label(path: &Path) -> String {
+    match (split(path), network::label(path)) {
+        (Some((host, inner)), _) if inner == b"/" => host.place().1.to_string(),
+        (None, Some(name)) => name,
+        _ => match path.file_name() {
+            Some(n) => show_name(n),
+            None => show(path),
+        },
+    }
+}
+
+/// Something that has a place in the list but cannot be deleted or moved: a
+/// computer of the network, its share, the storage of a phone. Deleting one would
+/// delete everything in it.
+pub fn is_fixed(path: &Path) -> bool {
+    match split(path) {
+        Some((Host::Phone(_), inner)) => inner.iter().filter(|b| **b == b'/').count() < 2,
+        Some(_) => false,
+        None => network::place(path).is_some() || parent(path).is_some_and(|p| network::place(p).is_some()),
+    }
+}
+
+/// The name of the computer that is reached over SSH.
+pub fn computer(path: &Path) -> Option<String> {
+    match host(path)? {
+        Host::Computer(name) => Some(name),
+        Host::Phone(_) => None,
+    }
+}
+
+/// The system does not know the path, only the functions here do.
 pub fn is_remote(path: &Path) -> bool {
-    path.as_os_str().as_encoded_bytes().starts_with(ROOT.as_bytes())
+    root_index(path).is_some()
 }
 
 /// The root directory of another computer.
 pub fn root_of(name: &str) -> PathBuf {
-    join(name, b"/")
+    join(&Host::Computer(name.into()), b"/")
+}
+
+pub fn phone_root(name: &str) -> PathBuf {
+    join(&Host::Phone(name.into()), b"/")
 }
 
 /// The directory where the drive of another computer opens. Connects to it.
 pub fn start_dir(name: &str) -> io::Result<PathBuf> {
-    ssh::start_folder(name).map(|p| join(name, &p))
+    ssh::start_folder(name).map(|p| join(&Host::Computer(name.into()), &p))
 }
 
 /// As people see it.
 pub fn show(path: &Path) -> String {
     match split(path) {
-        Some((name, inner)) => format!("{SCHEME}{name}{}", String::from_utf8_lossy(&inner)),
+        Some((host, inner)) => {
+            let (at, name) = host.place();
+            format!("{}{name}{}", SCHEMES[at], String::from_utf8_lossy(&inner))
+        }
         None => path.display().to_string(),
     }
 }
@@ -123,11 +199,13 @@ pub fn show_name(name: &OsStr) -> String {
     }
 }
 
-/// `ssh://name/path` as somebody has typed it.
+/// `ssh://name/path` or `phone://name/path` as somebody has typed it.
 pub fn typed(text: &str) -> Option<PathBuf> {
-    let rest = text.strip_prefix(SCHEME).or_else(|| text.strip_prefix(r"ssh:\\"))?;
+    let (at, rest) = SCHEMES.iter().enumerate().find_map(|(i, s)| {
+        text.strip_prefix(s).or_else(|| text.strip_prefix(&s.replace('/', "\\"))).map(|r| (i, r))
+    })?;
     let (name, inner) = rest.split_once(['/', '\\']).unwrap_or((rest, ""));
-    (!name.is_empty()).then(|| join(name, &slashes(inner)))
+    (!name.is_empty()).then(|| join(&Host::new(at, name), &slashes(inner)))
 }
 
 /// People who use Windows may type both signs.
@@ -147,6 +225,9 @@ pub fn typed_in(base: &Path, text: &str) -> Option<PathBuf> {
 
 /// The directory above; none above the root of another computer.
 pub fn parent(path: &Path) -> Option<&Path> {
+    if let Some(up) = network::parent(path) {
+        return up;
+    }
     match split(path) {
         Some((_, inner)) if inner == b"/" => None,
         _ => path.parent(),
@@ -163,6 +244,7 @@ pub fn ancestors(path: &Path) -> impl Iterator<Item = &Path> {
 pub fn child(dir: &Path, name: &str) -> PathBuf {
     match split(dir) {
         Some((host, inner)) => join(&host, &[&inner[..], b"/", name.as_bytes()].concat()),
+        None if network::place(dir).is_some() => network::child(dir, name),
         None => dir.join(name),
     }
 }
@@ -230,6 +312,8 @@ fn unsupported() -> io::Error {
 pub enum Metadata {
     Local(std::fs::Metadata),
     Remote(ssh::Stat),
+    /// Without a mode: a phone or something of the network.
+    Plain(ssh::Stat),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,21 +343,21 @@ impl Metadata {
                 t if t.is_file() => File,
                 _ => Other,
             },
-            Metadata::Remote(s) => s.kind,
+            Metadata::Remote(s) | Metadata::Plain(s) => s.kind,
         })
     }
 
     pub fn is_dir(&self) -> bool {
         match self {
             Metadata::Local(m) => m.is_dir(),
-            Metadata::Remote(_) => self.file_type().is_dir(),
+            Metadata::Remote(_) | Metadata::Plain(_) => self.file_type().is_dir(),
         }
     }
 
     pub fn is_file(&self) -> bool {
         match self {
             Metadata::Local(m) => m.is_file(),
-            Metadata::Remote(_) => self.file_type().is_file(),
+            Metadata::Remote(_) | Metadata::Plain(_) => self.file_type().is_file(),
         }
     }
 
@@ -281,28 +365,28 @@ impl Metadata {
     pub fn len(&self) -> u64 {
         match self {
             Metadata::Local(m) => m.len(),
-            Metadata::Remote(s) => s.size,
+            Metadata::Remote(s) | Metadata::Plain(s) => s.size,
         }
     }
 
     pub fn modified(&self) -> io::Result<SystemTime> {
         match self {
             Metadata::Local(m) => m.modified(),
-            Metadata::Remote(s) => s.modified.ok_or_else(unsupported),
+            Metadata::Remote(s) | Metadata::Plain(s) => s.modified.ok_or_else(unsupported),
         }
     }
 
     pub fn created(&self) -> io::Result<SystemTime> {
         match self {
             Metadata::Local(m) => m.created(),
-            Metadata::Remote(_) => Err(unsupported()),
+            Metadata::Remote(_) | Metadata::Plain(_) => Err(unsupported()),
         }
     }
 
     pub fn local(&self) -> Option<&std::fs::Metadata> {
         match self {
             Metadata::Local(m) => Some(m),
-            Metadata::Remote(_) => None,
+            Metadata::Remote(_) | Metadata::Plain(_) => None,
         }
     }
 
@@ -315,13 +399,15 @@ impl Metadata {
             #[cfg(not(unix))]
             Metadata::Local(_) => None,
             Metadata::Remote(s) => Some(s.mode),
+            Metadata::Plain(_) => None,
         }
     }
 }
 
 pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     match split(path.as_ref()) {
-        Some((name, p)) => ssh::stat(&name, &p).map(Metadata::Remote).map_err(readable),
+        Some((host, p)) => host.stat(&p, true),
+        None if network::place(path.as_ref()).is_some() => Ok(Metadata::Plain(network::FOLDER)),
         None => std::fs::metadata(path).map(Metadata::Local),
     }
 }
@@ -329,7 +415,8 @@ pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
 /// Does not follow links.
 pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     match split(path.as_ref()) {
-        Some((name, p)) => ssh::lstat(&name, &p).map(Metadata::Remote).map_err(readable),
+        Some((host, p)) => host.stat(&p, false),
+        None if network::place(path.as_ref()).is_some() => Ok(Metadata::Plain(network::FOLDER)),
         None => std::fs::symlink_metadata(path).map(Metadata::Local),
     }
 }
@@ -350,21 +437,34 @@ pub fn exists(path: impl AsRef<Path>) -> bool {
 
 pub enum ReadDir {
     Local(std::fs::ReadDir),
-    Remote(PathBuf, std::vec::IntoIter<ssh::Item>),
+    /// The function tells what the items are.
+    Remote(PathBuf, std::vec::IntoIter<ssh::Item>, fn(ssh::Stat) -> Metadata),
 }
 
 pub enum DirEntry {
     Local(std::fs::DirEntry),
-    Remote(PathBuf, ssh::Item),
+    Remote(PathBuf, ssh::Item, fn(ssh::Stat) -> Metadata),
 }
 
 pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
     match split(path.as_ref()) {
-        Some((name, p)) => {
-            let items = ssh::read_dir(&name, &p).map_err(readable)?;
-            Ok(ReadDir::Remote(join(&name, &p), items.into_iter()))
+        Some((host, p)) => {
+            let at = join(&host, &p);
+            Ok(match host {
+                Host::Computer(n) => {
+                    let items = ssh::read_dir(&n, &p).map_err(readable)?;
+                    ReadDir::Remote(at, items.into_iter(), Metadata::Remote)
+                }
+                Host::Phone(n) => ReadDir::Remote(at, phone::read_dir(&n, &p)?.into_iter(), Metadata::Plain),
+            })
         }
-        None => std::fs::read_dir(path).map(ReadDir::Local),
+        None => match network::place(path.as_ref()) {
+            Some(place) => {
+                let items = network::list(&place)?;
+                Ok(ReadDir::Remote(path.as_ref().into(), items.into_iter(), Metadata::Plain))
+            }
+            None => std::fs::read_dir(path).map(ReadDir::Local),
+        },
     }
 }
 
@@ -374,7 +474,7 @@ impl Iterator for ReadDir {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             ReadDir::Local(r) => r.next().map(|e| e.map(DirEntry::Local)),
-            ReadDir::Remote(dir, items) => items.next().map(|i| Ok(DirEntry::Remote(dir.clone(), i))),
+            ReadDir::Remote(dir, items, f) => items.next().map(|i| Ok(DirEntry::Remote(dir.clone(), i, *f))),
         }
     }
 }
@@ -383,7 +483,7 @@ impl DirEntry {
     pub fn file_name(&self) -> OsString {
         match self {
             DirEntry::Local(e) => e.file_name(),
-            DirEntry::Remote(_, i) => encode(&i.name).into(),
+            DirEntry::Remote(_, i, _) => encode(&i.name).into(),
         }
     }
 
@@ -391,7 +491,10 @@ impl DirEntry {
         match self {
             DirEntry::Local(e) => e.path(),
             // Not `join`: the root of a computer ends with a separator already.
-            DirEntry::Remote(dir, i) => {
+            DirEntry::Remote(dir, i, _) if network::place(dir).is_some() => {
+                network::child(dir, &String::from_utf8_lossy(&i.name))
+            }
+            DirEntry::Remote(dir, i, _) => {
                 let dir = dir.to_string_lossy();
                 format!("{}{SEP}{}", dir.trim_end_matches(SEP), encode(&i.name)).into()
             }
@@ -402,7 +505,7 @@ impl DirEntry {
     pub fn metadata(&self) -> io::Result<Metadata> {
         match self {
             DirEntry::Local(e) => e.metadata().map(Metadata::Local),
-            DirEntry::Remote(_, i) => Ok(Metadata::Remote(i.stat)),
+            DirEntry::Remote(_, i, f) => Ok(f(i.stat)),
         }
     }
 
@@ -410,7 +513,7 @@ impl DirEntry {
     pub fn target(&self) -> Option<io::Result<Metadata>> {
         match self {
             DirEntry::Local(_) => None,
-            DirEntry::Remote(_, i) => {
+            DirEntry::Remote(_, i, _) => {
                 Some(i.target.map(Metadata::Remote).ok_or_else(|| io::ErrorKind::NotFound.into()))
             }
         }
@@ -419,7 +522,8 @@ impl DirEntry {
 
 pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
     match split(path.as_ref()) {
-        Some((name, p)) => ssh::create_dir(&name, &p).map_err(readable),
+        Some((Host::Computer(n), p)) => ssh::create_dir(&n, &p).map_err(readable),
+        Some((Host::Phone(n), p)) => phone::create_dir(&n, &p),
         None => std::fs::create_dir(path),
     }
 }
@@ -443,14 +547,16 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
 
 pub fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
     match split(path.as_ref()) {
-        Some((name, p)) => ssh::remove_dir(&name, &p).map_err(readable),
+        Some((Host::Computer(n), p)) => ssh::remove_dir(&n, &p).map_err(readable),
+        Some((Host::Phone(n), p)) => phone::remove(&n, &p),
         None => std::fs::remove_dir(path),
     }
 }
 
 pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
     match split(path.as_ref()) {
-        Some((name, p)) => ssh::remove_file(&name, &p).map_err(readable),
+        Some((Host::Computer(n), p)) => ssh::remove_file(&n, &p).map_err(readable),
+        Some((Host::Phone(n), p)) => phone::remove(&n, &p),
         None => std::fs::remove_file(path),
     }
 }
@@ -458,7 +564,10 @@ pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     match (split(from.as_ref()), split(to.as_ref())) {
         (None, None) => std::fs::rename(from, to),
-        (Some((a, from)), Some((b, to))) if a == b => ssh::rename(&a, &from, &to).map_err(readable),
+        (Some((a, from)), Some((b, to))) if a == b => match a {
+            Host::Computer(n) => ssh::rename(&n, &from, &to).map_err(readable),
+            Host::Phone(n) => phone::rename(&n, &from, &to),
+        },
         _ => Err(io::ErrorKind::CrossesDevices.into()),
     }
 }
@@ -466,16 +575,17 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
 /// Where a link leads. The text is that of the other side: relative or not.
 pub fn read_link(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     match split(path.as_ref()) {
-        Some((name, p)) => {
-            let to = ssh::read_link(&name, &p).map_err(readable)?;
-            Ok(if to.starts_with(b"/") { join(&name, &to) } else { encode(&to).into() })
+        Some((Host::Phone(_), _)) => Err(unsupported()),
+        Some((host, p)) => {
+            let to = ssh::read_link(host.place().1, &p).map_err(readable)?;
+            Ok(if to.starts_with(b"/") { join(&host, &to) } else { encode(&to).into() })
         }
         None => std::fs::read_link(path),
     }
 }
 
 pub fn symlink(target: &Path, link: &Path, is_dir: bool) -> io::Result<()> {
-    let Some((name, at)) = split(link) else {
+    let Some((host, at)) = split(link) else {
         if is_remote(target) {
             return Err(unsupported());
         }
@@ -492,16 +602,18 @@ pub fn symlink(target: &Path, link: &Path, is_dir: bool) -> io::Result<()> {
         }
     };
     let target = match split(target) {
-        Some((other, p)) if other == name => p,
+        _ if matches!(host, Host::Phone(_)) => return Err(unsupported()),
+        Some((other, p)) if other == host => p,
         None if target.is_relative() => decode(&target.to_string_lossy()),
         _ => return Err(unsupported()),
     };
-    ssh::symlink(&name, &target, &at).map_err(readable)
+    ssh::symlink(host.place().1, &target, &at).map_err(readable)
 }
 
 pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     match split(path.as_ref()) {
-        Some((name, p)) => ssh::real_path(&name, &p).map(|p| join(&name, &p)).map_err(readable),
+        Some((host @ Host::Phone(_), p)) => Ok(join(&host, &p)),
+        Some((host, p)) => ssh::real_path(host.place().1, &p).map(|p| join(&host, &p)).map_err(readable),
         None => path.as_ref().canonicalize(),
     }
 }
@@ -515,21 +627,24 @@ pub fn set_permissions(path: impl AsRef<Path>, p: Permissions) -> io::Result<()>
 
 /// The mode of a file of another computer.
 pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
-    let (name, p) = split(path).ok_or_else(unsupported)?;
+    let Some((Host::Computer(name), p)) = split(path) else { return Err(unsupported()) };
     ssh::set_stat(&name, &p, Some(mode & 0o7777), None).map_err(readable)
 }
 
 pub fn set_modified(path: &Path, time: SystemTime) -> io::Result<()> {
     match split(path) {
-        Some((name, p)) => ssh::set_stat(&name, &p, None, Some(time)).map_err(readable),
+        Some((Host::Computer(n), p)) => ssh::set_stat(&n, &p, None, Some(time)).map_err(readable),
+        Some((Host::Phone(_), _)) => Err(unsupported()),
         None => filetime::set_file_mtime(path, time.into()),
     }
 }
 
-/// Free and total bytes where the other computer has the directory.
+/// Free and total bytes where the other side has the directory.
 pub fn remote_space(path: &Path) -> Option<(u64, u64)> {
-    let (name, p) = split(path)?;
-    ssh::space(&name, &p).ok().flatten()
+    match split(path)? {
+        (Host::Computer(n), p) => ssh::space(&n, &p).ok().flatten(),
+        (Host::Phone(n), p) => phone::space(&n, &p).ok().flatten(),
+    }
 }
 
 // ---------------------------------------------------------------- Files
@@ -574,8 +689,10 @@ impl OpenOptions {
 
     pub fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
         let m = self.0;
-        if let Some((name, p)) = split(path.as_ref()) {
-            return ssh::File::open(&name, &p, m).map(File::Remote).map_err(readable);
+        match split(path.as_ref()) {
+            Some((Host::Computer(n), p)) => return ssh::File::open(&n, &p, m).map(File::Remote).map_err(readable),
+            Some((Host::Phone(n), p)) => return phone::File::open(&n, &p, m).map(File::Phone),
+            None => {}
         }
         let mut o = std::fs::OpenOptions::new();
         o.read(m.read).write(m.write).append(m.append).truncate(m.truncate);
@@ -587,6 +704,7 @@ impl OpenOptions {
 pub enum File {
     Local(std::fs::File),
     Remote(ssh::File),
+    Phone(phone::File),
 }
 
 impl File {
@@ -598,6 +716,16 @@ impl File {
         OpenOptions::new().write(true).create(true).truncate(true).open(path)
     }
 
+    /// The new file will be a copy of the other one: a phone wants to know the size
+    /// and the time before the contents.
+    pub fn expect(&mut self, from: &File) -> io::Result<()> {
+        if let File::Phone(f) = self {
+            let m = from.metadata()?;
+            f.expect(m.len(), m.modified().ok());
+        }
+        Ok(())
+    }
+
     pub fn options() -> OpenOptions {
         OpenOptions::new()
     }
@@ -606,6 +734,7 @@ impl File {
         match self {
             File::Local(f) => f.metadata().map(Metadata::Local),
             File::Remote(f) => f.stat().map(Metadata::Remote).map_err(readable),
+            File::Phone(f) => f.stat().map(Metadata::Plain),
         }
     }
 
@@ -613,6 +742,7 @@ impl File {
         match self {
             File::Local(f) => f.set_len(size),
             File::Remote(f) => f.set_len(size).map_err(readable),
+            File::Phone(_) => Err(unsupported()),
         }
     }
 
@@ -620,6 +750,7 @@ impl File {
         match self {
             File::Local(f) => f.set_modified(time),
             File::Remote(f) => f.set_stat(None, Some(time)).map_err(readable),
+            File::Phone(_) => Err(unsupported()),
         }
     }
 
@@ -628,6 +759,7 @@ impl File {
         match self {
             File::Local(f) => f.sync_all(),
             File::Remote(f) => f.flush().map_err(readable),
+            File::Phone(f) => f.flush(),
         }
     }
 }
@@ -637,6 +769,7 @@ impl Read for File {
         match self {
             File::Local(f) => f.read(buf),
             File::Remote(f) => f.read(buf).map_err(readable),
+            File::Phone(f) => f.read(buf),
         }
     }
 }
@@ -646,6 +779,7 @@ impl Write for File {
         match self {
             File::Local(f) => f.write(buf),
             File::Remote(f) => f.write(buf).map_err(readable),
+            File::Phone(f) => f.write(buf),
         }
     }
 
@@ -653,6 +787,7 @@ impl Write for File {
         match self {
             File::Local(f) => f.flush(),
             File::Remote(f) => f.flush().map_err(readable),
+            File::Phone(f) => f.flush(),
         }
     }
 }
@@ -662,6 +797,7 @@ impl Seek for File {
         match self {
             File::Local(f) => f.seek(to),
             File::Remote(f) => f.seek(to).map_err(readable),
+            File::Phone(f) => f.seek(to),
         }
     }
 }
@@ -686,33 +822,50 @@ pub fn write(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn nas(path: &[u8]) -> PathBuf {
+        join(&Host::Computer("nas".into()), path)
+    }
+
     #[test]
     fn remote_paths() {
         let home = typed("ssh://nas/home/me/").unwrap();
-        assert_eq!(home, join("nas", b"/home/me"));
-        assert_eq!(split(&home), Some(("nas".into(), b"/home/me".to_vec())));
+        assert_eq!(home, nas(b"/home/me"));
+        assert_eq!(split(&home), Some((Host::Computer("nas".into()), b"/home/me".to_vec())));
         assert_eq!(show(&home), "ssh://nas/home/me");
         assert_eq!(computer(&home).as_deref(), Some("nas"));
-        assert_eq!(parent(&home), Some(&*join("nas", b"/home")));
+        assert_eq!(parent(&home), Some(&*nas(b"/home")));
         assert_eq!(home.file_name(), Some(OsStr::new("me")));
         let root = root_of("nas");
         assert_eq!((parent(&root), show(&root)), (None, "ssh://nas/".into()));
-        assert_eq!(split(&root.join("a")), Some(("nas".into(), b"/a".to_vec())));
+        assert_eq!(split(&root.join("a")), Some((Host::Computer("nas".into()), b"/a".to_vec())));
         assert_eq!(typed("ssh://nas").unwrap(), root);
         assert_eq!(parent(parent(&home).unwrap()), Some(&*root));
         let all: Vec<String> = ancestors(&home).map(show).collect();
         assert_eq!(all, ["ssh://nas/home/me", "ssh://nas/home", "ssh://nas/"]);
-        assert_eq!(typed_in(&home, "x/y").unwrap(), join("nas", b"/home/me/x/y"));
-        assert_eq!(typed_in(&home, "/etc").unwrap(), join("nas", b"/etc"));
+        assert_eq!(typed_in(&home, "x/y").unwrap(), nas(b"/home/me/x/y"));
+        assert_eq!(typed_in(&home, "/etc").unwrap(), nas(b"/etc"));
         assert!(typed("ssh://").is_none() && typed("C:\\x").is_none());
         assert!(!is_remote(Path::new("/home")) && split(Path::new(r"\\server\share\x")).is_none());
     }
 
     #[test]
+    fn phones() {
+        let dir = typed("phone://my phone 5/Internal/DCIM").unwrap();
+        assert_eq!(split(&dir), Some((Host::Phone("my phone 5".into()), b"/Internal/DCIM".to_vec())));
+        assert_eq!((show(&dir), computer(&dir)), ("phone://my phone 5/Internal/DCIM".into(), None));
+        let root = phone_root("my phone 5");
+        assert_eq!((parent(&root), label(&root), label(&dir)), (None, "my phone 5".into(), "DCIM".into()));
+        // The storage cannot be deleted, a folder in it can.
+        assert!(is_remote(&dir) && !is_fixed(&dir) && is_fixed(parent(&dir).unwrap()) && is_fixed(&root));
+        assert_ne!(host(&root), host(&root_of("my phone 5")));
+        assert!(!is_fixed(&nas(b"/")) && !is_fixed(Path::new("/home")));
+    }
+
+    #[test]
     fn strange_names() {
-        let dir = join("nas", b"/d");
+        let dir = nas(b"/d");
         for name in [&b"a:b"[..], b"C:evil", br"back\slash", b"\xff\xfe.txt", "имя".as_bytes(), b"..x"] {
-            let path = join("nas", &[b"/d/", name].concat());
+            let path = nas(&[b"/d/", name].concat());
             assert_eq!(split(&path).unwrap().1, [b"/d/", name].concat());
             // Every name is one part of the path and stays in the directory.
             assert_eq!((path.parent(), path.strip_prefix(&dir).unwrap().iter().count()), (Some(&*dir), 1));

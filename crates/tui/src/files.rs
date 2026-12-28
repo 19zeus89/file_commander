@@ -359,6 +359,7 @@ impl App {
                 });
                 format!("{:<6} {:<20} {state}", d.label, d.volume)
             }
+            _ if d.kind == DriveKind::Network => d.label.clone(),
             0 => format!("{:<6} {}", d.label, fs::show(&d.path)),
             t => format!(
                 "{:<6} {:<20} {} / {}",
@@ -371,8 +372,8 @@ impl App {
         self.pick(&tr("Drives"), list, label, move |app, d| {
             app.active = side;
             // Return to the last directory used on the drive.
-            let here = app.work_dir().starts_with(&d.path);
-            let last = app.cfg.dir_history.iter().find(|p| p.starts_with(&d.path)).cloned();
+            let here = d.has(&app.work_dir());
+            let last = app.cfg.dir_history.iter().find(|p| d.has(p) && d.kind != DriveKind::Network).cloned();
             if d.kind == DriveKind::Remote {
                 let to = if here { Some(app.tab(side).location.clone()) } else { last.map(Location::Local) };
                 return app.visit(side, d.label, to, Default::default());
@@ -382,7 +383,7 @@ impl App {
         });
         // The current drive is chosen from the beginning.
         let here = self.tab(side).location.work_dir();
-        let at = self.drives.iter().position(|d| here.starts_with(&d.path));
+        let at = self.drives.iter().position(|d| d.has(&here));
         let Some(d) = self.dialogs.back_mut() else { return };
         d.letters = true;
         if let (Some(at), Some((_, crate::dialog::Control::List { at: a, .. }))) =

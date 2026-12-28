@@ -67,6 +67,13 @@ mod imp {
         }
     }
 
+    /// The window for the dialogs of the system, 0 if there is none.
+    pub fn handle(window: &slint::Window) -> isize {
+        let handle = window.window_handle();
+        let raw = handle.window_handle().map(|h| h.as_raw());
+        if let Ok(RawWindowHandle::Win32(h)) = raw { h.hwnd.get() } else { 0 }
+    }
+
     /// `None` when the window does not exist yet, false when it has to draw its
     /// own background.
     pub fn style_window(window: &slint::Window, dark: bool) -> Option<bool> {
@@ -109,6 +116,10 @@ mod imp {
 
     pub fn mono_font() -> &'static str {
         if cfg!(target_os = "macos") { "Menlo" } else { "DejaVu Sans Mono" }
+    }
+
+    pub fn handle(_: &slint::Window) -> isize {
+        0
     }
 
     pub fn style_window(_: &slint::Window, _: bool) -> Option<bool> {

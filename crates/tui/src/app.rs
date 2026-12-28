@@ -15,7 +15,7 @@ use commander_core::sort::SortKey;
 use commander_core::view::FileView;
 use commander_core::watch::Watcher;
 use commander_core::ssh::{self, Given, Problem};
-use commander_core::{archive, fs, fsutil, i18n, tr, vfs, Entry, Location};
+use commander_core::{archive, fs, fsutil, i18n, network, tr, vfs, Entry, Location};
 use crossterm::event::{Event, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use std::collections::VecDeque;
 use std::io::{self, Write};
@@ -62,6 +62,7 @@ pub struct App {
     pub column: [usize; 2],
     pub layout: Layout,
     pub sender: Sender<Task>,
+    logins: network::Logins,
     tasks: Receiver<Task>,
     watcher: Watcher,
     presses: keys::Presses,
@@ -127,6 +128,7 @@ impl App {
             column: [20; 2],
             layout: Layout::default(),
             sender,
+            logins: Default::default(),
             tasks,
             watcher,
             presses: Default::default(),
@@ -145,6 +147,8 @@ impl App {
         app.refresh(0);
         app.refresh(1);
         app.load_drives();
+        let tx = app.sender.clone();
+        commander_core::watch::drives(move || drop(tx.send(Box::new(|app: &mut App| app.load_drives()))));
         app
     }
 
@@ -662,6 +666,7 @@ impl App {
         let moved = !tab.is_loaded() || tab.location != target;
         match tab.finish(loaded, &self.cfg.settings) {
             Ok(_) => {
+                self.logins.done();
                 if i == self.panels[side].active {
                     self.free[side] = free;
                     if let Some(dir) = target.local().filter(|_| moved) {
@@ -697,6 +702,18 @@ impl App {
                 true => self.error(format!("{name}\n{}", fs::explain(&problem))),
                 false => self.not_connected(side, name, Some(target), Given::default(), problem),
             };
+        }
+        if !(same && self.tab(side).is_loaded()) && self.logins.wanted(&dir, &e) {
+            let tx = self.sender.clone();
+            std::thread::spawn(move || {
+                let res = network::login(&dir, 0);
+                let _ = tx.send(Box::new(move |app: &mut App| match res {
+                    Ok(true) => app.go(side, target, None),
+                    Ok(false) => app.logins.done(),
+                    Err(e) => app.io_error(&dir, &e),
+                }));
+            });
+            return;
         }
         if fs::is_remote(&dir) {
             // Nobody has looked whether it exists; it may be a file.
@@ -880,9 +897,16 @@ impl App {
     pub fn load_drives(&self) {
         let tx = self.sender.clone();
         std::thread::spawn(move || {
-            let mut list = commander_core::drives::list();
+            let list = commander_core::drives::list();
             let _ = tx.send(Box::new(move |app: &mut App| {
-                list.extend(app.cfg.servers.iter().map(commander_core::drives::remote));
+                let list = commander_core::drives::with_computers(list, &app.cfg.servers);
+                for side in 0..2 {
+                    let dir = app.tab(side).location.work_dir();
+                    if app.drives.iter().any(|d| d.has(&dir) && d.is_gone(&list)) {
+                        let home = vfs::resolve_input(Path::new("."), "~");
+                        app.go(side, Location::Local(home), None);
+                    }
+                }
                 app.drives = list;
             }));
         });
@@ -1110,7 +1134,7 @@ impl App {
         let e = t.current().filter(|e| !e.is_dir() && !t.location.is_archive())?;
         let (name, path) = (e.name.clone(), e.path.clone());
         if fs::is_remote(&path) {
-            return Some((name, vec![tr("The file is on another computer; F3 downloads it")]));
+            return Some((name, vec![tr("The file is not on this computer; F3 downloads it")]));
         }
         if self.quick_file.as_ref().is_none_or(|f| f.0 != path) {
             self.quick_file = Some((path.clone(), FileView::open(&path).ok()?));

@@ -115,8 +115,7 @@ impl App {
         ssh::set_servers(&servers);
         {
             let mut all = self.drives.borrow_mut();
-            all.retain(|d| d.kind != DriveKind::Remote);
-            all.extend(servers.iter().map(drives::remote));
+            *all = drives::with_computers(std::mem::take(&mut *all), &servers);
         }
         for side in 0..2 {
             self.sync_drives(side);
@@ -484,7 +483,7 @@ impl App {
             return Ok(copy);
         }
         if e.size > QUICK_LIMIT {
-            return Err(tr("The file is large and on another computer; F3 downloads it"));
+            return Err(tr("The file is large and not on this computer; F3 downloads it"));
         }
         let stop = Arc::new(AtomicBool::new(false));
         *self.quick_stop.borrow_mut() = stop.clone();

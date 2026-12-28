@@ -172,6 +172,9 @@ pub fn raw_attrs(meta: &Metadata) -> u32 {
         Metadata::Local(m) => m.file_attributes(),
         #[cfg(unix)]
         Metadata::Local(m) => m.mode(),
+        // What it can tell is the same on every system.
+        Metadata::Plain(_) if cfg!(windows) => if meta.is_dir() { 0x10 } else { 0 },
+        Metadata::Plain(_) => if meta.is_dir() { 0o040000 } else { 0o100000 },
         Metadata::Remote(_) => {
             let ty = meta.file_type();
             let kind = if ty.is_dir() { 0o040000 } else if ty.is_symlink() { 0o120000 } else { 0o100000 };

@@ -1537,8 +1537,8 @@ msgstr "Выберите диск, чтобы подключиться снов�
 msgid "Connect a computer over SSH"
 msgstr "Подключить компьютер по SSH"
 
-msgid "The system cannot show a folder of another computer"
-msgstr "Система не может показать папку другого компьютера"
+msgid "The system cannot show this folder"
+msgstr "Система не может показать эту папку"
 
 msgid "It was wrong, try again"
 msgstr "Не подошёл, попробуйте ещё раз"
@@ -1618,14 +1618,41 @@ msgstr "Изменить…"
 msgid "Remove the drive…"
 msgstr "Убрать диск…"
 
-msgid "The file is large and on another computer; F3 downloads it"
-msgstr "Файл большой и лежит на другом компьютере; F3 скачает его"
+msgid "The file is large and not on this computer; F3 downloads it"
+msgstr "Файл большой и лежит не на этом компьютере; F3 скачает его"
 
-msgid "The file is on another computer; F3 downloads it"
-msgstr "Файл лежит на другом компьютере; F3 скачает его"
+msgid "The file is not on this computer; F3 downloads it"
+msgstr "Файл лежит не на этом компьютере; F3 скачает его"
 
 msgid "Downloading…"
 msgstr "Скачивание…"
 
 msgid "Saving…"
 msgstr "Сохранение…"
+
+msgid "Network"
+msgstr "Сеть"
+
+msgid "The drive has been disconnected"
+msgstr "диск отключён"
+
+msgid "Windows shows no other computers here. The address can be typed in the path: \\\\computer"
+msgstr "Windows не показывает здесь другие компьютеры. Адрес можно ввести в строке пути: \\\\компьютер"
+
+msgid "A computer, a shared folder or the storage of a device cannot be deleted or moved"
+msgstr "Компьютер, общую папку или хранилище устройства нельзя удалить или переместить"
+
+msgid "The device cannot do this"
+msgstr "Устройство этого не умеет"
+
+msgid "The device is not connected"
+msgstr "Устройство не подключено"
+
+msgid "The device is busy with another file"
+msgstr "Устройство занято другим файлом"
+
+msgid "The device shows no files. Unlock it and allow the transfer of files on it"
+msgstr "Устройство не показывает файлы. Разблокируйте его и разрешите на нём передачу файлов"
+
+msgid "The file has changed while it was copied"
+msgstr "Файл изменился во время копирования"

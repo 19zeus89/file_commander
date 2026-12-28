@@ -206,6 +206,27 @@ fn deletes_links_not_targets() {
     assert!(!d.has("keep"));
 }
 
+/// Deleting a shared folder or the storage of a phone would delete all that is in it.
+#[test]
+fn places_stay() {
+    let d = Dir::new();
+    let mut places = vec![commander_core::fs::typed("phone://nobody/Storage").unwrap()];
+    if cfg!(windows) {
+        places.extend([r"\\no-such.invalid", r"\\no-such.invalid\share", r"\\no-such.invalid\share\"].map(PathBuf::from));
+    }
+    for place in places {
+        for mode in [DeleteMode::Trash, DeleteMode::Permanent, DeleteMode::Wipe] {
+            // The other one is not touched either.
+            let file = d.put("a", "x");
+            let p = Op::spawn(Job::Delete { paths: vec![file, place.clone()], mode }).wait();
+            assert!(p.errors.len() == 1 && p.errors[0].contains("cannot be deleted"), "{p:?}");
+            assert_eq!(d.get("a"), "x");
+        }
+        let p = Op::spawn(copy(&[place], &d.p(""), Exists::Ask, true)).wait();
+        assert!(p.errors.len() == 1 && p.errors[0].contains("cannot be deleted"), "{p:?}");
+    }
+}
+
 fn tree(d: &Dir) -> Vec<PathBuf> {
     d.put("s/dir/имя.txt", "text");
     d.put("s/dir/sub/b.bin", &"0123456789".repeat(100_000));

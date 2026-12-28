@@ -21,7 +21,8 @@ export struct FileRow {
 export struct FileIcon { image: image, side: length }
 export struct TabInfo { title: string, locked: bool }
 /// `computer` is 0 for a drive of this computer; for another one it tells about
-/// the connection: 1 none, 2 is being made, 3 works, 4 lost.
+/// the connection: 1 none, 2 is being made, 3 works, 4 lost. 5 is a phone, 6 the
+/// network.
 export struct DriveInfo { label: string, tip: string, removable: bool, active: bool, computer: int }
 export struct BriefColumn { first: int, rows: [FileRow] }
 
@@ -283,6 +284,16 @@ export component FilePanel inherits Rectangle {
     changed cursor => { reveal(); }
     changed generation => { reveal(); }
 
+    // Tells how wide the names of the drives are.
+    Rectangle {
+        width: 0px;
+        height: 0px;
+        visible: false;
+        drive-names := HorizontalLayout {
+            for d in root.drives: Text { text: d.label; font-size: 12px; }
+        }
+    }
+
     VerticalLayout {
         // Tabs, only if the user has opened any.
         if root.tabs.length > 0: HorizontalLayout {
@@ -427,7 +438,10 @@ export component FilePanel inherits Rectangle {
                 }
 
                 // Drives
-                if root.show-drives: HorizontalLayout {
+                if root.show-drives: drive-row := HorizontalLayout {
+                    // A narrow panel has room only for the letters of the usual
+                    // drives; long names become shorter.
+                    property <bool> tight: self.width < drive-names.preferred-width + root.drives.length * 37px + 42px;
                     height: 28px;
                     padding-left: 6px;
                     padding-right: 10px;
@@ -438,14 +452,15 @@ export component FilePanel inherits Rectangle {
                         border-radius: 4px;
                         background: d.active ? Theme.selected : drive-touch.has-hover ? Theme.hover : transparent;
                         HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            spacing: 5px;
-                            VerticalLayout {
+                            padding-left: drive-row.tight ? 5px : 8px;
+                            padding-right: self.padding-left;
+                            spacing: drive-row.tight ? 3px : 5px;
+                            if !drive-row.tight || d.removable || d.computer > 0: VerticalLayout {
                                 alignment: center;
                                 Icon {
                                     size: d.computer == 4 ? 16px : 14px;
-                                    source: d.computer == 4 ? Icons.computerlost : d.computer > 0 ? Icons.computer
+                                    source: d.computer == 4 ? Icons.computerlost : d.computer == 5 ? Icons.phone
+                                        : d.computer == 6 ? Icons.network : d.computer > 0 ? Icons.computer
                                         : d.removable ? Icons.usb : Icons.drive;
                                     tint: d.computer == 4 ? Theme.danger : d.computer == 3 ? Theme.success
                                         : d.active ? Theme.text : Theme.text-secondary;
@@ -456,6 +471,8 @@ export component FilePanel inherits Rectangle {
                             Text {
                                 text: d.label;
                                 font-size: 12px;
+                                // Only a text that may be shortened has a small minimum.
+                                overflow: d.label.character-count > 4 ? elide : clip;
                                 vertical-alignment: center;
                                 color: d.active ? Theme.text : Theme.text-secondary;
                             }
@@ -479,15 +496,7 @@ export component FilePanel inherits Rectangle {
                         tip: @tr("Connect a computer over SSH");
                         clicked => { Panels.command(root.side, "ConnectComputer"); }
                     }
-                    Text {
-                        horizontal-stretch: 1;
-                        text: root.state.free;
-                        font-size: 12px;
-                        color: Theme.text-tertiary;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
+                    Rectangle { horizontal-stretch: 1; }
                 }
 
                 // Column headers; above the brief view they only sort.
@@ -853,12 +862,20 @@ export component FilePanel inherits Rectangle {
                     height: 26px;
                     padding-left: 12px;
                     padding-right: 12px;
+                    spacing: 12px;
                     Text {
+                        horizontal-stretch: 1;
                         text: root.state.status;
                         font-size: 12px;
                         color: Theme.text-secondary;
                         vertical-alignment: center;
                         overflow: elide;
+                    }
+                    Text {
+                        text: root.state.free;
+                        font-size: 12px;
+                        color: Theme.text-tertiary;
+                        vertical-alignment: center;
                     }
                 }
             }

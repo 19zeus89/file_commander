@@ -74,6 +74,7 @@ pub fn start(app: &Rc<App>) {
             for side in 0..2 {
                 let dir = app.location(side).work_dir();
                 let inside = fs::is_remote(&dir)
+                    || commander_core::network::place(&dir).is_some()
                     || dir.canonicalize().is_ok_and(|d| d.starts_with(&root));
                 if !inside {
                     println!("STOPPED before \"{line}\": {} is not for checks", dir.display());

@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use sysinfo::{DiskKind, DiskRefreshKind, Disks};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8,6 +9,10 @@ pub enum DriveKind {
     Home,
     /// Another computer, see [`crate::fs`].
     Remote,
+    /// A phone or a camera, see [`crate::phone`].
+    Phone,
+    /// All computers of the network, see [`crate::network`].
+    Network,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -19,6 +24,39 @@ pub struct Drive {
     pub total: u64,
     pub free: u64,
     pub kind: DriveKind,
+}
+
+impl Drive {
+    fn place(path: PathBuf, label: String, kind: DriveKind) -> Drive {
+        Drive { path, label, volume: String::new(), total: 0, free: 0, kind }
+    }
+
+    /// Whether the path is on this drive.
+    pub fn has(&self, path: &Path) -> bool {
+        match self.kind {
+            DriveKind::Network => crate::network::contains(path),
+            _ => path.starts_with(&self.path),
+        }
+    }
+
+    /// It has been pulled out.
+    pub fn is_gone(&self, now: &[Drive]) -> bool {
+        let there = || now.iter().any(|d| d.path == self.path);
+        match self.kind {
+            DriveKind::Phone => !there(),
+            DriveKind::Home | DriveKind::Remote | DriveKind::Network => false,
+            // A disk may be connected over USB, too.
+            _ => !there() && std::fs::metadata(&self.path).is_err(),
+        }
+    }
+}
+
+/// Puts the computers of the settings after the drives of this one.
+pub fn with_computers(mut list: Vec<Drive>, servers: &[commander_ssh::Server]) -> Vec<Drive> {
+    list.retain(|d| d.kind != DriveKind::Remote);
+    let at = list.iter().position(|d| d.kind == DriveKind::Network).unwrap_or(list.len());
+    list.splice(at..at, servers.iter().map(remote));
+    list
 }
 
 /// The drive of another computer. Does not connect to it.
@@ -36,6 +74,74 @@ pub fn remote(s: &commander_ssh::Server) -> Drive {
 /// May take a while when a network drive does not respond, so call it in the
 /// background.
 pub fn list() -> Vec<Drive> {
+    let mut out = disks();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    let phone = |name: String| Drive::place(crate::fs::phone_root(&name), name, DriveKind::Phone);
+    out.extend(crate::phone::list().into_iter().map(phone));
+    if cfg!(windows) {
+        out.push(Drive::place(crate::network::ROOT.into(), crate::tr("Network"), DriveKind::Network));
+    }
+    if !cfg!(windows) {
+        if let Some(home) = dirs::home_dir() {
+            out.insert(0, Drive::place(home, "~".into(), DriveKind::Home));
+        }
+    }
+    out
+}
+
+/// All letters, also those of network drives and of `subst`. A reader without a
+/// card or a disc is left out; Windows tells when there is one.
+#[cfg(windows)]
+fn disks() -> Vec<Drive> {
+    use windows_sys::Win32::NetworkManagement::WNet::WNetGetConnectionW;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    use windows_sys::Win32::System::Diagnostics::Debug::{SetThreadErrorMode, SEM_FAILCRITICALERRORS};
+    const REMOVABLE: u32 = 2;
+    const REMOTE: u32 = 4;
+    const CD: u32 = 5;
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+    let text = |b: &[u16]| String::from_utf16_lossy(b.split(|c| *c == 0).next().unwrap_or_default());
+    let mut old = 0;
+    // No window that asks for a disc.
+    unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut old) };
+    let letters = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for letter in ('A'..='Z').enumerate().filter(|(i, _)| letters >> i & 1 == 1).map(|(_, c)| c) {
+        let label = format!("{letter}:");
+        let root = format!("{label}\\");
+        let path = wide(&root);
+        let ty = unsafe { GetDriveTypeW(path.as_ptr()) };
+        let kind = if matches!(ty, REMOVABLE | CD) { DriveKind::Removable } else { DriveKind::Fixed };
+        let mut drive = Drive::place(root.into(), label, kind);
+        let mut name = [0u16; 512];
+        if ty == REMOTE {
+            // The other computer may be off, so it is not asked.
+            let mut len = name.len() as u32;
+            let code = unsafe { WNetGetConnectionW(wide(&drive.label).as_ptr(), name.as_mut_ptr(), &mut len) };
+            if code == 0 {
+                drive.volume = text(&name);
+            }
+            out.push(drive);
+            continue;
+        }
+        let none = std::ptr::null_mut();
+        let ready = unsafe {
+            GetVolumeInformationW(path.as_ptr(), name.as_mut_ptr(), name.len() as u32, none, none, none, none as _, 0)
+        } != 0;
+        if ready {
+            drive.volume = text(&name);
+            unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut drive.free, &mut drive.total, std::ptr::null_mut()) };
+        } else if kind == DriveKind::Removable {
+            continue;
+        }
+        out.push(drive);
+    }
+    unsafe { SetThreadErrorMode(old, std::ptr::null_mut()) };
+    out
+}
+
+#[cfg(not(windows))]
+fn disks() -> Vec<Drive> {
     let disks =
         Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing().with_storage());
     let mut out: Vec<Drive> = Vec::new();
@@ -44,13 +150,9 @@ pub fn list() -> Vec<Drive> {
         if out.iter().any(|x| x.path == path) || is_service(&path) {
             continue;
         }
-        let label = if cfg!(windows) {
-            path.display().to_string().trim_end_matches('\\').to_string()
-        } else {
-            match path.file_name() {
-                Some(n) => n.to_string_lossy().into_owned(),
-                None => "/".into(),
-            }
+        let label = match path.file_name() {
+            Some(n) => n.to_string_lossy().into_owned(),
+            None => "/".into(),
         };
         out.push(Drive {
             path,
@@ -65,29 +167,34 @@ pub fn list() -> Vec<Drive> {
             },
         });
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    if !cfg!(windows) {
-        if let Some(home) = dirs::home_dir() {
-            out.insert(
-                0,
-                Drive {
-                    path: home,
-                    label: "~".into(),
-                    volume: String::new(),
-                    total: 0,
-                    free: 0,
-                    kind: DriveKind::Home,
-                },
-            );
-        }
-    }
     out
 }
 
 /// Mounts that nobody browses.
-fn is_service(p: &std::path::Path) -> bool {
-    !cfg!(windows)
-        && ["/boot", "/snap", "/var/snap", "/System/Volumes", "/run", "/dev"]
-            .iter()
-            .any(|s| p.starts_with(s) && !p.starts_with("/run/media"))
+#[cfg(not(windows))]
+fn is_service(p: &Path) -> bool {
+    ["/boot", "/snap", "/var/snap", "/System/Volumes", "/run", "/dev"]
+        .iter()
+        .any(|s| p.starts_with(s) && !p.starts_with("/run/media"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_and_places() {
+        let usb = Drive::place("X:\\".into(), "X:".into(), DriveKind::Removable);
+        let phone = Drive::place(crate::fs::phone_root("phone"), "phone".into(), DriveKind::Phone);
+        let net = Drive::place(r"\\".into(), "Network".into(), DriveKind::Network);
+        let nas = commander_ssh::Server { name: "nas".into(), ..Default::default() };
+        let list = with_computers(vec![usb, phone, net], &[nas.clone()]);
+        let list = with_computers(list, &[nas]);
+        let labels: Vec<&str> = list.iter().map(|d| &*d.label).collect();
+        assert_eq!(labels, ["X:", "phone", "nas", "Network"]);
+        let dir = crate::fs::typed("phone://phone/Internal/DCIM").unwrap();
+        assert!(list[1].has(&dir) && !list[3].has(&dir) && !list[2].has(&dir));
+        assert_eq!(list[3].has(Path::new(r"\\nas\music")), cfg!(windows));
+        assert!(!list[1].is_gone(&list) && list[1].is_gone(&list[2..]) && !list[3].is_gone(&[]));
+    }
 }

@@ -14,7 +14,7 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
             fs::symlink_metadata(p).ok().map(|_| (dir, p.file_name().map(|n| n.to_owned())))
         };
         // Files of different computers are never the same.
-        return fs::computer(a) == fs::computer(b) && (a == b && fs::symlink_metadata(a).is_ok() || place(a).is_some_and(|x| Some(x) == place(b)));
+        return fs::host(a) == fs::host(b) && (a == b && fs::symlink_metadata(a).is_ok() || place(a).is_some_and(|x| Some(x) == place(b)));
     }
     #[cfg(unix)]
     {
@@ -49,7 +49,7 @@ fn real_path(p: &Path) -> Option<PathBuf> {
 
 /// `path` (which may not exist yet) is `dir` itself or lies inside it.
 pub fn is_inside(path: &Path, dir: &Path) -> bool {
-    if fs::computer(path) != fs::computer(dir) {
+    if fs::host(path) != fs::host(dir) {
         return false;
     }
     let Ok(dir) = fs::canonicalize(dir) else { return false };

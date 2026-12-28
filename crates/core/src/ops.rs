@@ -6,6 +6,7 @@ use crate::format::{date_seconds, grouped};
 use crate::{checksum, fsutil, tr};
 use std::collections::VecDeque;
 use crate::fs::{self, File};
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -827,7 +828,9 @@ fn copy_all(
     let mut todo = Vec::new();
     for src in sources {
         ctx.check()?;
-        let name = src.file_name().unwrap_or_default();
+        // A share of the network has no name for Windows.
+        let label = OsString::from(fs::label(&src));
+        let name = src.file_name().unwrap_or(&label);
         let to = match rename {
             Some(mask) => {
                 fs::child(dest, &crate::mask::apply_rename_mask(&fs::show_name(name), mask))
@@ -871,6 +874,9 @@ fn copy_all(
 /// Operations that would destroy the source.
 fn refuse(src: &Path, to: &Path, moving: bool) -> Option<io::Error> {
     let bad = |m: &str| Some(io::Error::new(io::ErrorKind::InvalidInput, tr(m)));
+    if moving && fs::is_fixed(src) {
+        return Some(fixed());
+    }
     if fsutil::same_file(src, to) {
         // Moving onto itself is allowed only to change the case of the name.
         let renames = moving && src.file_name() != to.file_name() && src.parent() == to.parent();
@@ -889,7 +895,7 @@ fn copy_item(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool) -> Result<bool,
         return Ok(false);
     };
     if meta.file_type().is_symlink() {
-        if fs::computer(src) == fs::computer(to) {
+        if fs::host(src) == fs::host(to) {
             return copy_link(ctx, src, to, moving);
         }
         // It would lead nowhere on another computer.
@@ -1032,8 +1038,17 @@ fn append_file(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<(), PumpError> {
     res
 }
 
+fn fixed() -> io::Error {
+    let text = "A computer, a shared folder or the storage of a device cannot be deleted or moved";
+    io::Error::new(io::ErrorKind::Unsupported, tr(text))
+}
+
 fn delete_all(ctx: &mut Ctx, paths: &[PathBuf], mode: DeleteMode) -> Result<(), Cancelled> {
     // Other computers have no recycle bin; the question has told that.
+    if let Some(p) = paths.iter().find(|p| fs::is_fixed(p)) {
+        ctx.fail(p, &fixed());
+        return Ok(());
+    }
     if mode == DeleteMode::Trash && !paths.iter().any(|p| fs::is_remote(p)) {
         ctx.set_totals(paths.len() as u64, 0);
         for p in paths {
@@ -1315,6 +1330,7 @@ fn change_attrs(ctx: &mut Ctx, path: &Path, change: &AttrChange) -> Result<(), C
 pub(crate) fn copy_streams(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<(), PumpError> {
     let mut from = File::open(src).map_err(PumpError::Io)?;
     let mut out = File::create(to).map_err(PumpError::Io)?;
+    out.expect(&from).map_err(PumpError::Io)?;
     ctx.pump(&mut from, &mut out)?;
     // The errors of the last parts come only now.
     out.flush().map_err(PumpError::Io)

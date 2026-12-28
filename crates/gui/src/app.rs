@@ -9,7 +9,7 @@ use commander_core::drives::{Drive, DriveKind};
 use commander_core::ops::{Answer, Job, Op, Phase, Progress};
 use commander_core::panel::{Load, Loaded, Panel, Tab};
 use commander_core::watch::Watcher;
-use commander_core::{archive, format, fs, fsutil, ssh, tr, vfs, Entry, Location};
+use commander_core::{archive, format, fs, fsutil, network, ssh, tr, vfs, Entry, Location};
 use commander_ui::{
     DriveInfo, FieldKind, FileRow, MainWindow, OpInfo, PanelState, Panels, TabInfo, View, SystemMenu,
 };
@@ -65,6 +65,7 @@ pub struct App {
     cards: Rc<VecModel<OpInfo>>,
     timer: Timer,
     toast_timer: Timer,
+    logins: RefCell<network::Logins>,
     slow_timer: Timer,
     show_loading: Cell<bool>,
     watcher: RefCell<Watcher>,
@@ -252,6 +253,7 @@ impl App {
             cards: Rc::new(VecModel::default()),
             timer: Timer::default(),
             toast_timer: Timer::default(),
+            logins: RefCell::default(),
             slow_timer: Timer::default(),
             show_loading: Default::default(),
             statuses: Default::default(),
@@ -552,7 +554,7 @@ impl App {
         let drives = self.drives.borrow();
         let best = drives
             .iter()
-            .filter(|d| d.kind != DriveKind::Home && path.starts_with(&d.path))
+            .filter(|d| d.kind != DriveKind::Home && d.has(path))
             .max_by_key(|d| d.path.as_os_str().len());
         best.cloned()
     }
@@ -570,6 +572,8 @@ impl App {
                 active: here.as_ref() == Some(&d.path),
                 computer: match d.kind {
                     DriveKind::Remote => crate::computers::status_number(&d.label),
+                    DriveKind::Phone => 5,
+                    DriveKind::Network => 6,
                     _ => 0,
                 },
             })
@@ -583,13 +587,20 @@ impl App {
         std::thread::spawn(|| {
             let list = commander_core::drives::list();
             post(move |app| {
-                let mut list = list;
-                list.extend(app.cfg.borrow().servers.iter().map(commander_core::drives::remote));
-                if *app.drives.borrow() != list {
-                    *app.drives.borrow_mut() = list;
-                    for side in 0..2 {
-                        app.sync_drives(side);
-                        app.sync_state(side);
+                let list = commander_core::drives::with_computers(list, &app.cfg.borrow().servers);
+                if *app.drives.borrow() == list {
+                    return;
+                }
+                let gone = |side| app.drive_of(&app.location(side).work_dir()).filter(|d| d.is_gone(&list));
+                let gone = [gone(0), gone(1)];
+                *app.drives.borrow_mut() = list;
+                for (side, gone) in gone.into_iter().enumerate() {
+                    app.sync_drives(side);
+                    app.sync_state(side);
+                    if let Some(d) = gone {
+                        app.toast(format!("{}: {}", d.label, tr("The drive has been disconnected")));
+                        let home = vfs::resolve_input(Path::new("."), "~");
+                        app.go(side, Location::Local(home), None);
                     }
                 }
             });
@@ -659,12 +670,18 @@ impl App {
         }
         match result {
             Ok(_) => {
+                self.logins.borrow_mut().done();
                 if active {
                     self.free.borrow_mut()[side] = free;
                     if let Some(dir) = target.local().filter(|_| moved) {
                         self.cfg.borrow_mut().remember_dir(dir);
                     }
                     self.bump();
+                    // Windows shows the others only in a private network.
+                    let place = target.local().and_then(network::place);
+                    if moved && place == Some(network::Place::Everything) && self.with_tab(side, |t| t.entries.len() < 2) {
+                        self.toast(tr("Windows shows no other computers here. The address can be typed in the path: \\\\computer"));
+                    }
                 }
             }
             Err(e) => self.load_failed(side, target, e),
@@ -696,6 +713,14 @@ impl App {
                 return self.toast(format!("{}: {}", fs::computer(&dir).unwrap_or_default(), fs::explain(&problem)));
             }
             return self.no_connection(side, target, problem);
+        }
+        if !same && self.logins.borrow_mut().wanted(&dir, &e) {
+            let window = crate::platform::handle(self.win.window());
+            return background(move || network::login(&dir, window), move |app, res| match res {
+                Ok(true) => app.go(side, target, None),
+                Ok(false) => app.logins.borrow_mut().done(),
+                Err(e) => app.io_error(Path::new(&target.display()), &e),
+            });
         }
         if fs::is_remote(&dir) {
             // Nobody has looked whether it exists; it may be a file.
@@ -1226,14 +1251,9 @@ impl App {
             return self.go_computer(side, &drive.label);
         }
         // As in the original: return to the last directory used on the drive.
-        let last = self
-            .cfg
-            .borrow()
-            .dir_history
-            .iter()
-            .find(|d| d.starts_with(&drive.path) && drive.kind != DriveKind::Home)
-            .cloned();
-        let here = self.location(side).work_dir().starts_with(&drive.path);
+        let always_root = matches!(drive.kind, DriveKind::Home | DriveKind::Network);
+        let last = self.cfg.borrow().dir_history.iter().find(|d| drive.has(d) && !always_root).cloned();
+        let here = drive.has(&self.location(side).work_dir());
         let to = last.filter(|_| !here).unwrap_or(drive.path);
         self.go(side, Location::Local(to), None);
     }
@@ -1263,7 +1283,7 @@ pub fn drive_tip(d: &Drive) -> String {
     if d.kind == DriveKind::Remote {
         return format!("{}  {}", d.volume, crate::computers::status_text(&d.label));
     }
-    let mut s = d.path.display().to_string();
+    let mut s = if d.kind == DriveKind::Network { d.label.clone() } else { fs::show(&d.path) };
     if !d.volume.is_empty() {
         s += &format!("  {}", d.volume);
     }
@@ -1276,7 +1296,7 @@ pub fn drive_tip(d: &Drive) -> String {
 /// Parts of the address bar and where they lead.
 pub fn crumbs(location: &Location) -> Vec<(String, Location)> {
     let label = |p: &Path| match p.file_name() {
-        _ if fs::is_remote(p) && fs::parent(p).is_none() => fs::computer(p).unwrap_or_default(),
+        _ if fs::is_remote(p) || network::contains(p) => fs::label(p),
         Some(n) => fs::show_name(n),
         None => {
             let s = p.display().to_string();

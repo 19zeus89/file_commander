@@ -59,6 +59,7 @@ fn main() -> Result<(), slint::PlatformError> {
     app.refresh(0);
     app.refresh(1);
     app.load_drives();
+    commander_core::watch::drives(|| app::post(|app| app.load_drives()));
     #[cfg(feature = "script")]
     script::start(&app);
     slint::run_event_loop_until_quit()

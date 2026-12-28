@@ -1,6 +1,6 @@
 use crate::archive;
 use crate::entry::Entry;
-use crate::fs;
+use crate::{fs, network};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -106,11 +106,7 @@ impl Location {
 }
 
 fn file_label(p: &Path) -> String {
-    match p.file_name() {
-        _ if fs::is_remote(p) && fs::parent(p).is_none() => fs::computer(p).unwrap_or_default(),
-        Some(n) => fs::show_name(n),
-        None => fs::show(p),
-    }
+    fs::label(p)
 }
 
 /// Reads a location. `flat` lists all files of the subdirectories as well.
@@ -182,7 +178,7 @@ fn list_flat(
 /// variables, relative parts and bare drive letters.
 pub fn resolve_input(base: &Path, input: &str) -> PathBuf {
     let text = input.trim().trim_matches('"');
-    if let Some(path) = fs::typed(text) {
+    if let Some(path) = fs::typed(text).or_else(|| network::typed(text)) {
         return path;
     }
     let text = expand_vars(text);
@@ -240,7 +236,7 @@ fn expand_vars(text: &str) -> String {
 /// The directories of other computers are not looked at: this has to be quick.
 pub fn locate(path: &Path) -> Location {
     let remote = fs::is_remote(path);
-    if remote && !path.ancestors().any(archive::is_archive) {
+    if remote && !path.ancestors().any(archive::is_archive) || network::place(path).is_some() {
         return Location::Local(path.to_path_buf());
     }
     let mut p = path;

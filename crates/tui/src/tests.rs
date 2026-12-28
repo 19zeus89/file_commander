@@ -386,7 +386,8 @@ fn a_drive_of_another_computer() {
     run.wait("drives", |r| !r.app.drives.is_empty());
     run.keys("Alt+F1");
     run.wait_for("tester@127.0.0.1");
-    run.keys("End Enter");
+    // Windows has the network after it.
+    run.keys(if cfg!(windows) { "End Up Enter" } else { "End Enter" });
     run.wait_for("Connect to a new computer?");
     run.keys("Enter");
     run.wait_for("Password required");
