@@ -49,6 +49,8 @@ commands! {
     "FileSpliter", "Split a file";
     "FileLinker", "Combine files";
     "FileProperties", "Properties", "Alt+Enter";
+    "GoToFile", "Go to the folder of the file";
+    "GoToTarget", "Go to the target of the link";
     "CalculateSpace", "Occupied space", "Ctrl+L";
     "CountDirContent", "Sizes of all folders", "Alt+Shift+Enter";
     "Open", "Open", "Enter";
@@ -571,9 +573,12 @@ impl App {
     }
 
     pub fn context_menu(self: &Rc<Self>, on_file: bool, x: f32, y: f32) {
+        let (link, found) = self.with_tab(self.active.get(), |t| {
+            (t.current().is_some_and(|e| e.is_link()), matches!(t.location, Location::Results { .. }))
+        });
         let names: &[&str] = if on_file {
             &[
-                "Open", "View", "Edit", "-", "Copy", "Rename", "RenameOnly", "Delete", "-",
+                "Open", "View", "Edit", "GoToFile", "GoToTarget", "-", "Copy", "Rename", "RenameOnly", "Delete", "-",
                 "CutToClipboard", "CopyToClipboard", "PasteFromClipboard", "CopyFullNamesToClip",
                 "-", "PackFiles", "ExtractFiles", "-", "FileProperties",
             ]
@@ -583,7 +588,13 @@ impl App {
                 "OpenInSystem", "RunTerm",
             ]
         };
-        self.command_menu(names, x, y);
+        let mut names = names.to_vec();
+        names.retain(|n| match *n {
+            "GoToFile" => found,
+            "GoToTarget" => link,
+            _ => true,
+        });
+        self.command_menu(&names, x, y);
     }
 
     fn drives_menu(self: &Rc<Self>, side: usize) {
@@ -738,6 +749,8 @@ impl App {
             "FileSpliter" => self.split_dialog(),
             "FileLinker" => self.combine_dialog(),
             "FileProperties" => self.properties_dialog(),
+            "GoToFile" => self.go_to_file(),
+            "GoToTarget" => self.go_to_target(),
             "CalculateSpace" => self.calculate_space(),
             "CountDirContent" => self.measure_all(),
             "Open" => {
@@ -826,8 +839,8 @@ impl App {
                 self.append_to_command_line(&dir);
             }
             "AddFilenameToCmdLine" => {
-                let name = self.with_tab(side, |t| t.current().map(|e| e.name.clone()));
-                if let Some(name) = name.filter(|n| n != "..") {
+                let name = self.with_tab(side, |t| t.current().filter(|e| !e.is_parent()).map(|e| t.location.label(e)));
+                if let Some(name) = name {
                     self.append_to_command_line(&name);
                 }
             }

@@ -59,6 +59,9 @@ pub struct Settings {
     /// And for tables that are texts (CSV).
     pub csv: bool,
     pub font_size: f32,
+    /// How many files are searched, copied, moved or deleted at once; 0 means
+    /// as many as possible.
+    pub threads: usize,
 }
 
 impl Default for Settings {
@@ -87,6 +90,7 @@ impl Default for Settings {
             json: true,
             csv: true,
             font_size: 13.0,
+            threads: 0,
         }
     }
 }

@@ -5,6 +5,8 @@ import { Icon, ToolButton, VLine } from "widgets.slint";
 
 export struct FileRow {
     name: string,
+    // The folder, where the files come from different ones.
+    place: string,
     ext: string,
     size: string,
     date: string,
@@ -611,14 +613,30 @@ export component FilePanel inherits Rectangle {
                                     EntryIcon { key: row.icon; }
                                 }
                                 Rectangle { width: 7px; }
-                                Text {
+                                Rectangle {
                                     horizontal-stretch: 1;
-                                    text: row.name;
-                                    font-size: Theme.font-size;
-                                    color: row.selected ? Theme.accent-text : Theme.text;
-                                    font-weight: row.selected ? 600 : 400;
-                                    vertical-alignment: center;
-                                    overflow: elide;
+                                    // The name is cut only if there is no place left at all.
+                                    title := Text {
+                                        x: 0px;
+                                        width: row.place == "" ? parent.width : min(self.preferred-width, parent.width);
+                                        height: parent.height;
+                                        text: row.name;
+                                        font-size: Theme.font-size;
+                                        color: row.selected ? Theme.accent-text : Theme.text;
+                                        font-weight: row.selected ? 600 : 400;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    if row.place != "" && title.width + 30px < parent.width: Text {
+                                        x: title.width + 12px;
+                                        width: parent.width - self.x - 6px;
+                                        height: parent.height;
+                                        text: row.place;
+                                        font-size: Theme.font-size - 1px;
+                                        color: Theme.text-tertiary;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
                                 }
                                 Text {
                                     width: Metrics.ext;

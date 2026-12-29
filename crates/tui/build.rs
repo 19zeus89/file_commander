@@ -10,4 +10,18 @@ fn main() {
             println!("cargo:warning=no icon: {e}");
         }
     }
+    if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|e| e == "msvc") {
+        own_runtime();
+    }
+}
+
+/// VCRUNTIME140.dll is not a part of Windows, so its code goes into the program.
+/// The rest of the C library (ucrtbase.dll) is there since Windows 10.
+fn own_runtime() {
+    for lib in ["vcruntime.lib", "msvcrt.lib", "msvcprt.lib", "libucrt.lib"] {
+        println!("cargo:rustc-link-arg-bins=/NODEFAULTLIB:{lib}");
+    }
+    for lib in ["libcmt.lib", "libvcruntime.lib", "libcpmt.lib", "ucrt.lib"] {
+        println!("cargo:rustc-link-arg-bins=/DEFAULTLIB:{lib}");
+    }
 }

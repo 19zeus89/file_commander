@@ -108,6 +108,73 @@ pub fn make_writable(path: &Path) {
     let _ = path;
 }
 
+/// The same link in another place: the same text, and a junction stays a
+/// junction. There must be nothing at `to`.
+pub fn copy_link(src: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if !fs::is_remote(src) && !fs::is_remote(to) {
+        if let Some(j) = sys::junction(src)? {
+            return sys::make_junction(to, &j);
+        }
+    }
+    let target = fs::read_link(src)?;
+    fs::symlink(&target, to, leads_to_dir(src))
+}
+
+/// Where a link leads, as a full path; it need not exist.
+pub fn link_target(link: &Path) -> io::Result<PathBuf> {
+    let to = fs::read_link(link)?;
+    if fs::is_remote(link) {
+        // The other computer knows what its relative path means.
+        return if fs::is_remote(&to) { Ok(to) } else { fs::canonicalize(link) };
+    }
+    std::path::absolute(link.parent().unwrap_or(link).join(to))
+}
+
+/// Windows has different links for files and for folders, and knows it even if
+/// the target is gone.
+fn leads_to_dir(link: &Path) -> bool {
+    #[cfg(windows)]
+    if let Some(m) = fs::symlink_metadata(link).ok().as_ref().and_then(|m| m.local()) {
+        use std::os::windows::fs::MetadataExt;
+        return m.file_attributes() & 0x10 != 0;
+    }
+    fs::is_dir(link)
+}
+
+/// A link of Windows from one folder to another on the same computer.
+pub fn is_junction(path: &Path) -> bool {
+    #[cfg(windows)]
+    return !fs::is_remote(path) && sys::junction(path).is_ok_and(|j| j.is_some());
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Something that all names (hard links) of one file have in common. Unknown for
+/// files of other computers.
+pub fn identity(path: &Path) -> Option<(u64, u64)> {
+    if fs::is_remote(path) {
+        return None;
+    }
+    #[cfg(windows)]
+    return sys::identity(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+}
+
+/// A name for something unfinished next to `path`.
+pub fn aside(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    fs::child(fs::parent(path).unwrap_or(path), &format!(".new{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
+}
+
 /// Copies the contents, the time and, if both sides have them, the attributes.
 pub fn copy_data(ctx: &mut Ctx, src: &Path, to: &Path, meta: &Metadata) -> Result<(), PumpError> {
     if let Some(m) = meta.local().filter(|_| !fs::is_remote(to)) {
@@ -155,6 +222,7 @@ mod sys {
     use std::fs::Metadata;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{ERROR_REQUEST_ABORTED, HANDLE};
     use windows_sys::Win32::Storage::FileSystem::{
         CopyFileExW, GetDiskFreeSpaceExW, SetFileAttributesW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
@@ -180,6 +248,81 @@ mod sys {
         }
         out.push(0);
         out
+    }
+
+    const TAG_JUNCTION: u32 = 0xA000_0003;
+
+    /// The link itself, not what it leads to.
+    fn open_link(path: &Path, access: u32) -> io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        std::fs::OpenOptions::new()
+            .access_mode(access)
+            .share_mode(7)
+            .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+            .open(path)
+    }
+
+    fn control(f: &std::fs::File, code: u32, give: &[u8], take: &mut [u8]) -> io::Result<usize> {
+        let mut len = 0u32;
+        let (give_ptr, take_ptr) = match (give.is_empty(), take.is_empty()) {
+            (_, true) => (give.as_ptr(), std::ptr::null_mut()),
+            (true, _) => (std::ptr::null(), take.as_mut_ptr()),
+            _ => (give.as_ptr(), take.as_mut_ptr()),
+        };
+        // SAFETY: the handle is open, both buffers are as long as is told, and
+        // the call is synchronous.
+        let ok = unsafe {
+            windows_sys::Win32::System::IO::DeviceIoControl(
+                f.as_raw_handle() as HANDLE,
+                code,
+                give_ptr as *const c_void,
+                give.len() as u32,
+                take_ptr as *mut c_void,
+                take.len() as u32,
+                &mut len,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(len as usize) }
+    }
+
+    /// What the file system keeps about a junction; `None` for everything else.
+    pub fn junction(path: &Path) -> io::Result<Option<Vec<u8>>> {
+        const GET_REPARSE_POINT: u32 = 0x0009_00A8;
+        use std::os::windows::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path)?;
+        if !m.file_type().is_symlink() || m.file_attributes() & 0x10 == 0 {
+            return Ok(None);
+        }
+        let mut data = vec![0; 16 << 10];
+        let len = control(&open_link(path, 0)?, GET_REPARSE_POINT, &[], &mut data)?;
+        data.truncate(len);
+        let tag = data.first_chunk().map(|t| u32::from_le_bytes(*t));
+        Ok((tag == Some(TAG_JUNCTION)).then_some(data))
+    }
+
+    pub fn make_junction(at: &Path, data: &[u8]) -> io::Result<()> {
+        const SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        std::fs::create_dir(at)?;
+        let done = open_link(at, GENERIC_WRITE).and_then(|f| control(&f, SET_REPARSE_POINT, data, &mut []));
+        if done.is_err() {
+            let _ = std::fs::remove_dir(at);
+        }
+        done.map(|_| ())
+    }
+
+    pub fn identity(path: &Path) -> Option<(u64, u64)> {
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        let f = open_link(path, 0).ok()?;
+        // SAFETY: plain data; the handle is open during the call.
+        unsafe {
+            let mut i: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+            (GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut i) != 0)
+                .then(|| (i.dwVolumeSerialNumber as u64, (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64))
+        }
     }
 
     struct Watch<'a> {
@@ -480,8 +623,21 @@ pub fn temp_dir() -> io::Result<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Junctions need no privileges, unlike symbolic links.
+    pub fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            // "/" would start an option.
+            let [link, target] = [link, target].map(|p| p.components().collect::<PathBuf>());
+            let s = Command::new("cmd").args(["/c", "mklink", "/J"]).args([link, target]).output().unwrap();
+            assert!(s.status.success());
+        }
+    }
 
     #[test]
     fn command_lines() {

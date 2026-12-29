@@ -4,7 +4,7 @@
 use crate::archive;
 use crate::fs::{self, File};
 use crate::mask::MaskList;
-use crate::tr;
+use crate::{threads, tr};
 use crate::{Entry, Location};
 use chrono::{Local, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -421,24 +421,6 @@ impl Search {
     }
 }
 
-/// How many files are read at the same time. The threads mostly wait for the
-/// disk; a hard disk, too, is faster if it may choose what to read next.
-fn threads(root: &Path) -> usize {
-    #[cfg(test)]
-    if let Some(n) = std::env::var("COMMANDER_THREADS").ok().and_then(|n| n.parse().ok()) {
-        return n;
-    }
-    match fs::is_phone(root) {
-        // It answers one question after the other.
-        true => 1,
-        false if fs::is_remote(root) => 4,
-        false => 8,
-    }
-}
-
-/// Reading several of them at once would only move the heads of the disk.
-const LARGE: u64 = 16 << 20;
-
 /// Work for the threads that read files.
 enum Job {
     Text(Entry),
@@ -463,7 +445,7 @@ impl Worker {
     fn walk(&self) {
         for root in &self.params.roots {
             let count = match self.params.content.is_some() || self.params.archives {
-                true => threads(root),
+                true => threads::reading(root),
                 false => 1,
             };
             if count == 1 {
@@ -497,7 +479,7 @@ impl Worker {
             return;
         }
         let (Job::Text(e) | Job::Archive(e)) = &job;
-        let _turn = (e.size > LARGE).then(|| self.large.lock().unwrap());
+        let _turn = (e.size > threads::LARGE).then(|| self.large.lock().unwrap());
         match &job {
             Job::Text(e) if self.has_text(e) => self.add(e, None),
             Job::Text(_) => {}
@@ -578,6 +560,10 @@ impl Worker {
         }
         let only_files = p.min_size.is_some() || p.max_size.is_some() || p.content.is_some() || p.same.is_some();
         if e.is_dir() && only_files {
+            return false;
+        }
+        // A link is not a copy: without its target nothing would be left.
+        if p.same.is_some() && e.is_link() {
             return false;
         }
         if p.min_size.is_some_and(|m| e.size < m) || p.max_size.is_some_and(|m| e.size > m) {
@@ -673,6 +659,13 @@ impl Worker {
         if self.stopped() {
             return;
         }
+        for g in &mut groups {
+            self.unite(g);
+        }
+        groups.retain(|g| g.len() > 1);
+        if self.stopped() {
+            return;
+        }
         let name = |f: &Found| f.path.file_name().map(|n| fs::show_name(n).to_lowercase());
         groups.sort_by_cached_key(|g| (name(&g[0]), g[0].path.clone()));
         let numbered = groups.into_iter().enumerate();
@@ -680,10 +673,24 @@ impl Worker {
         self.status.lock().unwrap().found = list.collect();
     }
 
+    /// Several names of one file (hard links) are no copies, only the first one stays.
+    fn unite(&self, group: &mut Vec<Found>) {
+        let mut times: HashMap<(u64, Option<SystemTime>), usize> = HashMap::new();
+        for f in group.iter() {
+            *times.entry((f.size, f.modified)).or_default() += 1;
+        }
+        let mut seen = HashSet::new();
+        group.retain(|f| {
+            // They have the same time, so most files need not be opened.
+            let alone = f.inner.is_some() || times[&(f.size, f.modified)] == 1;
+            alone || self.stopped() || crate::fsutil::identity(&f.path).is_none_or(|id| seen.insert(id))
+        });
+    }
+
     /// The sums of the beginnings.
     fn heads<'a>(&self, files: impl Iterator<Item = &'a Found>) -> HashMap<PathBuf, [u8; 20]> {
         let files: Vec<&Found> = files.collect();
-        let count = files.iter().map(|f| threads(&f.path)).min().unwrap_or(1);
+        let count = files.iter().map(|f| threads::reading(&f.path)).min().unwrap_or(1);
         let (next, sums) = (AtomicUsize::new(0), Mutex::new(HashMap::new()));
         std::thread::scope(|s| {
             for _ in 0..count {
@@ -1134,6 +1141,28 @@ mod tests {
             let start = std::time::Instant::now();
             println!("{root}: {} found, {:?}", run(&path, text("needle_common")).len(), start.elapsed());
         }
+    }
+
+    /// A link is not a copy of its target, and two names of one file take its
+    /// place only once.
+    #[test]
+    fn links_are_no_duplicates() {
+        let t = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "single"] {
+            put(t.path(), name, if name == "single" { b"another text" } else { b"the same" });
+        }
+        std::fs::hard_link(t.path().join("single"), t.path().join("second name")).unwrap();
+        std::fs::hard_link(t.path().join("a"), t.path().join("a2")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(t.path().join("single"), t.path().join("link")).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(t.path().join("single"), t.path().join("link")) {
+            println!("no right to make links, checked without one: {e}");
+        }
+        let q = Query { masks: "*".into(), duplicates: true, same_name: false, same_content: true, ..Default::default() };
+        let mut found: Vec<String> = run(t.path(), q);
+        found.sort();
+        assert_eq!(found, ["a", "b"]);
     }
 
     #[test]

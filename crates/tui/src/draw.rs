@@ -372,11 +372,19 @@ impl App {
                     _ => file_style(e),
                 };
                 c.fill(Rect { x: list.x, y, width: list.width, height: 1 }, style);
-                c.text(list.x, y, &squeeze(&format!("{}{}", mark(e), e.name), nw), style);
+                let mut name = format!("{}{}", mark(e), e.name);
+                if let Some(place) = tab.location.place(&e.path).filter(|_| !e.is_parent()) {
+                    let space = nw.saturating_sub(width(&name) + 2);
+                    if space > 4 {
+                        name = format!("{name}  {}", clip(&place, space));
+                    }
+                }
+                c.text(list.x, y, &squeeze(&name, nw), style);
                 let size = match (e.is_parent(), e.is_dir(), e.dir_size) {
                     (true, ..) => tr("UP"),
                     (_, true, None) => tr("DIR"),
                     (_, true, Some(n)) => set.size(n),
+                    _ if e.kind == Kind::LinkBroken => tr("no target"),
                     _ => set.size(e.size),
                 };
                 // Full numbers of bytes may not fit.
@@ -423,7 +431,7 @@ impl App {
                 (_, Some(e)) if !e.is_parent() => {
                     let attrs = format::attrs(e.attrs);
                     let space = inner.saturating_sub(width(&attrs) + 1);
-                    let name = squeeze(&e.name, space);
+                    let name = squeeze(&tab.location.label(e), space);
                     let pad = space - width(&name);
                     format!("{name}{} {attrs}", " ".repeat(pad))
                 }

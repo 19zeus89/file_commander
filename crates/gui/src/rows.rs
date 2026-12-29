@@ -1,26 +1,30 @@
 //! What the panels show: rows are made from the entries only when visible.
 
 use crate::app::App;
-use commander_core::format;
-use commander_core::Entry;
+use commander_core::entry::Kind;
+use commander_core::{format, tr, Entry, Location};
 use commander_ui::{BriefColumn, FileRow};
 use slint::{Model, ModelNotify, ModelRc, ModelTracker, SharedString};
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
 
-fn make_row(app: &App, e: &Entry, on_disk: bool) -> FileRow {
+fn make_row(app: &App, e: &Entry, location: &Location) -> FileRow {
     let set = &app.cfg.borrow().settings;
     let size = match e.is_dir() {
         true => e.dir_size.map(|n| set.size(n)).unwrap_or_default(),
+        // It would look like an empty file.
+        _ if e.kind == Kind::LinkBroken => tr("no target"),
         false => set.size(e.size),
     };
+    let place = if e.is_parent() { None } else { location.place(&e.path) };
     FileRow {
         name: e.stem().into(),
+        place: place.unwrap_or_default().into(),
         ext: e.ext().into(),
         size: size.into(),
         date: if e.is_parent() { SharedString::new() } else { format::date(e.modified).into() },
         attr: if e.is_parent() { SharedString::new() } else { format::attrs(e.attrs).into() },
-        icon: crate::icons::key(e, on_disk).into(),
+        icon: crate::icons::key(e, !location.is_archive()).into(),
         folder: e.is_dir(),
         up: e.is_parent(),
         selected: e.selected,
@@ -71,9 +75,8 @@ impl Model for Rows {
         let app = self.app.upgrade()?;
         let panels = app.panels.borrow();
         let tab = panels[self.side].tab();
-        let on_disk = !tab.location.is_archive();
         // The list may be shorter already: the notification comes next.
-        Some(tab.row(self.first + row).map(|e| make_row(&app, e, on_disk)).unwrap_or_default())
+        Some(tab.row(self.first + row).map(|e| make_row(&app, e, &tab.location)).unwrap_or_default())
     }
 
     fn model_tracker(&self) -> &dyn ModelTracker {

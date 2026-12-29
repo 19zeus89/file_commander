@@ -27,6 +27,7 @@ pub mod programs;
 pub mod rename;
 pub mod search;
 pub mod sort;
+pub mod threads;
 pub mod vfs;
 pub mod view;
 pub mod watch;

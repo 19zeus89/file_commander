@@ -100,7 +100,7 @@ export component RenameWindow inherits Window {
                             }
                         }
                         Text {
-                            text: @tr("[N] name, [N1:3] characters, [E] extension, [C] counter, [P] parent directory, [YYYY] [MM] [DD] [hh] [nn] [ss] date");
+                            text: @tr("[N] name, [N1-3] characters, [E] extension, [C] counter, [P] parent directory, [YYYY] [MM] [DD] [hh] [nn] [ss] date");
                             font-size: 12px;
                             color: Theme.text-tertiary;
                             wrap: word-wrap;
@@ -453,6 +453,9 @@ export struct SettingsForm {
     editor: string,
     viewer: string,
     font-size: int,
+    // 0: only one, 1: the number in `threads`, 2: as many as possible.
+    threads-kind: int,
+    threads: int,
 }
 
 export struct KeyInfo { keys: string, title: string }
@@ -498,6 +501,9 @@ export component SettingsWindow inherits Window {
     in-out property <SettingsForm> form;
     in property <[string]> languages;
     in property <[string]> name-lengths;
+    in property <[string]> thread-kinds;
+    // What the processor allows.
+    in property <int> max-threads: 1;
     in property <[KeyInfo]> keys;
     in property <string> config-path;
     // The name of the program of the system for texts.
@@ -629,6 +635,15 @@ export component SettingsWindow inherits Window {
                             SettingRow {
                                 title: @tr("Ask for the target before copying and moving");
                                 Switch { checked <=> root.form.confirm-copy; toggled => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Parallel work");
+                                description: @tr("How many files are searched, copied, moved and deleted at once. The maximum for a search is at least 8. A phone always works with one");
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    if root.form.threads-kind == 1: SpinBox { minimum: min(2, root.max-threads); maximum: root.max-threads; value <=> root.form.threads; edited => { root.changed(); } }
+                                    ComboBox { width: 260px; model: root.thread-kinds; current-index <=> root.form.threads-kind; selected => { root.changed(); } }
+                                }
                             }
                             SettingRow {
                                 title: @tr("Editor for F4");

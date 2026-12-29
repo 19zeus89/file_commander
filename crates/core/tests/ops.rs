@@ -177,6 +177,74 @@ fn cancel_leaves_no_partial_file() {
     assert!(d.has("big"));
 }
 
+/// Several threads: every file arrives, the folders get their times and go last.
+#[test]
+fn many_files() {
+    let d = Dir::new();
+    let old = SystemTime::now() - Duration::from_secs(100_000);
+    for i in 0..400 {
+        d.put(&format!("s/{}/{}/{i}", i % 5, i % 3), &format!("text {i}"));
+    }
+    for i in 0..5 {
+        filetime::set_file_mtime(d.p(&format!("s/{i}")), old.into()).unwrap();
+    }
+    let p = ok(Op::spawn(copy(&[d.p("s")], &d.p("t"), Exists::Ask, false)).wait());
+    assert_eq!((p.files_done, p.bytes_done), (400, p.bytes_total));
+    for i in 0..5 {
+        let t = fs::metadata(d.p(&format!("t/s/{i}"))).unwrap().modified().unwrap();
+        assert!(old.duration_since(t).unwrap_or_default() < Duration::from_secs(2), "{i}");
+    }
+    // Through all files, because the folder is there.
+    d.put("m/s/new", "x");
+    let p = ok(Op::spawn(copy(&[d.p("t/s")], &d.p("m"), Exists::Ask, true)).wait());
+    assert_eq!((p.files_done, d.has("t/s"), d.has("t")), (400, false, true));
+    assert!((0..400).all(|i| d.get(&format!("m/s/{}/{}/{i}", i % 5, i % 3)) == format!("text {i}")));
+    // One file that stays keeps the folders above it, and only them.
+    d.put("n/s/2/1/7", "old");
+    let job = copy(&[d.p("s")], &d.p("n"), Exists::Skip, true);
+    ok(Op::spawn(job).wait());
+    assert!(d.has("s/2/1/7") && !d.has("s/2/0") && !d.has("s/0"));
+    for (dir, mode) in [("m", DeleteMode::Permanent), ("s", DeleteMode::Wipe)] {
+        ok(Op::spawn(Job::Delete { paths: vec![d.p(dir)], mode }).wait());
+        assert!(!d.has(dir));
+    }
+}
+
+/// Files with one name from many folders, as a search finds them.
+#[test]
+fn the_same_name_many_times() {
+    let d = Dir::new();
+    let all: Vec<PathBuf> = (0..60).map(|i| d.put(&format!("s/{i}/a.txt"), &format!("{i:03}"))).collect();
+    ok(Op::spawn(copy(&all, &d.p("t"), Exists::AutoRename, false)).wait());
+    let mut found: Vec<String> =
+        fs::read_dir(d.p("t")).unwrap().map(|f| fs::read_to_string(f.unwrap().path()).unwrap()).collect();
+    found.sort();
+    assert_eq!(found, (0..60).map(|i| format!("{i:03}")).collect::<Vec<_>>());
+    // The second one sees the first one.
+    ok(talk(copy(&all[..2], &d.p("u"), Exists::Ask, false), &[Answer::Exists(Exists::Skip, false)]));
+    assert_eq!(d.get("u/a.txt"), "000");
+    ok(talk(copy(&all, &d.p("v"), Exists::Ask, false), &[Answer::Exists(Exists::Overwrite, true)]));
+    assert_eq!(d.get("v/a.txt"), "059");
+}
+
+/// "Skip all" holds for all threads, "Cancel" stops them.
+#[cfg(windows)]
+#[test]
+fn errors_of_many_files() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = Dir::new();
+    let files: Vec<PathBuf> = (0..40).map(|i| d.put(&format!("s/{i}"), "x")).collect();
+    let open = |f: &PathBuf| fs::File::options().read(true).share_mode(0).open(f).unwrap();
+    let locked: Vec<fs::File> = files.iter().step_by(2).map(open).collect();
+    let p = talk(copy(&[d.p("s")], &d.p("t"), Exists::Ask, false), &[Answer::SkipAll]);
+    assert_eq!((p.errors.len(), p.files_done, p.files_total, p.cancelled), (20, 20, 20, false));
+    let p = talk(copy(&[d.p("s")], &d.p("u"), Exists::Ask, false), &[Answer::Cancel]);
+    assert!(p.cancelled);
+    let p = talk(Job::Delete { paths: vec![d.p("s")], mode: DeleteMode::Permanent }, &[Answer::SkipAll]);
+    assert_eq!((p.errors.len(), fs::read_dir(d.p("s")).unwrap().count()), (20, 20));
+    drop(locked);
+}
+
 #[test]
 fn deletes_links_not_targets() {
     let d = Dir::new();
@@ -204,6 +272,74 @@ fn deletes_links_not_targets() {
     assert_eq!(d.get("keep/a"), "x");
     ok(Op::spawn(Job::Delete { paths: vec![d.p("keep")], mode: DeleteMode::Wipe }).wait());
     assert!(!d.has("keep"));
+}
+
+#[cfg(windows)]
+fn cmd(args: &[&str], paths: &[&Path]) -> String {
+    let s = std::process::Command::new("cmd").arg("/c").args(args).args(paths).output().unwrap();
+    assert!(s.status.success(), "{args:?} {paths:?}");
+    String::from_utf8_lossy(&s.stdout).into_owned()
+}
+
+/// A junction stays a junction, wherever it goes, and its target is left alone.
+/// COMMANDER_OTHER_DRIVE may be a folder of another volume.
+#[cfg(windows)]
+#[test]
+fn junctions() {
+    let d = Dir::new();
+    let guard = d.put("out/guard", "x");
+    d.put("s/sub/file", "1");
+    let out = d.p("out");
+    cmd(&["mklink", "/J"], &[&d.p("s/sub/j"), &out]);
+    cmd(&["mklink", "/J"], &[&d.p("s/broken"), &d.p("nowhere")]);
+    let check = |dir: PathBuf| {
+        let list = cmd(&["dir", "/AL", "/S"], &[&dir]);
+        assert_eq!(list.matches("<JUNCTION>").count(), 2, "{list}");
+        assert_eq!(fs::read_link(dir.join("sub/j")).unwrap(), out);
+        assert_eq!(fs::read_to_string(dir.join("sub/file")).unwrap(), "1");
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+    };
+    ok(Op::spawn(copy(&[d.p("s")], &d.p("t"), Exists::Ask, false)).wait());
+    check(d.p("t/s"));
+    // Over the junctions that are there.
+    ok(Op::spawn(copy(&[d.p("s")], &d.p("t"), Exists::Overwrite, false)).wait());
+    check(d.p("t/s"));
+    // Through all files, and as a whole.
+    fs::create_dir_all(d.p("m/s")).unwrap();
+    ok(Op::spawn(copy(&[d.p("t/s")], &d.p("m"), Exists::Ask, true)).wait());
+    check(d.p("m/s"));
+    assert!(!d.has("t/s"));
+    ok(Op::spawn(copy(&[d.p("m/s")], &d.p("n"), Exists::Ask, true)).wait());
+    check(d.p("n/s"));
+    assert!(!d.has("m/s"));
+    if let Ok(other) = std::env::var("COMMANDER_OTHER_DRIVE") {
+        let other = tempfile::tempdir_in(other).unwrap();
+        ok(Op::spawn(copy(&[d.p("n/s")], other.path(), Exists::Ask, true)).wait());
+        check(other.path().join("s"));
+        assert!(!d.has("n/s"));
+        ok(Op::spawn(Job::Delete { paths: vec![other.path().join("s")], mode: DeleteMode::Wipe }).wait());
+        assert!(!other.path().join("s").exists());
+    }
+    assert_eq!(fs::read_to_string(guard).unwrap(), "x");
+}
+
+/// What is written over a link must not go to its target.
+#[test]
+fn files_over_links() {
+    let d = Dir::new();
+    let target = d.put("out/guard", "precious");
+    d.put("s/a", "new");
+    fs::create_dir_all(d.p("t")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, d.p("t/a")).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_file(&target, d.p("t/a")) {
+        return println!("no right to make links, not checked: {e}");
+    }
+    ok(Op::spawn(copy(&[d.p("s/a")], &d.p("t"), Exists::Overwrite, false)).wait());
+    assert_eq!((d.get("out/guard"), d.get("t/a")), ("precious".into(), "new".into()));
+    assert!(!fs::symlink_metadata(d.p("t/a")).unwrap().is_symlink());
+    assert_eq!(fs::read_dir(d.p("t")).unwrap().count(), 1);
 }
 
 /// Deleting a shared folder or the storage of a phone would delete all that is in it.

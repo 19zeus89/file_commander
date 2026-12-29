@@ -10,7 +10,7 @@ use commander_core::config::{SizeFormat, Theme};
 use commander_core::ops::Job;
 use commander_core::rename::{self, Case, Preview, Rules, Source};
 use commander_core::view::TextDoc;
-use commander_core::{format, fs, i18n, programs, tr, vfs};
+use commander_core::{format, fs, i18n, programs, threads, tr, vfs};
 use commander_ui::{
     DiffLine, DiffWindow, KeyInfo, ProgramInfo, RenameForm, RenameRow, RenameWindow,
     SettingsForm, SettingsWindow, SyncForm, SyncRow, SyncWindow,
@@ -325,9 +325,11 @@ pub fn open_sync(app: &Rc<App>) {
 
 fn describe(s: &Option<Stat>) -> SharedString {
     match s {
-        Some(s) => {
-            format!("{}   {}", format::human(s.size), format::date(Some(s.modified))).into()
-        }
+        Some(s) => match &s.thing {
+            compare::Thing::File => format!("{}   {}", format::human(s.size), format::date(Some(s.modified))).into(),
+            compare::Thing::Link(to) => format!("→ {}", fs::show(to)).into(),
+            compare::Thing::Folder => tr("Folder").into(),
+        },
         None => SharedString::new(),
     }
 }
@@ -596,10 +598,20 @@ pub fn open_settings(app: &Rc<App>, page: i32) {
             editor: if s.editor.trim() == programs::SYSTEM { "".into() } else { s.editor.as_str().into() },
             viewer: s.viewer.as_str().into(),
             font_size: s.font_size.round() as i32,
+            threads_kind: match s.threads {
+                0 => 2,
+                1 => 0,
+                _ => 1,
+            },
+            threads: match s.threads {
+                0 | 1 => threads::available(),
+                n => n.min(threads::available()),
+            } as i32,
         }
     };
     win.set_form(form);
     win.set_page(page);
+    win.set_max_threads(threads::available() as i32);
     win.set_config_path(commander_core::config::Config::dir().display().to_string().into());
     let t = Rc::new(SettingsTool { win, programs: Default::default(), filter: Default::default() });
     t.texts();
@@ -656,6 +668,9 @@ impl SettingsTool {
             n => tr("Up to {} characters").replace("{}", &n.to_string()).into(),
         });
         self.win.set_name_lengths(model(lengths.collect::<Vec<SharedString>>()));
+        let most = format!("{} ({})", tr("As many as possible"), threads::available());
+        let kinds = [tr("Only one thread"), tr("A given number"), most];
+        self.win.set_thread_kinds(model(kinds.map(SharedString::from).to_vec()));
         let row = |keys: String, title: &str| KeyInfo { keys: keys.into(), title: tr(title).into() };
         let mut keys = vec![
             row("Tab".into(), "Other panel"),
@@ -709,6 +724,11 @@ impl SettingsTool {
             };
             s.viewer = f.viewer.trim().into();
             s.font_size = f.font_size.clamp(9, 24) as f32;
+            s.threads = match f.threads_kind {
+                0 => 1,
+                1 => f.threads.max(1) as usize,
+                _ => 0,
+            };
             old != s.language
         };
         app.apply_settings();

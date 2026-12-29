@@ -510,12 +510,14 @@ impl App {
         if !self.outside_archives() {
             return;
         }
+        // The flat view shows a part of the path as well.
+        let old = e.path.file_name().map_or_else(|| e.name.clone(), fs::show_name);
         Dialog::new(tr("Rename"))
-            .text(&tr("New name"), &e.name)
+            .text(&tr("New name"), &old)
             .buttons(&["Rename", "Cancel"])
             .accept(self, move |app, r| {
                 let name = r.text(0).trim().to_string();
-                if name.is_empty() || name == e.name {
+                if name.is_empty() || name == old {
                     return;
                 }
                 let to = fs::child(fs::parent(&e.path).unwrap_or(Path::new("")), &name);
@@ -587,9 +589,10 @@ impl App {
         if targets.is_empty() {
             return self.nothing_selected();
         }
-        let mut list: Vec<&str> = targets.iter().take(8).map(|e| e.name.as_str()).collect();
+        let from = self.tab(self.active).location.clone();
+        let mut list: Vec<String> = targets.iter().take(8).map(|e| from.label(e)).collect();
         if targets.len() > 8 {
-            list.push("…");
+            list.push("…".into());
         }
         let mut text = list.join("\n");
         if targets.len() > 1 {
@@ -843,7 +846,11 @@ impl App {
             info.push(format!("{}: {} {}", tr("Size"), format::grouped(first.size), tr("bytes")));
         }
         if let Ok(to) = fs::read_link(&first.path) {
-            info.push(format!("→ {}", fs::show(&to)));
+            let kind = if commander_core::fsutil::is_junction(&first.path) { "Junction" } else { "Symbolic link" };
+            info.push(format!("{} → {}", tr(kind), fs::show(&to)));
+            if fs::metadata(&first.path).is_err() {
+                info.push(tr("The target of the link does not exist"));
+            }
         }
         let d = Dialog::new(tr("Properties")).message(info.join("\n"));
         if self.tab(self.active).location.is_archive() {
@@ -886,6 +893,9 @@ impl App {
         languages.extend(i18n::LANGUAGES.iter().map(|l| l.1.to_string()));
         let language = i18n::LANGUAGES.iter().position(|l| l.0 == s.language).map_or(0, |i| i + 1);
         let bytes = (s.size_format == SizeFormat::Bytes) as usize;
+        let most = commander_core::threads::available();
+        let mut threads = vec![format!("{} ({most})", tr("As many as possible")), tr("Only one thread")];
+        threads.extend((2..=most).map(|n| n.to_string()));
         Dialog::new(tr("Settings"))
             .choice(&tr("Language"), languages, language)
             .choice(&tr("Size format"), vec![tr("Short (1.5 M)"), tr("Bytes")], bytes)
@@ -894,6 +904,7 @@ impl App {
             .check(&tr("Case-sensitive sorting"), s.case_sensitive_sort)
             .check(&tr("Delete to the recycle bin"), s.delete_to_trash)
             .check(&tr("Confirm deletion"), s.confirm_delete)
+            .choice(&tr("Parallel work"), threads, s.threads.min(most))
             .buttons(&["Save", "Cancel"])
             .accept(self, |app, r| {
                 let s = &mut app.cfg.settings;
@@ -908,6 +919,8 @@ impl App {
                 s.case_sensitive_sort = r.checked(4);
                 s.delete_to_trash = r.checked(5);
                 s.confirm_delete = r.checked(6);
+                s.threads = r.index(7);
+                commander_core::threads::set(s.threads);
                 i18n::set_language(&s.language);
                 app.rearrange();
                 app.save();

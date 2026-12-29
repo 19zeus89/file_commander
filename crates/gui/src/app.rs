@@ -343,6 +343,7 @@ impl App {
             let lang = commander_core::i18n::set_language(&set.language);
             let _ = slint::select_bundled_translation(lang);
             commander_office::set_language(lang);
+            commander_core::threads::set(set.threads);
             self.win.set_show_command_line(set.show_command_line);
             self.win.set_show_function_keys(set.show_function_keys);
             self.win.set_show_drives(set.show_drive_bar);
@@ -491,8 +492,14 @@ impl App {
                 // The other computer is not asked for every step of the cursor.
                 if let Some(e) = tab.current().filter(|e| e.is_link() && !fs::is_remote(&e.path)) {
                     if let Ok(to) = std::fs::read_link(&e.path) {
-                        s = format!("{} → {}", e.name, to.display());
+                        s = format!("{} → {}", tab.location.short_label(e), to.display());
+                        if e.kind == commander_core::entry::Kind::LinkBroken {
+                            s += &format!("  ({})", tr("no target"));
+                        }
                     }
+                } else if let (Location::Results { .. }, Some(e)) = (&tab.location, tab.current().filter(|e| !e.is_parent())) {
+                    // In a narrow panel there is no place for it in the row.
+                    s = tab.location.short_label(e);
                 }
                 s
             };

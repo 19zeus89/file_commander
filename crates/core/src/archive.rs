@@ -664,6 +664,10 @@ fn write_item(
             ctx.pump(data, &mut out)?;
             return Ok(out.flush()?);
         }
+        // A link goes itself, its target must not be written.
+        if crate::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+            crate::fsutil::remove_file(&target)?;
+        }
         let mut out = File::create(&target)?;
         ctx.pump(data, &mut out)?;
         out.flush()?;

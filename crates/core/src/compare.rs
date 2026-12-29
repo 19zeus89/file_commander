@@ -2,7 +2,7 @@
 
 use crate::mask::MaskList;
 use crate::ops::SyncStep;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::fs::{self, File};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -35,8 +35,18 @@ impl Action {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Thing {
+    File,
+    /// And where it leads. Nothing behind it is looked at.
+    Link(PathBuf),
+    /// Only if there is a file or a link with this name on the other side.
+    Folder,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Stat {
+    pub thing: Thing,
     pub size: u64,
     pub modified: SystemTime,
 }
@@ -54,7 +64,10 @@ impl SyncItem {
     /// Next sensible action when the user clicks the arrow.
     pub fn cycle(&mut self) {
         use Action::*;
+        let folder = |s: &Option<Stat>| s.as_ref().is_some_and(|s| s.thing == Thing::Folder);
         let options: &[Action] = match (self.left.is_some(), self.right.is_some()) {
+            // A whole folder is not replaced by one click.
+            _ if folder(&self.left) || folder(&self.right) => &[Unknown, Skip],
             (true, true) => &[ToRight, ToLeft, Skip],
             (true, false) => &[ToRight, DeleteLeft, Skip],
             _ => &[ToLeft, DeleteRight, Skip],
@@ -84,54 +97,107 @@ pub fn scan(
     cancel: &AtomicBool,
 ) -> io::Result<Vec<SyncItem>> {
     let masks = MaskList::new(&opt.masks, false);
-    let mut all: BTreeMap<PathBuf, (Option<Stat>, Option<Stat>)> = BTreeMap::new();
-    for (root, is_left) in [(left, true), (right, false)] {
-        collect(root, Path::new(""), opt.subdirs, &masks, cancel, &mut |rel, stat| {
-            let pair = all.entry(rel).or_default();
-            if is_left {
-                pair.0 = Some(stat);
-            } else {
-                pair.1 = Some(stat);
-            }
-        })?;
+    let fold = !cfg!(target_os = "linux") && !fs::is_remote(left) && !fs::is_remote(right);
+    // One file may be written differently on both sides.
+    let key = |rel: &Path| match rel.to_str() {
+        Some(s) if fold => PathBuf::from(s.to_lowercase()),
+        _ => rel.to_path_buf(),
+    };
+    let sides = [left, right].map(|root| {
+        let mut side = Side::default();
+        collect(root, Path::new(""), opt.subdirs, &masks, cancel, &mut side).map(|()| side)
+    });
+    let [l, r] = sides;
+    let (l, r) = (l?, r?);
+    let mut all: BTreeMap<PathBuf, SyncItem> = BTreeMap::new();
+    for (side, is_left) in [(&l, true), (&r, false)] {
+        for (rel, stat) in &side.items {
+            let item = all.entry(key(rel)).or_insert_with(|| SyncItem {
+                rel: rel.clone(),
+                left: None,
+                right: None,
+                action: Action::Unknown,
+            });
+            *(if is_left { &mut item.left } else { &mut item.right }) = Some(stat.clone());
+        }
     }
+    // A folder here, a file or a link there: what is in the folder must not be
+    // written through the link, so the user has to decide.
+    let mut mixed = HashSet::new();
+    for (folders, others, is_left) in [(&l.folders, &r, true), (&r.folders, &l, false)] {
+        let others: HashMap<PathBuf, &(PathBuf, Stat)> = others.items.iter().chain(&others.links).map(|i| (key(&i.0), i)).collect();
+        for (rel, modified) in folders {
+            let Some((_, other)) = others.get(&key(rel)) else { continue };
+            let stats = (Some(Stat { thing: Thing::Folder, size: 0, modified: *modified }), Some(other.clone()));
+            let (left, right) = if is_left { stats } else { (stats.1, stats.0) };
+            all.insert(key(rel), SyncItem { rel: rel.clone(), left, right, action: Action::Unknown });
+            mixed.insert(key(rel));
+        }
+    }
+    all.retain(|k, _| mixed.is_empty() || !k.ancestors().skip(1).any(|a| mixed.contains(a)));
+
     let mut out = Vec::with_capacity(all.len());
-    for (rel, (l, r)) in all {
+    for (k, mut item) in all {
         if cancel.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let action = match (l, r) {
+        item.action = match (&item.left, &item.right) {
+            _ if mixed.contains(&k) => Action::Unknown,
             (Some(_), None) => Action::ToRight,
             (None, _) if opt.asymmetric => Action::DeleteRight,
             (None, _) => Action::ToLeft,
-            (Some(a), Some(b)) => {
-                let gap = match a.modified.duration_since(b.modified) {
-                    Ok(d) => d,
-                    Err(e) => e.duration(),
-                };
-                let same_date = opt.ignore_date || gap <= TOLERANCE;
-                let equal = a.size == b.size
-                    && if opt.by_content {
-                        same_content(&left.join(&rel), &right.join(&rel), cancel)?
-                    } else {
-                        same_date
-                    };
-                if equal {
-                    Action::Equal
-                } else if opt.asymmetric {
-                    Action::ToRight
-                } else if same_date {
-                    Action::Unknown
-                } else if a.modified > b.modified {
-                    Action::ToRight
-                } else {
-                    Action::ToLeft
-                }
-            }
+            (Some(a), Some(b)) => match (&a.thing, &b.thing) {
+                (Thing::File, Thing::File) => files(left, right, &item.rel, a, b, opt, cancel)?,
+                // The time of a link says nothing about where it leads.
+                (Thing::Link(x), Thing::Link(y)) if x == y => Action::Equal,
+                (Thing::Link(_), Thing::Link(_)) if opt.asymmetric => Action::ToRight,
+                _ => Action::Unknown,
+            },
         };
-        out.push(SyncItem { rel, left: l, right: r, action });
+        out.push(item);
     }
     Ok(out)
+}
+
+fn files(
+    left: &Path,
+    right: &Path,
+    rel: &Path,
+    a: &Stat,
+    b: &Stat,
+    opt: &SyncOptions,
+    cancel: &AtomicBool,
+) -> io::Result<Action> {
+    let gap = match a.modified.duration_since(b.modified) {
+        Ok(d) => d,
+        Err(e) => e.duration(),
+    };
+    let same_date = opt.ignore_date || gap <= TOLERANCE;
+    let equal = a.size == b.size
+        && if opt.by_content {
+            same_content(&left.join(rel), &right.join(rel), cancel)?
+        } else {
+            same_date
+        };
+    Ok(if equal {
+        Action::Equal
+    } else if opt.asymmetric {
+        Action::ToRight
+    } else if same_date {
+        Action::Unknown
+    } else if a.modified > b.modified {
+        Action::ToRight
+    } else {
+        Action::ToLeft
+    })
+}
+
+#[derive(Default)]
+struct Side {
+    items: Vec<(PathBuf, Stat)>,
+    /// Those that the masks leave out.
+    links: Vec<(PathBuf, Stat)>,
+    folders: Vec<(PathBuf, SystemTime)>,
 }
 
 fn collect(
@@ -140,7 +206,7 @@ fn collect(
     subdirs: bool,
     masks: &MaskList,
     cancel: &AtomicBool,
-    add: &mut dyn FnMut(PathBuf, Stat),
+    out: &mut Side,
 ) -> io::Result<()> {
     for item in fs::read_dir(root.join(rel))? {
         if cancel.load(Ordering::Relaxed) {
@@ -149,16 +215,19 @@ fn collect(
         let item = item?;
         let meta = item.metadata()?;
         let rel = rel.join(item.file_name());
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let wanted = masks.matches(&fs::show_name(&item.file_name()));
         if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
+            let to = fs::read_link(root.join(&rel))?;
+            let list = if wanted { &mut out.items } else { &mut out.links };
+            list.push((rel, Stat { thing: Thing::Link(to), size: 0, modified }));
+        } else if meta.is_dir() {
             if subdirs {
-                collect(root, &rel, subdirs, masks, cancel, add)?;
+                collect(root, &rel, subdirs, masks, cancel, out)?;
             }
-        } else if masks.matches(&fs::show_name(&item.file_name())) {
-            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            add(rel, Stat { size: meta.len(), modified });
+            out.folders.push((rel, modified));
+        } else if wanted {
+            out.items.push((rel, Stat { thing: Thing::File, size: meta.len(), modified }));
         }
     }
     Ok(())
@@ -255,6 +324,33 @@ mod tests {
         assert_eq!(marks, [false, true, false, false, true]);
         assert_eq!(rows[1].right, Some((2, "X".into())));
         assert_eq!(rows[4].left, None);
+    }
+
+    /// Links are compared themselves, nothing is done behind them.
+    #[test]
+    fn links() {
+        let t = tempfile::tempdir().unwrap();
+        let (l, r, out) = (t.path().join("l"), t.path().join("r"), t.path().join("out"));
+        for d in [&l, &r, &out] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(out.join("guard"), "1").unwrap();
+        let link = |at: PathBuf| crate::fsutil::tests::link_dir(&out, &at);
+        link(l.join("only"));
+        link(l.join("both"));
+        link(r.join("both"));
+        // A link on one side and a folder on the other one.
+        link(l.join("mixed"));
+        fs::create_dir_all(r.join("mixed")).unwrap();
+        fs::write(r.join("mixed/inside"), "2").unwrap();
+        let mut opt = SyncOptions { subdirs: true, by_content: true, ignore_date: false, asymmetric: false, masks: String::new() };
+        for asymmetric in [false, true] {
+            opt.asymmetric = asymmetric;
+            let items = scan(&l, &r, &opt, &AtomicBool::new(false)).unwrap();
+            let list: Vec<(String, Action)> = items.iter().map(|i| (i.rel.to_string_lossy().into_owned(), i.action)).collect();
+            let expected = [("both", Action::Equal), ("mixed", Action::Unknown), ("only", Action::ToRight)];
+            assert_eq!(list, expected.map(|(n, a)| (n.to_string(), a)), "{asymmetric}");
+        }
     }
 
     #[test]

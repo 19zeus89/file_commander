@@ -100,6 +100,34 @@ impl Location {
         }
     }
 
+    /// Where a file of the results lies: they come from many folders and may have
+    /// the same name. `None` where all files are in one folder.
+    pub fn place(&self, file: &Path) -> Option<String> {
+        let Location::Results { origin, .. } = self else { return None };
+        let dir = fs::parent(file)?;
+        Some(match dir.strip_prefix(origin) {
+            Ok(rel) if rel.as_os_str().is_empty() => ".".into(),
+            Ok(rel) if !fs::is_remote(dir) => fs::show_name(rel.as_os_str()),
+            _ => fs::show(dir),
+        })
+    }
+
+    /// The same for a short line: from the folder of the search on.
+    pub fn short_label(&self, e: &Entry) -> String {
+        match self.place(&e.path).filter(|p| p != ".") {
+            Some(place) => format!("{place}{}{}", std::path::MAIN_SEPARATOR, e.name),
+            None => e.name.clone(),
+        }
+    }
+
+    /// What tells the user which file it is.
+    pub fn label(&self, e: &Entry) -> String {
+        match self {
+            Location::Results { .. } => fs::show(&e.path),
+            _ => e.name.clone(),
+        }
+    }
+
     pub fn is_archive(&self) -> bool {
         matches!(self, Location::Archive { .. })
     }
@@ -282,6 +310,22 @@ mod tests {
         assert_eq!(resolve_input(&far, "~"), dirs::home_dir().unwrap());
         let here = base.join("file");
         assert_eq!(resolve_input(&far, &here.display().to_string()), here);
+    }
+
+    #[test]
+    fn places_of_results() {
+        let root = PathBuf::from(if cfg!(windows) { "C:\\x" } else { "/x" });
+        let loc = Location::Results { title: "t".into(), items: Default::default(), origin: root.join("a") };
+        let place = |p: PathBuf| loc.place(&p);
+        assert_eq!(place(root.join("a/f")).unwrap(), ".");
+        assert_eq!(place(root.join("a").join("b").join("c").join("f")).unwrap(), PathBuf::from("b").join("c").display().to_string());
+        assert_eq!(place(root.join("other/f")).unwrap(), root.join("other").display().to_string());
+        assert_eq!(Location::Local(root.clone()).place(&root.join("f")), None);
+        let mut e = Entry::parent(root.join("a").join("b").join("f"));
+        e.name = "f".into();
+        assert_eq!(loc.short_label(&e), PathBuf::from("b").join("f").display().to_string());
+        assert_eq!(loc.label(&e), e.path.display().to_string());
+        assert_eq!(Location::Local(root).label(&e), "f");
     }
 
     #[test]

@@ -3,14 +3,16 @@
 
 use crate::archive::{self, PackOptions};
 use crate::format::{date_seconds, grouped};
-use crate::{checksum, fsutil, tr};
-use std::collections::VecDeque;
+use crate::{checksum, fsutil, threads, tr};
+use std::cell::Cell;
+use std::collections::{HashSet, VecDeque};
 use crate::fs::{self, File};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 /// The user pressed Cancel.
@@ -49,6 +51,8 @@ pub enum Answer {
     Retry,
     Skip,
     SkipAll,
+    /// Of a link: what it leads to instead of the link.
+    Contents,
     Password(String),
     Cancel,
 }
@@ -66,6 +70,8 @@ pub enum Question {
     Error { path: PathBuf, message: String },
     NoSpace { need: u64, free: u64 },
     Password { file: PathBuf },
+    /// The link cannot be made there.
+    Link { path: PathBuf, target: PathBuf, message: String },
 }
 
 impl Question {
@@ -75,6 +81,7 @@ impl Question {
             Question::Error { .. } => tr("Error"),
             Question::NoSpace { .. } => tr("Not enough free space"),
             Question::Password { .. } => tr("Password required"),
+            Question::Link { .. } => tr("The link cannot be created here"),
         }
     }
 
@@ -101,6 +108,9 @@ impl Question {
                 crate::format::human(*free)
             ),
             Question::Password { file } => fs::show(&file),
+            Question::Link { path, target, message } => {
+                format!("{}\n→ {}\n\n{message}", fs::show(path), fs::show(target))
+            }
         }
     }
 
@@ -126,6 +136,17 @@ impl Question {
                 (tr("Skip all"), A::SkipAll),
                 (tr("Cancel"), A::Cancel),
             ],
+            Question::Link { path, .. } => {
+                let mut all = vec![
+                    (tr("Retry"), A::Retry),
+                    (tr("Copy the contents"), A::Contents),
+                    (tr("Skip"), A::Skip),
+                    (tr("Skip all"), A::SkipAll),
+                    (tr("Cancel"), A::Cancel),
+                ];
+                all.retain(|b| b.1 != A::Contents || fs::metadata(path).is_ok());
+                all
+            }
             Question::NoSpace { .. } => vec![
                 (tr("Retry"), A::Retry),
                 (tr("Continue anyway"), A::Skip),
@@ -216,6 +237,25 @@ struct Shared {
     wake: Condvar,
     cancel: AtomicBool,
     paused: AtomicBool,
+    /// What the user has decided for all the following files.
+    rules: Mutex<Rules>,
+    /// Belongs to the thread whose question is on the screen.
+    asking: Mutex<()>,
+    /// When and at how many bytes the speed was measured last.
+    mark: Mutex<(Instant, u64)>,
+    /// The thread whose file is shown, 0 if it is done with it.
+    shown: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+struct Rules {
+    exists: Exists,
+    skip_errors: bool,
+}
+
+/// A thread that has failed leaves nothing half done under these locks.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,6 +393,10 @@ impl Op {
             wake: Condvar::new(),
             cancel: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            rules: Mutex::new(Rules { exists: Exists::Ask, skip_errors: false }),
+            asking: Mutex::new(()),
+            mark: Mutex::new((Instant::now(), 0)),
+            shown: AtomicU64::new(0),
         });
         let op = Op {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -366,12 +410,7 @@ impl Op {
             QUEUE.lock().unwrap().push_back(id);
         }
         std::thread::spawn(move || {
-            let mut ctx = Ctx {
-                shared,
-                exists: Exists::Ask,
-                skip_errors: false,
-                mark: (Instant::now(), 0),
-            };
+            let mut ctx = Ctx::new(shared);
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if queued {
                     while QUEUE.lock().unwrap().front() != Some(&id) {
@@ -398,7 +437,15 @@ impl Op {
     }
 
     pub fn snapshot(&self) -> Progress {
-        self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let mut s = lock(&self.shared.state).clone();
+        // Some of the threads may still be at work then.
+        s.phase = match s.phase {
+            Phase::Finished => Phase::Finished,
+            _ if s.question.is_some() => Phase::Waiting,
+            _ if self.is_paused() => Phase::Paused,
+            p => p,
+        };
+        s
     }
 
     pub fn is_finished(&self) -> bool {
@@ -445,22 +492,36 @@ pub enum ExistsChoice {
     Skip,
 }
 
-/// State of a running operation, seen from its own thread.
+/// State of a running operation, seen from one of its threads.
 pub struct Ctx {
     shared: Arc<Shared>,
-    exists: Exists,
-    skip_errors: bool,
-    /// When and at how many bytes the speed was measured last.
-    mark: (Instant, u64),
+    /// Which thread it is.
+    id: u64,
+    /// How much of the file this thread has done.
+    file_done: u64,
 }
 
 impl Ctx {
-    fn state(&self) -> std::sync::MutexGuard<'_, Progress> {
-        self.shared.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn new(shared: Arc<Shared>) -> Ctx {
+        Ctx { shared, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), file_done: 0 }
+    }
+
+    fn state(&self) -> MutexGuard<'_, Progress> {
+        lock(&self.shared.state)
     }
 
     fn phase(&self, p: Phase) {
         self.state().phase = p;
+    }
+
+    fn set_exists(&self, e: Exists) {
+        lock(&self.shared.rules).exists = e;
+    }
+
+    /// The time until now does not count for the speed.
+    fn restart_clock(&self) {
+        let done = self.state().bytes_done;
+        *lock(&self.shared.mark) = (Instant::now(), done);
     }
 
     /// Stops on cancel and sleeps while paused.
@@ -469,47 +530,53 @@ impl Ctx {
             return Err(Cancelled);
         }
         if self.shared.paused.load(Ordering::Relaxed) {
-            let before = std::mem::replace(&mut self.state().phase, Phase::Paused);
-            let mut guard = self.shared.answer.lock().unwrap();
+            let mut guard = lock(&self.shared.answer);
             while self.shared.paused.load(Ordering::SeqCst)
                 && !self.shared.cancel.load(Ordering::SeqCst)
             {
                 guard = self.shared.wake.wait_timeout(guard, Duration::from_millis(200)).unwrap().0;
             }
             drop(guard);
-            self.phase(before);
-            let done = self.state().bytes_done;
-            self.mark = (Instant::now(), done);
+            self.restart_clock();
             return self.check();
         }
         Ok(())
     }
 
     pub fn ask(&mut self, q: Question) -> Result<Answer, Cancelled> {
-        *self.shared.answer.lock().unwrap() = None;
-        let before = {
-            let mut s = self.state();
-            s.question = Some(q);
-            std::mem::replace(&mut s.phase, Phase::Waiting)
-        };
-        let mut guard = self.shared.answer.lock().unwrap();
+        self.ask_unless(q, |_| false).map(|a| a.expect("asked"))
+    }
+
+    /// Several threads may have a question; they ask one after the other. `None`
+    /// if the user has decided about all of them in the meantime.
+    fn ask_unless(&mut self, q: Question, decided: fn(&Rules) -> bool) -> Result<Option<Answer>, Cancelled> {
+        let shared = self.shared.clone();
+        let _turn = lock(&shared.asking);
+        if decided(&lock(&shared.rules)) {
+            return Ok(None);
+        }
+        *lock(&shared.answer) = None;
+        self.state().question = Some(q);
+        let mut guard = lock(&shared.answer);
         let answer = loop {
-            if self.shared.cancel.load(Ordering::SeqCst) {
+            if shared.cancel.load(Ordering::SeqCst) {
                 break Answer::Cancel;
             }
             if let Some(a) = guard.take() {
                 break a;
             }
-            guard = self.shared.wake.wait(guard).unwrap();
+            guard = shared.wake.wait(guard).unwrap();
         };
         drop(guard);
-        let mut s = self.state();
-        s.question = None;
-        s.phase = before;
-        let done = s.bytes_done;
-        drop(s);
-        self.mark = (Instant::now(), done);
-        if answer == Answer::Cancel { Err(Cancelled) } else { Ok(answer) }
+        self.state().question = None;
+        self.restart_clock();
+        match answer {
+            Answer::Cancel => return Err(Cancelled),
+            Answer::Exists(e, true) => self.set_exists(e),
+            Answer::SkipAll => lock(&shared.rules).skip_errors = true,
+            _ => {}
+        }
+        Ok(Some(answer))
     }
 
     pub fn ask_password(&mut self, file: &Path) -> Result<String, Cancelled> {
@@ -533,16 +600,45 @@ impl Ctx {
     }
 
     pub fn start_file(&mut self, from: &Path, to: &Path, size: u64) {
-        let mut s = self.state();
+        self.file_done = 0;
+        let mut s = lock(&self.shared.state);
         s.phase = Phase::Running;
-        s.source = fs::show(&from);
-        s.target = fs::show(&to);
-        s.file_total = size;
-        s.file_done = 0;
+        // Of several files at once the largest one is shown.
+        let shown = self.shared.shown.load(Ordering::Relaxed);
+        if shown == 0 || shown == self.id || size >= s.file_total {
+            self.shared.shown.store(self.id, Ordering::Relaxed);
+            s.source = fs::show(&from);
+            s.target = fs::show(&to);
+            s.file_total = size;
+            s.file_done = 0;
+        }
+    }
+
+    fn is_shown(&self) -> bool {
+        self.shared.shown.load(Ordering::Relaxed) == self.id
+    }
+
+    fn leave_file(&self) {
+        let _ = self.shared.shown.compare_exchange(self.id, 0, Ordering::Relaxed, Ordering::Relaxed);
     }
 
     pub fn finish_file(&mut self) {
         self.state().files_done += 1;
+        self.leave_file();
+    }
+
+    /// A retry starts from the beginning.
+    fn restart_file(&mut self) {
+        let done = std::mem::take(&mut self.file_done);
+        let mut s = self.state();
+        s.bytes_done = s.bytes_done.saturating_sub(done);
+        if self.is_shown() {
+            s.file_done = 0;
+        }
+        drop(s);
+        if done > 0 {
+            self.restart_clock();
+        }
     }
 
     /// The file will not be processed, so it no longer counts.
@@ -550,20 +646,23 @@ impl Ctx {
         let mut s = self.state();
         s.files_total = s.files_total.saturating_sub(1);
         s.bytes_total = s.bytes_total.saturating_sub(size);
+        drop(s);
+        self.leave_file();
     }
 
     pub fn add_bytes(&mut self, n: u64) {
-        let (since, at) = self.mark;
-        let mut s = self.state();
+        self.file_done += n;
+        let mut s = lock(&self.shared.state);
         s.bytes_done += n;
-        s.file_done += n;
-        let elapsed = since.elapsed().as_secs_f64();
+        if self.is_shown() {
+            s.file_done += n;
+        }
+        let mut mark = lock(&self.shared.mark);
+        let elapsed = mark.0.elapsed().as_secs_f64();
         if elapsed >= 0.5 {
-            let now = (s.bytes_done - at.min(s.bytes_done)) as f64 / elapsed;
+            let now = (s.bytes_done - mark.1.min(s.bytes_done)) as f64 / elapsed;
             s.speed = if s.speed == 0.0 { now } else { s.speed * 0.6 + now * 0.4 };
-            let done = s.bytes_done;
-            drop(s);
-            self.mark = (Instant::now(), done);
+            *mark = (Instant::now(), s.bytes_done);
         }
     }
 
@@ -593,13 +692,9 @@ impl Ctx {
                 Err(PumpError::Cancelled) => return Err(Cancelled),
                 Err(PumpError::Io(e)) => e,
             };
-            if !self.skip_errors {
-                let q = Question::Error { path: path.to_path_buf(), message: describe(&e) };
-                match self.ask(q)? {
-                    Answer::Retry => continue,
-                    Answer::SkipAll => self.skip_errors = true,
-                    _ => {}
-                }
+            let q = Question::Error { path: path.to_path_buf(), message: describe(&e) };
+            if self.ask_unless(q, |r| r.skip_errors)? == Some(Answer::Retry) {
+                continue;
             }
             self.fail(path, &e);
             return Ok(None);
@@ -656,17 +751,12 @@ impl Ctx {
                 size: meta.len(),
                 modified: meta.modified().ok(),
             };
-            let mut policy = self.exists;
+            let mut policy = lock(&self.shared.rules).exists;
             if policy == Exists::Ask {
                 let source = FileInfo { path: source.to_path_buf(), size, modified };
                 let q = Question::FileExists { source, target: old.clone() };
                 match self.ask(q)? {
-                    Answer::Exists(p, all) => {
-                        if all {
-                            self.exists = p;
-                        }
-                        policy = p;
-                    }
+                    Answer::Exists(p, _) => policy = p,
                     Answer::Rename(name) => {
                         // The new name may be taken too, so look again.
                         if !name.is_empty() && !name.contains(['/', '\\']) {
@@ -743,12 +833,12 @@ pub fn parse_target(base: &Path, text: &str, sources: usize) -> (PathBuf, Option
 fn run(ctx: &mut Ctx, job: Job) -> Result<(), Cancelled> {
     match job {
         Job::Copy { sources, dest, rename, exists, moving } => {
-            ctx.exists = exists;
+            ctx.set_exists(exists);
             copy_all(ctx, sources, &dest, rename.as_deref(), moving)
         }
         Job::Delete { paths, mode } => delete_all(ctx, &paths, mode),
         Job::Extract { file, base, picks, dest, exists } => {
-            ctx.exists = exists;
+            ctx.set_exists(exists);
             archive::extract(ctx, &file, &base, &picks, &dest)
         }
         Job::Pack { sources, target, prefix, options, moving } => {
@@ -815,6 +905,191 @@ fn scan(ctx: &mut Ctx, path: &Path, files: &mut u64, bytes: &mut u64) -> Result<
     Ok(())
 }
 
+// ------------------------------------------------------------ Several threads
+
+/// One file for one of the threads.
+struct Step {
+    src: PathBuf,
+    size: u64,
+    what: What,
+    /// The folder that waits for it.
+    folder: Option<Arc<Folder>>,
+}
+
+enum What {
+    Copy { to: PathBuf, append: bool, moving: bool, meta: fs::Metadata, _taken: Taken },
+    Delete { wipe: bool },
+}
+
+impl Step {
+    fn run(self, ctx: &mut Ctx) -> Result<(), Cancelled> {
+        ctx.check()?;
+        let ok = match &self.what {
+            What::Copy { to, append, moving, meta, .. } => copy_file(ctx, &self.src, to, *append, *moving, meta)?,
+            What::Delete { wipe } => delete_file(ctx, &self.src, self.size, *wipe)?,
+        };
+        let folder = self.folder.clone();
+        // Another file may want the name now.
+        drop(self);
+        Folder::done(ctx, folder, ok)
+    }
+}
+
+/// A folder is finished after all that is in it, by the thread that comes last.
+struct Folder {
+    up: Option<Arc<Folder>>,
+    /// The entries that are not done yet, and one for the thread that lists them.
+    left: AtomicUsize,
+    complete: AtomicBool,
+    /// Gets and returns whether everything has gone well.
+    end: Box<dyn Fn(&mut Ctx, bool) -> Result<bool, Cancelled> + Send + Sync>,
+}
+
+impl Folder {
+    fn new(
+        up: Option<Arc<Folder>>,
+        end: impl Fn(&mut Ctx, bool) -> Result<bool, Cancelled> + Send + Sync + 'static,
+    ) -> Arc<Folder> {
+        Arc::new(Folder { up, left: AtomicUsize::new(1), complete: AtomicBool::new(true), end: Box::new(end) })
+    }
+
+    /// For one more entry.
+    fn wait_for_one(self: &Arc<Self>) -> Option<Arc<Folder>> {
+        self.left.fetch_add(1, Ordering::Relaxed);
+        Some(self.clone())
+    }
+
+    fn done(ctx: &mut Ctx, folder: Option<Arc<Folder>>, ok: bool) -> Result<(), Cancelled> {
+        let (mut next, mut ok) = (folder, ok);
+        while let Some(f) = next {
+            if !ok {
+                f.complete.store(false, Ordering::Relaxed);
+            }
+            if f.left.fetch_sub(1, Ordering::AcqRel) != 1 {
+                return Ok(());
+            }
+            ok = (f.end)(ctx, f.complete.load(Ordering::Relaxed))?;
+            next = f.up.clone();
+        }
+        Ok(())
+    }
+}
+
+/// The files that are being written. Two sources may have the same name, and the
+/// second one has to see that the first one is there.
+#[derive(Default)]
+struct Busy {
+    names: Mutex<HashSet<String>>,
+    free: Condvar,
+}
+
+impl Busy {
+    fn key(path: &Path) -> String {
+        path.to_string_lossy().to_lowercase()
+    }
+
+    /// Returns whether it was busy.
+    fn wait(&self, path: &Path) -> bool {
+        let key = Self::key(path);
+        let mut names = lock(&self.names);
+        let busy = names.contains(&key);
+        while names.contains(&key) {
+            names = self.free.wait(names).unwrap_or_else(|e| e.into_inner());
+        }
+        busy
+    }
+
+    fn take(self: &Arc<Self>, path: &Path) -> Taken {
+        let key = Self::key(path);
+        lock(&self.names).insert(key.clone());
+        Taken { busy: self.clone(), key }
+    }
+}
+
+struct Taken {
+    busy: Arc<Busy>,
+    key: String,
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        lock(&self.busy.names).remove(&self.key);
+        self.busy.free.notify_all();
+    }
+}
+
+/// Takes the files that have been found and does them now or in other threads.
+struct Crew<'a> {
+    give: &'a dyn Fn(&mut Ctx, Step) -> Result<(), Cancelled>,
+    busy: Arc<Busy>,
+    /// Turns off when the places are on different drives.
+    renames: Cell<bool>,
+}
+
+/// `walk` finds the files, asks about them in their order and gives them to the
+/// crew. Everything is done when this returns.
+fn with_crew(
+    ctx: &mut Ctx,
+    count: usize,
+    walk: impl FnOnce(&mut Ctx, &Crew) -> Result<(), Cancelled>,
+) -> Result<(), Cancelled> {
+    let busy = Arc::new(Busy::default());
+    if count <= 1 {
+        return walk(ctx, &Crew { give: &|ctx, step| step.run(ctx), busy, renames: Cell::new(true) });
+    }
+    let (steps, list): (SyncSender<Step>, Receiver<Step>) = sync_channel(count * 2);
+    let list = Mutex::new(list);
+    let stopped = AtomicBool::new(false);
+    let broken = Mutex::new(None);
+    // Small files go together, a large one goes alone.
+    let turn = RwLock::new(());
+    let work = |ctx: &mut Ctx| loop {
+        let step = lock(&list).recv();
+        let Ok(step) = step else { return };
+        let large = step.size > threads::LARGE;
+        let _alone = large.then(|| turn.write().unwrap_or_else(|e| e.into_inner()));
+        let _together = (!large).then(|| turn.read().unwrap_or_else(|e| e.into_inner()));
+        // A thread that is gone would let the others wait for it.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.run(ctx)));
+        let ok = matches!(res, Ok(Ok(())));
+        if let Err(e) = res {
+            *lock(&broken) = Some(e);
+        }
+        if !ok {
+            stopped.store(true, Ordering::Relaxed);
+            // The answer to a question stops the others, too.
+            ctx.shared.cancel.store(true, Ordering::SeqCst);
+            drop(lock(&ctx.shared.answer));
+            ctx.shared.wake.notify_all();
+        }
+    };
+    let walked = std::thread::scope(|s| {
+        for _ in 0..count {
+            let mut own = Ctx::new(ctx.shared.clone());
+            let work = &work;
+            s.spawn(move || work(&mut own));
+        }
+        let give = |ctx: &mut Ctx, step: Step| {
+            ctx.check()?;
+            steps.send(step).map_err(|_| Cancelled)
+        };
+        let res = walk(ctx, &Crew { give: &give, busy, renames: Cell::new(true) });
+        if res.is_err() {
+            ctx.shared.cancel.store(true, Ordering::SeqCst);
+        }
+        drop(steps);
+        res
+    });
+    if let Some(e) = lock(&broken).take() {
+        std::panic::resume_unwind(e);
+    }
+    if stopped.load(Ordering::Relaxed) { Err(Cancelled) } else { walked }
+}
+
+fn threads_for<'a>(places: impl Iterator<Item = &'a Path>) -> usize {
+    places.map(threads::at).min().unwrap_or(1)
+}
+
 fn copy_all(
     ctx: &mut Ctx,
     sources: Vec<PathBuf>,
@@ -865,10 +1140,10 @@ fn copy_all(
             break;
         }
     }
-    for (src, to) in &todo {
-        copy_item(ctx, src, to, moving)?;
-    }
-    Ok(())
+    let count = threads_for(todo.iter().map(|t| &*t.0).chain([dest]));
+    with_crew(ctx, count, |ctx, crew| {
+        todo.iter().try_for_each(|(src, to)| copy_item(ctx, crew, src, to, moving, None))
+    })
 }
 
 /// Operations that would destroy the source.
@@ -882,112 +1157,214 @@ fn refuse(src: &Path, to: &Path, moving: bool) -> Option<io::Error> {
         let renames = moving && src.file_name() != to.file_name() && src.parent() == to.parent();
         return if renames { None } else { bad("The source and the target are the same file") };
     }
-    if fs::is_dir(src) && fsutil::is_inside(to, src) {
+    let real_dir = fs::symlink_metadata(src).is_ok_and(|m| is_real_dir(&m));
+    if real_dir && fsutil::is_inside(to, src) {
         return bad("A directory cannot be placed inside itself");
     }
     None
 }
 
-/// Returns whether the item was copied completely.
-fn copy_item(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool) -> Result<bool, Cancelled> {
+/// The folder gets to know whether the item was copied completely.
+fn copy_item(
+    ctx: &mut Ctx,
+    crew: &Crew,
+    src: &Path,
+    to: &Path,
+    moving: bool,
+    folder: Option<Arc<Folder>>,
+) -> Result<(), Cancelled> {
     ctx.check()?;
+    crew.busy.wait(to);
     let Some(meta) = ctx.attempt_io(src, || fs::symlink_metadata(src))? else {
-        return Ok(false);
+        return Folder::done(ctx, folder, false);
     };
     if meta.file_type().is_symlink() {
         if fs::host(src) == fs::host(to) {
-            return copy_link(ctx, src, to, moving);
+            return match copy_link(ctx, src, to, moving)? {
+                Linked::Done(ok) => Folder::done(ctx, folder, ok),
+                Linked::Contents => copy_contents(ctx, crew, src, to, folder),
+            };
         }
         // It would lead nowhere on another computer.
         return match fs::metadata(src) {
-            Ok(meta) if meta.is_file() => copy_file(ctx, src, to, moving, &meta),
+            Ok(meta) if meta.is_file() => give_file(ctx, crew, src, to, moving, meta, folder),
             _ => {
                 ctx.note(format!("{}: {}", tr("Symbolic link skipped"), fs::show(src)));
                 ctx.skip_file(0);
-                Ok(false)
+                Folder::done(ctx, folder, false)
             }
         };
     }
     if meta.is_dir() {
-        return copy_dir(ctx, src, to, moving, &meta);
+        return copy_dir(ctx, crew, src, to, moving, meta, folder);
     }
-    copy_file(ctx, src, to, moving, &meta)
+    give_file(ctx, crew, src, to, moving, meta, folder)
 }
 
 fn copy_dir(
     ctx: &mut Ctx,
+    crew: &Crew,
     src: &Path,
     to: &Path,
     moving: bool,
-    meta: &fs::Metadata,
-) -> Result<bool, Cancelled> {
+    meta: fs::Metadata,
+    up: Option<Arc<Folder>>,
+) -> Result<(), Cancelled> {
     let made = ctx.attempt_io(to, || match fs::create_dir(to) {
         Err(_) if fs::is_dir(to) => Ok(false),
         r => r.map(|()| true),
     })?;
-    let Some(created) = made else { return Ok(false) };
-    let Some(items) = ctx.attempt_io(src, || {
-        fs::read_dir(src)?.map(|i| i.map(|i| i.path())).collect::<io::Result<Vec<_>>>()
-    })?
-    else {
-        return Ok(false);
+    let Some(created) = made else { return Folder::done(ctx, up, false) };
+    let Some(items) = ctx.attempt_io(src, || list(src))? else {
+        return Folder::done(ctx, up, false);
     };
-    let mut complete = true;
+    let (from, target) = (src.to_path_buf(), to.to_path_buf());
+    let folder = Folder::new(up, move |ctx, complete| {
+        if created {
+            let _ = fsutil::copy_attributes(&from, &target, &meta);
+        }
+        if moving && complete {
+            return Ok(ctx.attempt_io(&from, || fsutil::remove_dir(&from))?.is_some());
+        }
+        Ok(complete)
+    });
     for item in items {
         let target = to.join(fs::fitting_name(item.file_name().unwrap_or_default(), to));
-        complete &= copy_item(ctx, &item, &target, moving)?;
+        copy_item(ctx, crew, &item, &target, moving, folder.wait_for_one())?;
     }
-    if created {
-        let _ = fsutil::copy_attributes(src, to, meta);
-    }
-    if moving && complete {
-        complete = ctx.attempt_io(src, || fsutil::remove_dir(src))?.is_some();
-    }
-    Ok(complete)
+    Folder::done(ctx, Some(folder), true)
 }
 
-fn copy_link(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool) -> Result<bool, Cancelled> {
+fn list(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    fs::read_dir(dir)?.map(|i| i.map(|i| i.path())).collect()
+}
+
+enum Linked {
+    /// And whether it is there.
+    Done(bool),
+    /// The user wants the contents instead.
+    Contents,
+}
+
+fn copy_link(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool) -> Result<Linked, Cancelled> {
     ctx.start_file(src, to, 0);
     let to = match ctx.resolve_exists(src, 0, None, to.to_path_buf())? {
         ExistsChoice::Write(p) => p,
         _ => {
             ctx.skip_file(0);
-            return Ok(false);
+            return Ok(Linked::Done(false));
         }
     };
-    let done = ctx.attempt_io(src, || {
-        if fs::symlink_metadata(&to).is_ok() {
-            fsutil::remove_file(&to)?;
+    loop {
+        let e = match put_link(src, &to, moving) {
+            Ok(()) => break,
+            Err(e) => e,
+        };
+        let q = Question::Link {
+            path: src.to_path_buf(),
+            target: fs::read_link(src).unwrap_or_default(),
+            message: describe(&e),
+        };
+        match ctx.ask_unless(q, |r| r.skip_errors)? {
+            Some(Answer::Retry) => continue,
+            Some(Answer::Contents) => return Ok(Linked::Contents),
+            _ => {}
         }
-        if moving && fs::rename(src, &to).is_ok() {
-            return Ok(());
-        }
-        let target = fs::read_link(src)?;
-        fs::symlink(&target, &to, fs::is_dir(src))?;
-        if moving { fsutil::remove_file(src) } else { Ok(()) }
-    })?;
+        ctx.fail(src, &e);
+        ctx.skip_file(0);
+        return Ok(Linked::Done(false));
+    }
     ctx.finish_file();
-    Ok(done.is_some())
+    let gone = !moving || ctx.attempt_io(src, || match fs::symlink_metadata(src) {
+        Ok(_) => fsutil::remove_file(src),
+        Err(_) => Ok(()),
+    })?.is_some();
+    Ok(Linked::Done(gone))
 }
 
-fn copy_file(
+/// What is at `to` goes only when the new link is ready.
+fn put_link(src: &Path, to: &Path, moving: bool) -> io::Result<()> {
+    // Like a drive without links, or a user without the right to make them.
+    #[cfg(test)]
+    if to.to_string_lossy().contains("no-links-here") {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if moving && fs::rename(src, to).is_ok() {
+        return Ok(());
+    }
+    if fs::symlink_metadata(to).is_err() {
+        return fsutil::copy_link(src, to);
+    }
+    let new = fsutil::aside(to);
+    fsutil::copy_link(src, &new)?;
+    replace(&new, to)
+}
+
+/// Puts something finished in the place of a file or a link, which goes last.
+fn replace(new: &Path, to: &Path) -> io::Result<()> {
+    let old = fsutil::aside(to);
+    let done = fs::rename(to, &old).and_then(|()| {
+        fs::rename(new, to).inspect_err(|_| {
+            let _ = fs::rename(&old, to);
+        })
+    });
+    if done.is_err() {
+        let _ = fsutil::remove_file(new);
+        return done;
+    }
+    fsutil::remove_file(&old)
+}
+
+/// Copies what a link leads to. The link stays, even if it should be moved: the
+/// files behind it belong to another place.
+fn copy_contents(
     ctx: &mut Ctx,
+    crew: &Crew,
+    link: &Path,
+    to: &Path,
+    up: Option<Arc<Folder>>,
+) -> Result<(), Cancelled> {
+    let Some(meta) = ctx.attempt_io(link, || fs::metadata(link))? else {
+        return Folder::done(ctx, up, false);
+    };
+    let up = Folder::new(up, |_, _| Ok(false));
+    if !meta.is_dir() {
+        give_file(ctx, crew, link, to, false, meta, up.wait_for_one())?;
+    } else if fsutil::is_inside(to, link) {
+        let e = io::Error::new(io::ErrorKind::InvalidInput, tr("A directory cannot be placed inside itself"));
+        ctx.fail(link, &e);
+    } else {
+        copy_dir(ctx, crew, link, to, false, meta, up.wait_for_one())?;
+    }
+    Folder::done(ctx, Some(up), false)
+}
+
+/// Finds out where the file goes and lets the crew copy it.
+fn give_file(
+    ctx: &mut Ctx,
+    crew: &Crew,
     src: &Path,
     to: &Path,
     moving: bool,
-    meta: &fs::Metadata,
-) -> Result<bool, Cancelled> {
+    meta: fs::Metadata,
+    folder: Option<Arc<Folder>>,
+) -> Result<(), Cancelled> {
     let size = meta.len();
-    ctx.start_file(src, to, size);
-    let (to, append) =
-        match ctx.resolve_exists(src, size, meta.modified().ok(), to.to_path_buf())? {
+    let (to, append) = loop {
+        let choice = ctx.resolve_exists(src, size, meta.modified().ok(), to.to_path_buf())?;
+        let (path, append) = match choice {
             ExistsChoice::Write(p) => (p, false),
             ExistsChoice::Append(p) => (p, true),
             ExistsChoice::Skip => {
                 ctx.skip_file(size);
-                return Ok(false);
+                return Folder::done(ctx, folder, false);
             }
         };
+        // Another file has got the new name a moment ago.
+        if !crew.busy.wait(&path) {
+            break (path, append);
+        }
+    };
     if fsutil::same_file(src, &to) {
         let e = io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -995,36 +1372,68 @@ fn copy_file(
         );
         ctx.fail(src, &e);
         ctx.skip_file(size);
-        return Ok(false);
+        return Folder::done(ctx, folder, false);
     }
-    let done = ctx.attempt(src, |ctx| {
-        // A retry starts from the beginning.
-        let already = {
-            let mut s = ctx.state();
-            s.bytes_done -= s.file_done.min(s.bytes_done);
-            s.file_done = 0;
-            s.bytes_done
-        };
-        ctx.mark = (Instant::now(), already);
-        if append {
-            return append_file(ctx, src, &to);
+    // The file system changes one name after the other; several threads would only
+    // be in the way of each other. Another computer is asked by the crew.
+    if moving && !append && crew.renames.get() && !fs::is_remote(src) && !fs::is_remote(&to) {
+        match fs::rename(src, &to) {
+            Ok(()) => {
+                ctx.start_file(src, &to, size);
+                ctx.add_bytes(size);
+                ctx.finish_file();
+                let ok = remove_moved(ctx, src)?;
+                return Folder::done(ctx, folder, ok);
+            }
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => crew.renames.set(false),
+            Err(_) => {}
         }
-        if moving && fs::rename(src, &to).is_ok() {
+    }
+    let what = What::Copy { _taken: crew.busy.take(&to), to, append, moving, meta };
+    (crew.give)(ctx, Step { src: src.to_path_buf(), size, what, folder })
+}
+
+fn copy_file(
+    ctx: &mut Ctx,
+    src: &Path,
+    to: &Path,
+    append: bool,
+    moving: bool,
+    meta: &fs::Metadata,
+) -> Result<bool, Cancelled> {
+    let size = meta.len();
+    ctx.start_file(src, to, size);
+    let done = ctx.attempt(src, |ctx| {
+        ctx.restart_file();
+        if append {
+            return append_file(ctx, src, to);
+        }
+        if moving && fs::is_remote(src) && fs::rename(src, to).is_ok() {
             ctx.add_bytes(size);
             return Ok(());
         }
-        fsutil::make_writable(&to);
-        fsutil::copy_data(ctx, src, &to, meta)
+        if fs::symlink_metadata(to).is_ok_and(|m| m.file_type().is_symlink()) {
+            // Writing would go through the link into its target.
+            let new = fsutil::aside(to);
+            fsutil::copy_data(ctx, src, &new, meta)?;
+            return replace(&new, to).map_err(PumpError::Io);
+        }
+        fsutil::make_writable(to);
+        fsutil::copy_data(ctx, src, to, meta)
     })?;
     if done.is_none() {
         ctx.skip_file(size);
         return Ok(false);
     }
     ctx.finish_file();
-    if moving && fs::symlink_metadata(src).is_ok() {
-        return Ok(ctx.attempt_io(src, || fsutil::remove_file(src))?.is_some());
+    if moving { remove_moved(ctx, src) } else { Ok(true) }
+}
+
+fn remove_moved(ctx: &mut Ctx, src: &Path) -> Result<bool, Cancelled> {
+    if fs::symlink_metadata(src).is_err() {
+        return Ok(true);
     }
-    Ok(true)
+    Ok(ctx.attempt_io(src, || fsutil::remove_file(src))?.is_some())
 }
 
 fn append_file(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<(), PumpError> {
@@ -1051,6 +1460,7 @@ fn delete_all(ctx: &mut Ctx, paths: &[PathBuf], mode: DeleteMode) -> Result<(), 
     }
     if mode == DeleteMode::Trash && !paths.iter().any(|p| fs::is_remote(p)) {
         ctx.set_totals(paths.len() as u64, 0);
+        // Several threads are not faster here.
         for p in paths {
             ctx.check()?;
             ctx.start_file(p, Path::new(""), 0);
@@ -1064,43 +1474,54 @@ fn delete_all(ctx: &mut Ctx, paths: &[PathBuf], mode: DeleteMode) -> Result<(), 
         scan(ctx, p, &mut files, &mut bytes)?;
     }
     ctx.set_totals(files, if mode == DeleteMode::Wipe { bytes } else { 0 });
-    for p in paths {
-        delete_item(ctx, p, mode)?;
-    }
-    Ok(())
+    let wipe = mode == DeleteMode::Wipe;
+    with_crew(ctx, threads_for(paths.iter().map(|p| &**p)), |ctx, crew| {
+        paths.iter().try_for_each(|p| delete_item(ctx, crew, p, wipe, None))
+    })
 }
 
-fn delete_item(ctx: &mut Ctx, path: &Path, mode: DeleteMode) -> Result<bool, Cancelled> {
+fn delete_item(
+    ctx: &mut Ctx,
+    crew: &Crew,
+    path: &Path,
+    wipe: bool,
+    up: Option<Arc<Folder>>,
+) -> Result<(), Cancelled> {
     ctx.check()?;
     let Some(meta) = ctx.attempt_io(path, || fs::symlink_metadata(path))? else {
-        return Ok(false);
+        return Folder::done(ctx, up, false);
     };
     // Links are removed themselves, their targets stay.
     if !is_real_dir(&meta) {
-        ctx.start_file(path, Path::new(""), meta.len());
-        let done = ctx.attempt(path, |ctx| {
-            if mode == DeleteMode::Wipe && meta.is_file() {
-                return wipe(ctx, path, meta.len());
-            }
-            fsutil::remove_file(path).map_err(PumpError::Io)
-        })?;
-        ctx.finish_file();
-        return Ok(done.is_some());
+        let wipe = wipe && meta.is_file();
+        // The size matters only if something is written.
+        let size = if wipe { meta.len() } else { 0 };
+        return (crew.give)(ctx, Step { src: path.to_path_buf(), size, what: What::Delete { wipe }, folder: up });
     }
-    let Some(items) = ctx.attempt_io(path, || {
-        fs::read_dir(path)?.map(|i| i.map(|i| i.path())).collect::<io::Result<Vec<_>>>()
-    })?
-    else {
-        return Ok(false);
+    let Some(items) = ctx.attempt_io(path, || list(path))? else {
+        return Folder::done(ctx, up, false);
     };
-    let mut empty = true;
+    let dir = path.to_path_buf();
+    let folder = Folder::new(up, move |ctx, empty| {
+        Ok(empty && ctx.attempt_io(&dir, || fsutil::remove_dir(&dir))?.is_some())
+    });
     for i in items {
-        empty &= delete_item(ctx, &i, mode)?;
+        delete_item(ctx, crew, &i, wipe, folder.wait_for_one())?;
     }
-    if !empty {
-        return Ok(false);
-    }
-    Ok(ctx.attempt_io(path, || fsutil::remove_dir(path))?.is_some())
+    Folder::done(ctx, Some(folder), true)
+}
+
+fn delete_file(ctx: &mut Ctx, path: &Path, size: u64, wiped: bool) -> Result<bool, Cancelled> {
+    ctx.start_file(path, Path::new(""), size);
+    let done = ctx.attempt(path, |ctx| {
+        if wiped {
+            ctx.restart_file();
+            return wipe(ctx, path, size);
+        }
+        fsutil::remove_file(path).map_err(PumpError::Io)
+    })?;
+    ctx.finish_file();
+    Ok(done.is_some())
 }
 
 fn wipe(ctx: &mut Ctx, path: &Path, size: u64) -> Result<(), PumpError> {
@@ -1111,6 +1532,9 @@ fn wipe(ctx: &mut Ctx, path: &Path, size: u64) -> Result<(), PumpError> {
     f.sync_all().map_err(io)?;
     f.set_len(0).map_err(io)?;
     drop(f);
+    // Two threads must not find the same free name.
+    static NAMES: Mutex<()> = Mutex::new(());
+    let _one = lock(&NAMES);
     // The name can be sensitive as well.
     let anon = free_name(&path.with_file_name("0"));
     let last = if fs::rename(path, &anon).is_ok() { anon.as_path() } else { path };
@@ -1270,7 +1694,7 @@ fn combine(ctx: &mut Ctx, first: &Path, target: &Path) -> Result<(), Cancelled> 
 
 fn sync(ctx: &mut Ctx, steps: Vec<SyncStep>) -> Result<(), Cancelled> {
     // The user has already confirmed each pair.
-    ctx.exists = Exists::Overwrite;
+    ctx.set_exists(Exists::Overwrite);
     let (mut files, mut bytes) = (0, 0);
     for s in &steps {
         if let SyncStep::Copy { from, .. } = s {
@@ -1278,20 +1702,29 @@ fn sync(ctx: &mut Ctx, steps: Vec<SyncStep>) -> Result<(), Cancelled> {
         }
     }
     ctx.set_totals(files, bytes);
-    for s in steps {
-        match s {
-            SyncStep::Copy { from, to } => {
-                if let Some(dir) = to.parent() {
-                    if ctx.attempt_io(dir, || fs::create_dir_all(dir))?.is_none() {
-                        continue;
+    // A folder may have to go before a file with its name comes.
+    let is_copy = |s: &SyncStep| matches!(s, SyncStep::Copy { .. });
+    for part in steps.chunk_by(|a, b| is_copy(a) == is_copy(b)) {
+        let places = part.iter().flat_map(|s| match s {
+            SyncStep::Copy { from, to } => vec![&**from, &**to],
+            SyncStep::Delete(p) => vec![&**p],
+        });
+        with_crew(ctx, threads_for(places), |ctx, crew| {
+            for s in part {
+                match s {
+                    SyncStep::Copy { from, to } => {
+                        if let Some(dir) = to.parent() {
+                            if ctx.attempt_io(dir, || fs::create_dir_all(dir))?.is_none() {
+                                continue;
+                            }
+                        }
+                        copy_item(ctx, crew, from, to, false, None)?;
                     }
+                    SyncStep::Delete(p) => delete_item(ctx, crew, p, false, None)?,
                 }
-                copy_item(ctx, &from, &to, false)?;
             }
-            SyncStep::Delete(p) => {
-                delete_item(ctx, &p, DeleteMode::Permanent)?;
-            }
-        }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -1334,4 +1767,92 @@ pub(crate) fn copy_streams(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<(), P
     ctx.pump(&mut from, &mut out)?;
     // The errors of the last parts come only now.
     out.flush().map_err(PumpError::Io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where links cannot be made the user may take the contents. A move leaves
+    /// the link and what is behind it where they are.
+    #[test]
+    fn contents_instead_of_links() {
+        let t = tempfile::tempdir().unwrap();
+        let p = |s: &str| t.path().join(s);
+        std::fs::create_dir_all(p("out/deep")).unwrap();
+        std::fs::create_dir_all(p("s")).unwrap();
+        std::fs::write(p("out/deep/file"), "x").unwrap();
+        std::fs::write(p("s/plain"), "y").unwrap();
+        crate::fsutil::tests::link_dir(&p("out"), &p("s/link"));
+        for (dest, moving) in [("no-links-here/a", false), ("no-links-here/b", true)] {
+            // The move would otherwise be one renaming.
+            std::fs::create_dir_all(p(dest).join("s")).unwrap();
+            let op = Op::spawn(Job::Copy { sources: vec![p("s")], dest: p(dest), rename: None, exists: Exists::Ask, moving });
+            loop {
+                let s = op.snapshot();
+                match s.question {
+                    Some(q) => {
+                        assert!(matches!(&q, Question::Link { target, .. } if *target == p("out")), "{q:?}");
+                        assert!(q.buttons().iter().any(|b| b.1 == Answer::Contents));
+                        op.answer(Answer::Contents);
+                        while op.snapshot().question.is_some() {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    None if s.phase == Phase::Finished => break assert!(s.errors.is_empty(), "{s:?}"),
+                    None => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+            let read = |f: &str| std::fs::read_to_string(p(dest).join("s").join(f)).unwrap();
+            assert_eq!((read("link/deep/file"), read("plain")), ("x".into(), "y".into()));
+        }
+        assert!(p("out/deep/file").exists() && fs::read_link(p("s/link")).is_ok());
+        assert!(!p("s/plain").exists());
+    }
+
+    fn same(a: &Path, b: &Path) {
+        for i in list(a).unwrap() {
+            let other = b.join(i.file_name().unwrap());
+            if i.is_dir() {
+                same(&i, &other);
+            } else {
+                assert!(std::fs::read(&i).unwrap() == std::fs::read(&other).unwrap(), "{i:?}");
+            }
+        }
+        assert_eq!(list(a).unwrap().len(), list(b).unwrap().len());
+    }
+
+    /// Copies and deletes the copies again. COMMANDER_FROM is the folder,
+    /// COMMANDER_TO where a folder `_work` for the copies is made.
+    #[test]
+    #[ignore = "needs a folder with files"]
+    fn speed() {
+        let var = |n: &str| PathBuf::from(std::env::var(n).unwrap());
+        let (from, work) = (var("COMMANDER_FROM"), var("COMMANDER_TO").join("_work"));
+        assert!(!work.exists(), "{work:?} is there already");
+        let time = |label: &str, job: Job| {
+            let start = Instant::now();
+            let p = Op::spawn(job).wait();
+            assert!(p.errors.is_empty() && !p.cancelled, "{p:?}");
+            println!("{label:8} {:6} files {:5.1} s", p.files_done, start.elapsed().as_secs_f64());
+        };
+        let copy = |from: PathBuf, to: &str, moving| {
+            let dest = work.join(to);
+            Job::Copy { sources: vec![from], dest, rename: None, exists: Exists::Ask, moving }
+        };
+        let name = from.file_name().unwrap();
+        // So the move has to go through all files. COMMANDER_MOVE is on another drive.
+        let other = std::env::var("COMMANDER_MOVE").map(|d| Path::new(&d).join("_work2")).ok();
+        let second = other.clone().unwrap_or_else(|| work.join("b"));
+        assert!(!second.exists(), "{second:?} is there already");
+        std::fs::create_dir_all(second.join(name)).unwrap();
+        time("copy", copy(from.clone(), "a", false));
+        same(&from, &work.join("a").join(name));
+        let sources = vec![work.join("a").join(name)];
+        time("move", Job::Copy { sources, dest: second.clone(), rename: None, exists: Exists::Ask, moving: true });
+        assert!(!work.join("a").join(name).exists());
+        same(&from, &second.join(name));
+        time("delete", Job::Delete { paths: std::iter::once(work.clone()).chain(other).collect(), mode: DeleteMode::Permanent });
+        assert!(!work.exists() && from.exists());
+    }
 }

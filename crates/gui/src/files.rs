@@ -5,7 +5,7 @@ use crate::dialogs::Dialog;
 use commander_core::archive::{self, PackOptions, PACK_FORMATS};
 use commander_core::checksum::Algo;
 use commander_core::ops::{self, AttrChange, DeleteMode, Exists, Job, Op};
-use commander_core::{clip, format, fs, rename, tr, vfs, Entry, Location};
+use commander_core::{clip, format, fs, fsutil, rename, tr, vfs, Entry, Location};
 use slint::DataTransfer;
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::rc::Rc;
@@ -27,10 +27,10 @@ fn what(list: &[Entry]) -> String {
     }
 }
 
-fn names(list: &[Entry]) -> String {
-    let mut s: Vec<&str> = list.iter().take(8).map(|e| e.name.as_str()).collect();
+fn names(list: &[Entry], from: &Location) -> String {
+    let mut s: Vec<String> = list.iter().take(8).map(|e| from.label(e)).collect();
     if list.len() > 8 {
-        s.push("…");
+        s.push("…".into());
     }
     s.join("\n")
 }
@@ -170,13 +170,15 @@ impl App {
         }
         let entry = self.with_tab(side, |t| t.current().filter(|e| !e.is_parent()).cloned());
         let Some(e) = entry else { return };
+        // The flat view shows a part of the path as well.
+        let old = e.path.file_name().map_or_else(|| e.name.clone(), fs::show_name);
         Dialog::new(tr("Rename"))
-            .text(&tr("New name"), e.name.as_str())
+            .text(&tr("New name"), old.as_str())
             .buttons(&["Rename", "Cancel"])
             .accept(self, move |_, r| {
                 let name = r.text(0);
                 let name = name.trim();
-                if name.is_empty() || name == e.name {
+                if name.is_empty() || name == old {
                     return;
                 }
                 let to = fs::child(fs::parent(&e.path).unwrap_or(Path::new("")), name);
@@ -255,7 +257,7 @@ impl App {
             return self.toast(tr("No files are selected"));
         }
         let location = self.location(side);
-        if let Location::Archive { file, .. } = location {
+        if let Location::Archive { file, .. } = location.clone() {
             if !archive::is_editable(&file) {
                 return self.info(
                     &tr("Not supported"),
@@ -263,7 +265,7 @@ impl App {
                 );
             }
             return Dialog::new(tr("Delete from the archive"))
-                .message(names(&targets))
+                .message(names(&targets, &location))
                 .danger(true)
                 .buttons(&["Delete", "Cancel"])
                 .accept(self, move |app, _| {
@@ -293,9 +295,9 @@ impl App {
         };
         Dialog::new(title)
             .message(if targets.len() > 1 {
-                format!("{}\n\n{}", what(&targets), names(&targets))
+                format!("{}\n\n{}", what(&targets), names(&targets, &location))
             } else {
-                names(&targets)
+                names(&targets, &location)
             })
             .danger(mode != DeleteMode::Trash)
             .buttons(&["Delete", "Cancel"])
@@ -535,6 +537,40 @@ impl App {
 
     // ------------------------------------------------------------ Information
 
+    /// Shows the file in its own folder, for the results of a search.
+    pub fn go_to_file(self: &Rc<Self>) {
+        let side = self.active.get();
+        let entry = self.with_tab(side, |t| t.current().filter(|e| !e.is_parent()).cloned());
+        let Some(e) = entry.filter(|_| !self.location(side).is_archive()) else { return };
+        self.show_in_folder(side, &e.path);
+    }
+
+    pub fn go_to_target(self: &Rc<Self>) {
+        let side = self.active.get();
+        let entry = self.with_tab(side, |t| t.current().filter(|e| e.is_link()).cloned());
+        let Some(e) = entry else { return self.toast(tr("This is not a link")) };
+        let find = move || {
+            let to = fsutil::link_target(&e.path)?;
+            Ok((fs::symlink_metadata(&to).is_ok(), to))
+        };
+        background(find, move |app, res: std::io::Result<_>| match res {
+            Ok((true, to)) => app.show_in_folder(side, &to),
+            Ok((false, to)) => {
+                app.error(format!("{}\n{}", tr("The target of the link does not exist"), fs::show(&to)))
+            }
+            Err(e) => app.error(commander_core::ops::describe(&e)),
+        });
+    }
+
+    fn show_in_folder(self: &Rc<Self>, side: usize, path: &Path) {
+        match (fs::parent(path), path.file_name()) {
+            (Some(dir), Some(name)) => {
+                self.go(side, Location::Local(dir.to_path_buf()), Some(fs::show_name(name)));
+            }
+            _ => self.go(side, Location::Local(path.to_path_buf()), None),
+        }
+    }
+
     pub fn properties_dialog(self: &Rc<Self>) {
         let side = self.active.get();
         let targets = self.targets();
@@ -556,7 +592,11 @@ impl App {
         let ask = move || {
             let Some(path) = asked else { return info };
             if let Ok(to) = fs::read_link(&path) {
-                info.push(format!("→ {}", fs::show(&to)));
+                let kind = if fsutil::is_junction(&path) { "Junction" } else { "Symbolic link" };
+                info.push(format!("{} → {}", tr(kind), fs::show(&to)));
+                if fs::metadata(&path).is_err() {
+                    info.push(tr("The target of the link does not exist"));
+                }
             }
             if let Ok(created) = fs::metadata(&path).and_then(|m| m.created()) {
                 info.push(format!("{}: {}", tr("Created"), format::date_seconds(Some(created))));
@@ -694,8 +734,10 @@ impl App {
         if fs::is_remote(&paths[0]) {
             // The system cannot use such files, but this program can paste them.
             let text: Vec<String> = paths.iter().map(|p| fs::show(p)).collect();
+            if let Err(e) = clip::set_text(&text.join("\n")) {
+                return self.error(e.to_string());
+            }
             self.far_files.replace((text.join("\n"), cut));
-            self.copy_text(&text.join("\n"));
             return self.toast(format!(
                 "{}: {}",
                 tr(if cut { "Ready to be moved" } else { "Copied" }),

@@ -823,8 +823,8 @@ msgstr "Маска имени"
 msgid "Extension"
 msgstr "Расширение"
 
-msgid "[N] name, [N1:3] characters, [E] extension, [C] counter, [P] parent directory, [YYYY] [MM] [DD] [hh] [nn] [ss] date"
-msgstr "[N] имя, [N1:3] символы имени, [E] расширение, [C] счётчик, [P] папка, [YYYY] [MM] [DD] [hh] [nn] [ss] дата"
+msgid "[N] name, [N1-3] characters, [E] extension, [C] counter, [P] parent directory, [YYYY] [MM] [DD] [hh] [nn] [ss] date"
+msgstr "[N] имя, [N1-3] символы имени, [E] расширение, [C] счётчик, [P] папка, [YYYY] [MM] [DD] [hh] [nn] [ss] дата"
 
 msgid "Find and replace"
 msgstr "Поиск и замена"
@@ -1899,3 +1899,48 @@ msgstr "В фон"
 
 msgid "Finished"
 msgstr "Завершён"
+
+msgid "Parallel work"
+msgstr "Параллельная работа"
+
+msgid "How many files are searched, copied, moved and deleted at once. The maximum for a search is at least 8. A phone always works with one"
+msgstr "Сколько файлов сразу ищется, копируется, перемещается и удаляется. Для поиска максимум не меньше 8. Телефон всегда работает в один поток"
+
+msgid "Only one thread"
+msgstr "Только один поток"
+
+msgid "A given number"
+msgstr "Заданное число"
+
+msgid "As many as possible"
+msgstr "Максимально доступное"
+
+msgid "Unknown placeholder"
+msgstr "Неизвестная подстановка"
+
+msgid "no target"
+msgstr "нет цели"
+
+msgid "Junction"
+msgstr "Точка соединения (junction)"
+
+msgid "Symbolic link"
+msgstr "Символическая ссылка"
+
+msgid "The target of the link does not exist"
+msgstr "Цель ссылки не существует"
+
+msgid "This is not a link"
+msgstr "Это не ссылка"
+
+msgid "Go to the folder of the file"
+msgstr "Перейти в папку файла"
+
+msgid "Go to the target of the link"
+msgstr "Перейти к цели ссылки"
+
+msgid "The link cannot be created here"
+msgstr "Здесь нельзя создать ссылку"
+
+msgid "Copy the contents"
+msgstr "Скопировать содержимое"

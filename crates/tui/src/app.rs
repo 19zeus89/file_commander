@@ -85,6 +85,7 @@ impl App {
     pub fn new(paths: Vec<PathBuf>) -> App {
         let cfg = Config::load();
         i18n::set_language(&cfg.settings.language);
+        commander_core::threads::set(cfg.settings.threads);
         let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut saved = [cfg.tui.left.clone(), cfg.tui.right.clone()];
         for (s, p) in saved.iter_mut().zip(paths) {

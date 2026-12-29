@@ -1,6 +1,6 @@
 //! Multi-rename tool. The mask language follows the original program:
 //! `[N]` name, `[E]` extension, `[N2]` 2nd character, `[N2:5]` characters 2–5,
-//! `[N2,5]` 5 characters from the 2nd, negative numbers count from the end,
+//! `[N2-5]` the same, `[N2,5]` 5 characters from the 2nd, negative numbers count from the end,
 //! `[C]` counter, `[P]` parent directory, `[A]` full path and date parts
 //! `[YYYY] [YY] [MM] [DD] [hh] [nn] [ss]`.
 
@@ -112,12 +112,14 @@ pub struct Preview {
 /// New names for all files with the problems that would prevent renaming.
 pub fn preview(files: &[Source], rules: &Rules) -> Result<Vec<Preview>, String> {
     let finder = finder(rules)?;
+    let wrong = unknown(&rules.name).or_else(|| unknown(&rules.ext));
+    let wrong = wrong.map(|w| format!("{}: {w}", tr("Unknown placeholder")));
     let mut out: Vec<Preview> = files
         .iter()
         .enumerate()
         .map(|(i, f)| {
             let new = new_name(f, i, rules, finder.as_ref());
-            let error = check_name(&new);
+            let error = wrong.clone().or_else(|| check_name(&new));
             Preview { old: f.name(), new, error }
         })
         .collect();
@@ -237,53 +239,94 @@ fn field(code: &str, f: &Source, stem: &str, ext: &str, index: usize, rules: &Ru
             if n < 0 { format!("-{digits}") } else { digits }
         }
         _ => {
+            let Some(pattern) = date_part(code) else { return format!("[{code}]") };
             let Some(t) = f.modified else { return String::new() };
             let t: DateTime<Local> = t.into();
-            let pattern = match code {
-                "YYYY" => "%Y",
-                "YY" => "%y",
-                "MM" => "%m",
-                "DD" => "%d",
-                "hh" => "%H",
-                "nn" => "%M",
-                "ss" => "%S",
-                _ => return format!("[{code}]"),
-            };
             t.format(pattern).to_string()
         }
     }
 }
 
-/// `args` is what follows the letter: "", "2", "2:5", "2,5", "-3:-1".
+/// `args` is what follows the letter: "", "2", "2:5", "2-5", "2,5", "-3:-1".
 fn slice(text: &str, args: &str) -> String {
-    if args.is_empty() {
-        return text.to_string();
-    }
     let chars: Vec<char> = text.chars().collect();
-    let len = chars.len() as i64;
-    let from_end = |n: i64| if n < 0 { len + n + 1 } else { n };
-    let num = |s: &str, default: i64| s.trim().parse::<i64>().unwrap_or(default);
-    let (from, to) = if let Some((a, b)) = args.split_once(':') {
-        (from_end(num(a, 1)), from_end(num(b, i64::MAX)))
-    } else if let Some((a, b)) = args.split_once(',') {
-        let (a, count) = (num(a, 1), num(b, len).saturating_abs());
-        if a >= 0 {
-            (a, a.saturating_add(count).saturating_sub(1))
-        } else {
-            // Counted backwards: the last `count` characters up to position a.
-            let to = from_end(a);
-            (to - count.min(len) + 1, to)
-        }
-    } else {
-        let n = from_end(num(args, 1));
-        (n, n)
-    };
-    let from = from.max(1);
-    let to = to.min(len);
+    let Some((from, to)) = range(args, chars.len() as i64) else { return String::new() };
+    let (from, to) = (from.max(1), to.min(chars.len() as i64));
     if from > to {
         return String::new();
     }
     chars[(from - 1) as usize..to as usize].iter().collect()
+}
+
+/// The first and the last character, `None` if this cannot be understood.
+fn range(args: &str, len: i64) -> Option<(i64, i64)> {
+    let from_end = |n: i64| if n < 0 { len + n + 1 } else { n };
+    let num = |s: &str, default: i64| match s.trim() {
+        "" => Some(default),
+        s => s.parse::<i64>().ok(),
+    };
+    if args.is_empty() {
+        return Some((1, len));
+    }
+    if let Some((a, b)) = args.split_once(':') {
+        return Some((from_end(num(a, 1)?), from_end(num(b, i64::MAX)?)));
+    }
+    if let Some((a, b)) = args.split_once(',') {
+        let (a, count) = (num(a, 1)?, num(b, len)?.saturating_abs());
+        if a >= 0 {
+            return Some((a, a.saturating_add(count).saturating_sub(1)));
+        }
+        // Counted backwards: the last `count` characters up to position a.
+        let to = from_end(a);
+        return Some((to - count.min(len) + 1, to));
+    }
+    // As in Total Commander: "2-5", "2-" up to the end, "2--5" up to the 5th
+    // from the end, "-8-5" both from the end. The first minus is a sign.
+    let sign = args.len() - args.trim_start().trim_start_matches('-').len();
+    if let Some(dash) = args[sign..].find('-').map(|i| sign + i) {
+        let (a, b) = (num(&args[..dash], 1)?, num(&args[dash + 1..], i64::MAX)?);
+        let b = if a < 0 && b > 0 && b < i64::MAX { -b } else { b };
+        return Some((from_end(a), from_end(b)));
+    }
+    let n = from_end(num(args, 1)?);
+    Some((n, n))
+}
+
+/// The first placeholder that means nothing. Nothing is renamed then.
+fn unknown(mask: &str) -> Option<String> {
+    let mut rest = mask;
+    while let Some(open) = rest.find('[') {
+        let tail = &rest[open + 1..];
+        if let Some(t) = tail.strip_prefix("[]").or_else(|| tail.strip_prefix("]]")) {
+            rest = t;
+            continue;
+        }
+        let Some(close) = tail.find(']') else { return Some(rest[open..].to_string()) };
+        let code = &tail[..close];
+        let known = match code.chars().next() {
+            Some('N' | 'E' | 'A' | 'P') => range(&code[1..], 0).is_some(),
+            Some('C') => code.len() == 1 || code[1..].parse::<i64>().is_ok(),
+            _ => date_part(code).is_some(),
+        };
+        if !known {
+            return Some(format!("[{code}]"));
+        }
+        rest = &tail[close + 1..];
+    }
+    None
+}
+
+fn date_part(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "YYYY" => "%Y",
+        "YY" => "%y",
+        "MM" => "%m",
+        "DD" => "%d",
+        "hh" => "%H",
+        "nn" => "%M",
+        "ss" => "%S",
+        _ => return None,
+    })
 }
 
 /// Renames everything or nothing. Names may be swapped or shifted: files whose
@@ -357,6 +400,34 @@ mod tests {
         assert_eq!(slice("abcdef", "9"), "");
         assert_eq!(slice("abcdef", "-2,3"), "cde");
         assert_eq!(slice("имя", "1:2"), "им");
+    }
+
+    /// The masks of Total Commander.
+    #[test]
+    fn ranges_with_a_dash() {
+        let r = |n: &str| Rules { name: n.into(), ..Default::default() };
+        for mask in ["[N1-3]", "[N1:3]", "[N1,3]"] {
+            assert_eq!(one("abcdef.txt", r(mask)), "abc.txt", "{mask}");
+        }
+        for (mask, name) in [("[N2-]", "bcdef"), ("[N2--2]", "bcde"), ("[N-3-2]", "de"), ("[N-3-]", "def"), ("[N-3--1]", "def"), ("[N3-99]", "cdef")] {
+            assert_eq!(one("abcdef.txt", r(mask)), format!("{name}.txt"), "{mask}");
+        }
+        assert_eq!(one("привет.txt", r("[N1-3]")), "при.txt");
+        assert_eq!(one("ab.txt", r("[N1-3]")), "ab.txt");
+    }
+
+    #[test]
+    fn unknown_placeholders() {
+        let error = |n: &str| {
+            let r = Rules { name: n.into(), ..Default::default() };
+            preview(&[src("abc.txt")], &r).unwrap().remove(0).error
+        };
+        for mask in ["[YMD]", "[h]", "[N]-[X]", "[N1x]", "[N1-2-3]", "[Cx]", "[]", "[N"] {
+            assert!(error(mask).is_some(), "{mask}");
+        }
+        for mask in ["[N]", "[N2]", "[C]", "[C10]", "[[]YMD[]]", "[N][YYYY]", "a[P]"] {
+            assert_eq!(error(mask), None, "{mask}");
+        }
     }
 
     #[test]
