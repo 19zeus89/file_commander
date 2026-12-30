@@ -2127,3 +2127,87 @@ msgstr "Ссылка ведёт на то, чего нет"
 
 msgid "Message of the system"
 msgstr "Сообщение системы"
+
+msgid "The other context menu"
+msgstr "Другое контекстное меню"
+
+msgid "Show the menu of Windows"
+msgstr "Показать меню Windows"
+
+msgid "The menu of Windows does not work here."
+msgstr "Меню Windows здесь не работает."
+
+msgid "Drag and drop"
+msgstr "Перетаскивание"
+
+msgid "Files dropped into a panel are copied now, earlier they were moved. Shift moves them. The old way can be chosen in the settings, page \"Mouse and menu\"."
+msgstr "Файлы, перетащенные в панель, теперь копируются, раньше они перемещались. С клавишей Shift они перемещаются. Прежний порядок можно вернуть в настройках, раздел «Мышь и меню»."
+
+msgid "The other program has got copies, the files stay here too"
+msgstr "Другая программа получила копии, файлы остались и здесь"
+
+msgid "no file is chosen"
+msgstr "файл не выбран"
+
+msgid "not inside an archive"
+msgstr "не внутри архива"
+
+msgid "the archive cannot be changed"
+msgstr "архив нельзя изменить"
+
+msgid "this is not a folder"
+msgstr "это не папка"
+
+msgid "no files in the clipboard"
+msgstr "в буфере нет файлов"
+
+msgid "this is a folder"
+msgstr "это папка"
+
+msgid "this is not an archive"
+msgstr "это не архив"
+
+msgid "Mouse and menu"
+msgstr "Мышь и меню"
+
+msgid "Files dropped into a panel"
+msgstr "Файлы, перетащенные в панель"
+
+msgid "Ctrl always copies, Shift always moves"
+msgstr "С Ctrl всегда копируются, с Shift всегда перемещаются"
+
+msgid "Are copied"
+msgstr "Копируются"
+
+msgid "Are moved"
+msgstr "Перемещаются"
+
+msgid "Shift and the right button show the other one"
+msgstr "Shift и правая кнопка показывают другое меню"
+
+msgid "Of Commander"
+msgstr "Commander"
+
+msgid "Combined, with quick actions"
+msgstr "С быстрыми действиями"
+
+msgid "Of the system"
+msgstr "Системное"
+
+msgid "Quick actions"
+msgstr "Быстрые действия"
+
+msgid "The arrows change the order"
+msgstr "Стрелки меняют порядок"
+
+msgid "Up"
+msgstr "Выше"
+
+msgid "Down"
+msgstr "Ниже"
+
+msgid "only for files of this computer"
+msgstr "только для файлов этого компьютера"
+
+msgid "the files are in different folders"
+msgstr "файлы из разных папок"

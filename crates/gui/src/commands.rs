@@ -13,6 +13,25 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+/// What can be put at the top of the context menu.
+pub const QUICK: &[&str] = &[
+    "CutToClipboard", "CopyToClipboard", "PasteFromClipboard", "RenameOnly", "Delete", "Copy", "Rename", "View",
+    "Edit", "PackFiles", "ExtractFiles", "CompareContents", "CheckSumCalc", "CopyFullNamesToClip", "FileProperties",
+];
+
+/// The short name of a command for a button.
+pub fn title(name: &str) -> String {
+    match name {
+        // Beside "Cut" and "Paste" it is clear what is meant; the other two go
+        // straight to the second panel.
+        "CopyToClipboard" => tr("Copy"),
+        "Copy" => format!("{} (F5)", tr("Copy")),
+        "Rename" => format!("{} (F6)", tr("Move")),
+        "CopyFullNamesToClip" => tr("Copy the path"),
+        _ => tr(find(name).map_or("", |c| c.title)),
+    }
+}
+
 pub struct Command {
     pub name: &'static str,
     pub title: &'static str,
@@ -55,6 +74,7 @@ commands! {
     "CountDirContent", "Sizes of all folders", "Alt+Shift+Enter";
     "Open", "Open", "Enter";
     "ContextMenu", "Context menu", "Shift+F10", "Menu";
+    "OtherContextMenu", "The other context menu", "Ctrl+Shift+F10";
     "Exit", "Exit", "Alt+X";
 
     "MarkPlus", "Select a group", "+";
@@ -250,6 +270,13 @@ impl App {
         // AltGr is Ctrl+Alt and types characters on some layouts.
         let altgr = ctrl && alt && text.chars().all(|c| !c.is_control() && c < '\u{f700}');
         let Some(key) = key_name(text, ctrl && !altgr, alt && !altgr, shift) else { return false };
+        #[cfg(windows)]
+        if self.dragging.get() {
+            if key == "Esc" {
+                crate::desktop::cancel_drag();
+            }
+            return true;
+        }
         let side = self.active.get();
         let searching = !self.search.borrow().is_empty();
         if searching && self.search_key(&key) {
@@ -515,7 +542,7 @@ impl App {
         }
     }
 
-    fn menu_items(&self, names: &[&'static str]) -> Vec<MenuItem> {
+    pub fn menu_items(&self, names: &[&'static str]) -> Vec<MenuItem> {
         let mut items = Vec::new();
         for name in names {
             let Some(c) = find(name) else {
@@ -579,31 +606,6 @@ impl App {
     pub fn command_menu(self: &Rc<Self>, names: &[&'static str], x: f32, y: f32) {
         let items = self.menu_items(names);
         self.show_menu(Menu { items, width: 280.0, ..Default::default() }, x, y, usize::MAX);
-    }
-
-    pub fn context_menu(self: &Rc<Self>, on_file: bool, x: f32, y: f32) {
-        let (link, found) = self.with_tab(self.active.get(), |t| {
-            (t.current().is_some_and(|e| e.is_link()), matches!(t.location, Location::Results { .. }))
-        });
-        let names: &[&str] = if on_file {
-            &[
-                "Open", "View", "Edit", "GoToFile", "GoToTarget", "-", "Copy", "Rename", "RenameOnly", "Delete", "-",
-                "CutToClipboard", "CopyToClipboard", "PasteFromClipboard", "CopyFullNamesToClip",
-                "-", "PackFiles", "ExtractFiles", "-", "FileProperties",
-            ]
-        } else {
-            &[
-                "MakeDir", "EditNew", "PasteFromClipboard", "-", "Refresh", "ShowSysFiles",
-                "OpenInSystem", "RunTerm",
-            ]
-        };
-        let mut names = names.to_vec();
-        names.retain(|n| match *n {
-            "GoToFile" => found,
-            "GoToTarget" => link,
-            _ => true,
-        });
-        self.command_menu(&names, x, y);
     }
 
     fn drives_menu(self: &Rc<Self>, side: usize) {
@@ -673,6 +675,7 @@ impl App {
             title: tr("Directory hotlist"),
             hint: if count > 0 { tr("Del removes") } else { String::new() },
             items,
+            quick: Vec::new(),
             letters: false,
             width: 420.0,
             on_remove: Some(Rc::new(move |app, i| {
@@ -768,7 +771,11 @@ impl App {
             }
             "ContextMenu" => {
                 let (x, y) = self.menu_place(side);
-                self.context_menu(true, x, y + 40.0);
+                self.context_menu(true, x, y + 40.0, false);
+            }
+            "OtherContextMenu" => {
+                let (x, y) = self.menu_place(side);
+                self.context_menu(true, x, y + 40.0, true);
             }
             "Exit" => self.exit(),
 

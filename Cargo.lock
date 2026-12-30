@@ -1281,6 +1281,8 @@ dependencies = [
  "tempfile",
  "unicode-segmentation",
  "unicode-width",
+ "windows",
+ "windows-core",
  "windows-link 0.2.1",
  "windows-sys 0.61.2",
  "winresource",

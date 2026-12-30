@@ -5,7 +5,7 @@ import { Card, Icon, ToolButton, VLine } from "widgets.slint";
 import { BriefColumn, DriveInfo, FilePanel, FileRow, Panels, PanelState, TabInfo } from "panel.slint";
 import { ContentDialog, DialogState, Field } from "dialog.slint";
 import { Probe, ViewMenu, ViewPane } from "viewer.slint";
-import { Flyout, FlyoutState, MenuItemInfo } from "flyout.slint";
+import { Flyout, FlyoutState, MenuItemInfo, QuickAction } from "flyout.slint";
 
 export struct SystemMenuItem {
     // "\u{E001}⸺" is a separator.
@@ -238,6 +238,15 @@ export component MainWindow inherits Window {
     in-out property <int> open-menu: -1;
     in property <FlyoutState> flyout;
     in property <[MenuItemInfo]> flyout-items;
+    in property <[QuickAction]> flyout-quick;
+    callback flyout-quick-picked(int);
+    // What is under dragged files, see `Panels.drag-x`.
+    out property <int> drop-side: left-panel.drop-inside ? 0 : right-panel.drop-inside ? 1 : -1;
+    out property <int> drop-row: drop-side == 0 ? left-panel.drop-row : right-panel.drop-row;
+    out property <int> drop-edge: drop-side == 0 ? left-panel.drop-edge : drop-side == 1 ? right-panel.drop-edge : 0;
+    public function scroll-panel(side: int, by: int) {
+        if (side == 0) { left-panel.scroll(by); } else { right-panel.scroll(by); }
+    }
     in-out property <int> flyout-current: -1;
     in property <DialogState> dialog;
     in property <[Field]> dialog-fields;
@@ -550,6 +559,8 @@ export component MainWindow inherits Window {
         top: root.open-menu >= 0 ? 40px : 0px;
         state: root.flyout;
         items: root.flyout-items;
+        quick: root.flyout-quick;
+        quick-picked(i) => { root.flyout-quick-picked(i); }
         current <=> root.flyout-current;
         picked(i) => { root.flyout-picked(i); }
         closed => { root.flyout-closed(); }

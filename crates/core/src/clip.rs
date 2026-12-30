@@ -48,6 +48,14 @@ pub fn set_files(paths: &[PathBuf], cut: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// The same question without reading them.
+pub fn has_files() -> bool {
+    #[cfg(windows)]
+    return clipboard_win::raw::is_format_avail(windows::FILES);
+    #[cfg(not(windows))]
+    files().is_some()
+}
+
 /// Files in the clipboard and whether they should be moved.
 #[cfg(windows)]
 pub fn files() -> Option<(Vec<PathBuf>, bool)> {
@@ -84,7 +92,7 @@ mod windows {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
-    const FILES: u32 = 15; // CF_HDROP
+    pub const FILES: u32 = 15; // CF_HDROP
     const COPY: u8 = 5;
     const MOVE: u8 = 2;
 

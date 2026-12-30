@@ -59,7 +59,7 @@ export global Panels {
     callback activate(side: int);
     callback click(side: int, row: int, ctrl: bool, shift: bool);
     callback open(side: int, row: int);
-    callback context(side: int, row: int, x: length, y: length);
+    callback context(side: int, row: int, x: length, y: length, other: bool);
     callback sort(side: int, key: int);
     callback command(side: int, name: string);
     callback tab(side: int, index: int);
@@ -75,6 +75,19 @@ export global Panels {
     pure callback drag-data(side: int, row: int) -> data-transfer;
     callback drop(side: int, row: int, data: data-transfer, move: bool) -> bool;
     callback focus-list();
+    // Dragging with the help of the system (Windows): the program tells where the
+    // mouse is and gets back what is there, see `drop-row`.
+    in property <bool> native-drag;
+    // Files may be moved (where the system does not help).
+    in property <bool> drag-moves;
+    callback begin-drag(side: int, row: int);
+    in property <length> drag-x;
+    in property <length> drag-y;
+    // The panel and the folder in it that would get the files, -1 is none.
+    in property <int> drag-side: -1;
+    in property <int> drag-row: -1;
+    // What would be done.
+    in property <string> drag-text;
     // The second number only makes the pictures be asked for again.
     pure callback icon(key: string, turn: int) -> FileIcon;
     in-out property <int> icons;
@@ -286,6 +299,26 @@ export component FilePanel inherits Rectangle {
     function wheel(x: length, y: length) {
         let by = abs(x / 1px) > abs(y / 1px) ? x : y / 60px * brief-view.column;
         brief-view.content-x = min(0px, max(brief-view.content-x + by, brief-view.visible-width - brief-view.content-width));
+    }
+    // What is at the place of `Panels.drag-x` and `drag-y`: whether it is the list
+    // of this panel and which row, -1 is the empty place.
+    out property <bool> drop-inside: !root.covered
+        && Panels.drag-x >= area.absolute-position.x && Panels.drag-x < area.absolute-position.x + area.width
+        && Panels.drag-y >= area.absolute-position.y && Panels.drag-y < area.absolute-position.y + area.height;
+    property <length> drop-x: Panels.drag-x - area.absolute-position.x;
+    property <length> drop-y: Panels.drag-y - area.absolute-position.y;
+    property <int> drop-line: root.state.brief
+        ? floor((drop-x - brief-view.content-x) / brief-view.column) * brief-view.per-column
+            + (drop-y < brief-view.per-column * root.row-height ? floor(drop-y / root.row-height) : 1000000)
+        : floor((drop-y - list.content-y) / root.row-height);
+    out property <int> drop-row: drop-inside && drop-line >= 0 && drop-line < root.rows.length ? drop-line : -1;
+    // -1 at the upper (left) edge, 1 at the lower one: the list has to move.
+    out property <int> drop-edge: !drop-inside ? 0 : root.state.brief
+        ? (drop-x < 24px ? -1 : drop-x > area.width - 24px ? 1 : 0)
+        : (drop-y < 24px ? -1 : drop-y > area.height - 24px ? 1 : 0);
+    public function scroll(by: int) {
+        if (root.state.brief) { root.wheel(0px, -by * 60px); }
+        else { list.content-y = min(0px, max(list.content-y - by * root.row-height, list.visible-height - list.content-height)); }
     }
     property <int> generation: state.generation;
     changed cursor => { reveal(); }
@@ -572,7 +605,7 @@ export component FilePanel inherits Rectangle {
                                 if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
                                     Panels.context(root.side, -1,
                                         self.absolute-position.x + self.mouse-x,
-                                        self.absolute-position.y + self.mouse-y);
+                                        self.absolute-position.y + self.mouse-y, e.modifiers.shift);
                                 }
                             }
                         }
@@ -680,7 +713,7 @@ export component FilePanel inherits Rectangle {
                                     return Panels.drop(root.side, row.folder ? i : -1, e.data,
                                         e.proposed-action == DragAction.move) ? e.proposed-action : DragAction.none;
                                 }
-                                if drop.has-drag && row.folder: Rectangle {
+                                if (drop.has-drag && row.folder) || (Panels.drag-side == root.side && Panels.drag-row == i): Rectangle {
                                     x: 4px;
                                     width: parent.width - 18px;
                                     border-radius: 4px;
@@ -688,18 +721,27 @@ export component FilePanel inherits Rectangle {
                                     border-color: Theme.accent;
                                 }
                                 DragArea {
-                                    enabled: !row.up;
+                                    enabled: !row.up && !Panels.native-drag;
                                     allow-copy: true;
-                                    allow-move: true;
+                                    allow-move: Panels.drag-moves;
                                     data: Panels.drag-data(root.side, i);
                                     touch := TouchArea {
+                                        property <bool> begun;
+                                        moved => {
+                                            if (Panels.native-drag && self.pressed && !self.begun
+                                                && (abs(self.mouse-x - self.pressed-x) > 6px || abs(self.mouse-y - self.pressed-y) > 6px)) {
+                                                self.begun = true;
+                                                Panels.begin-drag(root.side, i);
+                                            }
+                                        }
+                                        changed pressed => { self.begun = false; }
                                         pointer-event(e) => {
                                             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                                                 Panels.click(root.side, i, e.modifiers.control, e.modifiers.shift);
                                             } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
                                                 Panels.context(root.side, i,
                                                     self.absolute-position.x + self.mouse-x,
-                                                    self.absolute-position.y + self.mouse-y);
+                                                    self.absolute-position.y + self.mouse-y, e.modifiers.shift);
                                             }
                                         }
                                         double-clicked => { Panels.open(root.side, i); }
@@ -752,7 +794,7 @@ export component FilePanel inherits Rectangle {
                                 if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
                                     Panels.context(root.side, -1,
                                         self.absolute-position.x + self.mouse-x,
-                                        self.absolute-position.y + self.mouse-y);
+                                        self.absolute-position.y + self.mouse-y, e.modifiers.shift);
                                 }
                             }
                         }
@@ -776,6 +818,13 @@ export component FilePanel inherits Rectangle {
                                         selected: row.selected;
                                         hover: cell.has-hover;
                                     }
+                                    if Panels.drag-side == root.side && Panels.drag-row == col.first + r: Rectangle {
+                                        x: 4px;
+                                        width: parent.width - 6px;
+                                        border-radius: 4px;
+                                        border-width: 2px;
+                                        border-color: Theme.accent;
+                                    }
                                     HorizontalLayout {
                                         padding-left: 12px;
                                         padding-right: 8px;
@@ -795,6 +844,15 @@ export component FilePanel inherits Rectangle {
                                         }
                                     }
                                     cell := TouchArea {
+                                        property <bool> begun;
+                                        moved => {
+                                            if (Panels.native-drag && self.pressed && !self.begun
+                                                && (abs(self.mouse-x - self.pressed-x) > 6px || abs(self.mouse-y - self.pressed-y) > 6px)) {
+                                                self.begun = true;
+                                                Panels.begin-drag(root.side, col.first + r);
+                                            }
+                                        }
+                                        changed pressed => { self.begun = false; }
                                         scroll-event(e) => { root.wheel(e.delta-x, e.delta-y); return accept; }
                                         pointer-event(e) => {
                                             if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
@@ -802,7 +860,7 @@ export component FilePanel inherits Rectangle {
                                             } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
                                                 Panels.context(root.side, col.first + r,
                                                     self.absolute-position.x + self.mouse-x,
-                                                    self.absolute-position.y + self.mouse-y);
+                                                    self.absolute-position.y + self.mouse-y, e.modifiers.shift);
                                             }
                                         }
                                         double-clicked => { Panels.open(root.side, col.first + r); }
@@ -812,10 +870,27 @@ export component FilePanel inherits Rectangle {
                         }
                     }
 
-                    if background-drop.has-drag: Rectangle {
+                    if background-drop.has-drag || (Panels.drag-side == root.side && Panels.drag-row < 0): Rectangle {
                         border-radius: 6px;
                         border-width: 2px;
                         border-color: Theme.accent;
+                    }
+                    if Panels.drag-side == root.side && Panels.drag-text != "": Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        // Away from the mouse.
+                        y: root.drop-y > parent.height / 2 ? 12px : parent.height - self.height - 12px;
+                        width: min(parent.width - 24px, drag-label.preferred-width + 32px);
+                        height: 36px;
+                        border-radius: 8px;
+                        background: Theme.flyout;
+                        border-width: 1px;
+                        border-color: Theme.accent;
+                        drag-label := Text {
+                            width: min(self.preferred-width, parent.width - 24px);
+                            text: Panels.drag-text;
+                            color: Theme.text;
+                            overflow: elide;
+                        }
                     }
                     if root.state.empty != "" && !root.covered: Text {
                         text: root.state.empty;

@@ -3,7 +3,7 @@
 use crate::app::App;
 use commander_core::keyboard::starts_with;
 use commander_core::tr;
-use commander_ui::{DialogState, Field, FieldKind, FlyoutState, MenuItemInfo};
+use commander_ui::{DialogState, Field, FieldKind, FlyoutState, MenuItemInfo, QuickAction};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::path::Path;
 use std::rc::Rc;
@@ -246,6 +246,21 @@ impl App {
             });
         });
         let app = Rc::downgrade(self);
+        win.on_flyout_quick_picked(move |i| {
+            crate::app::later(&app.upgrade().unwrap(), move |app| {
+                let quick = app.menu.borrow().quick.get(i as usize).cloned();
+                match quick {
+                    // The menu stays, another command may do.
+                    Some((_, title, Some(why))) => app.toast(format!("{title}: {why}")),
+                    Some((name, ..)) => {
+                        app.close_menu();
+                        app.command(name);
+                    }
+                    None => {}
+                }
+            });
+        });
+        let app = Rc::downgrade(self);
         win.on_flyout_removed(move |i| {
             crate::app::later(&app.upgrade().unwrap(), move |app| {
                 let remove = app.menu.borrow().on_remove.clone();
@@ -336,6 +351,8 @@ pub struct Menu {
     pub hint: String,
     pub items: Vec<MenuItem>,
     pub width: f32,
+    /// Buttons at the top: the command, its name and why it cannot be used now.
+    pub quick: Vec<(&'static str, String, Option<String>)>,
     /// A letter opens its item at once instead of only moving to it.
     pub letters: bool,
     /// The Delete key on an item.
@@ -357,6 +374,12 @@ impl App {
             .collect();
         self.generation.set(self.generation.get() + 1);
         self.win.set_flyout_items(ModelRc::new(VecModel::from(items)));
+        let quick = menu.quick.iter().map(|(name, title, obstacle)| QuickAction {
+            name: (*name).into(),
+            title: title.as_str().into(),
+            enabled: obstacle.is_none(),
+        });
+        self.win.set_flyout_quick(ModelRc::new(VecModel::from(quick.collect::<Vec<_>>())));
         self.win.set_flyout_current(current as i32);
         self.win.set_flyout(FlyoutState {
             open: true,

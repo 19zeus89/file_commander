@@ -6,16 +6,16 @@ use crate::dialogs::Dialog;
 use crate::rows::NAME_LENGTHS;
 use crate::viewer::forget;
 use commander_core::compare::{self, Action, Stat, SyncItem, SyncOptions};
-use commander_core::config::{SizeFormat, Theme};
+use commander_core::config::{MenuKind, SizeFormat, Theme};
 use commander_core::ops::Job;
 use commander_core::rename::{self, Case, Preview, Rules, Source};
 use commander_core::view::TextDoc;
 use commander_core::{format, fs, i18n, programs, threads, tr, vfs};
 use commander_ui::{
-    DiffLine, DiffWindow, KeyInfo, ProgramInfo, RenameForm, RenameRow, RenameWindow,
+    DiffLine, DiffWindow, KeyInfo, ProgramInfo, QuickChoice, RenameForm, RenameRow, RenameWindow,
     SettingsForm, SettingsWindow, SyncForm, SyncRow, SyncWindow,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, Model, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -579,6 +579,8 @@ pub fn open_settings(app: &Rc<App>, page: i32) {
             trash: s.delete_to_trash,
             confirm_delete: s.confirm_delete,
             confirm_copy: s.confirm_copy,
+            drag_moves: s.drag_moves.unwrap_or(false) as i32,
+            context_menu: s.context_menu as i32,
             letters_search: s.letters_search,
             single_click: s.single_click_open,
             command_line: s.show_command_line,
@@ -615,7 +617,37 @@ pub fn open_settings(app: &Rc<App>, page: i32) {
     win.set_max_threads(threads::available() as i32);
     win.set_config_path(commander_core::config::Config::dir().display().to_string().into());
     let t = Rc::new(SettingsTool { win, programs: Default::default(), filter: Default::default() });
+    t.show_quick(&app.cfg.borrow().settings.quick_actions);
     t.texts();
+    let (me, a) = (Rc::downgrade(&t), Rc::downgrade(app));
+    let change = move |f: Box<dyn FnOnce(&mut Vec<String>)>| {
+        let me = me.clone();
+        later(&a.upgrade().unwrap(), move |app| {
+            let Some(me) = me.upgrade() else { return };
+            let quick = me.win.get_quick();
+            let mut chosen: Vec<String> = quick.iter().filter(|q| q.on).map(|q| q.name.to_string()).collect();
+            f(&mut chosen);
+            me.show_quick(&chosen);
+            me.apply(app);
+        });
+    };
+    let c = change.clone();
+    let me = Rc::downgrade(&t);
+    t.win.on_quick_toggled(move |i| {
+        let Some(q) = me.upgrade().and_then(|me| me.win.get_quick().row_data(i as usize)) else { return };
+        c(Box::new(move |chosen| match chosen.iter().position(|n| *n == q.name.as_str()) {
+            Some(at) => drop(chosen.remove(at)),
+            None => chosen.push(q.name.to_string()),
+        }));
+    });
+    t.win.on_quick_moved(move |i, by| {
+        change(Box::new(move |chosen| {
+            let (from, to) = (i as usize, (i + by) as usize);
+            if from < chosen.len() && to < chosen.len() {
+                chosen.swap(from, to);
+            }
+        }));
+    });
     let me = Rc::downgrade(&t);
     t.win.on_filter_programs(move |text| {
         if let Some(me) = me.upgrade() {
@@ -653,6 +685,19 @@ fn program_info(p: programs::Program) -> ProgramInfo {
 }
 
 impl SettingsTool {
+    /// The chosen actions come first, in their order.
+    fn show_quick(&self, chosen: &[String]) {
+        let known = crate::commands::QUICK;
+        let on = chosen.iter().filter_map(|c| known.iter().find(|k| *k == c)).map(|n| (*n, true));
+        let off = known.iter().filter(|k| !chosen.iter().any(|c| c == *k)).map(|n| (*n, false));
+        let row = |(name, on): (&str, bool)| QuickChoice {
+            name: name.into(),
+            title: crate::commands::title(name).into(),
+            on,
+        };
+        self.win.set_quick(model(on.chain(off).map(row).collect()));
+    }
+
     fn show_programs(&self) {
         let filter = self.filter.borrow();
         let fits = |p: &&ProgramInfo| p.name.to_lowercase().contains(&*filter);
@@ -710,6 +755,16 @@ impl SettingsTool {
             s.delete_to_trash = f.trash;
             s.confirm_delete = f.confirm_delete;
             s.confirm_copy = f.confirm_copy;
+            if s.drag_moves.unwrap_or(false) != (f.drag_moves == 1) {
+                s.drag_moves = Some(f.drag_moves == 1);
+            }
+            s.context_menu = match f.context_menu {
+                0 => MenuKind::Own,
+                1 => MenuKind::Combined,
+                _ => MenuKind::System,
+            };
+            let quick = self.win.get_quick();
+            s.quick_actions = quick.iter().filter(|q| q.on).map(|q| q.name.to_string()).collect();
             s.letters_search = f.letters_search;
             s.single_click_open = f.single_click;
             s.show_command_line = f.command_line;

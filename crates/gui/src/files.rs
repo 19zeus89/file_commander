@@ -6,7 +6,6 @@ use commander_core::archive::{self, Agreement, PackOptions, PACK_FORMATS};
 use commander_core::checksum::Algo;
 use commander_core::ops::{self, AttrChange, DeleteMode, Exists, Job, Op};
 use commander_core::{clip, format, fs, fsutil, rename, tr, vfs, Entry, Location};
-use slint::DataTransfer;
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::rc::Rc;
 
@@ -737,7 +736,7 @@ impl App {
             .accept(self, move |app, r| app.mark(|t| t.select_mask(&r.text(0), on)));
     }
 
-    // ------------------------------------------------------------ Clipboard, drag and drop
+    // ------------------------------------------------------------ Clipboard
 
     pub fn files_to_clipboard(self: &Rc<Self>, cut: bool) {
         if self.location(self.active.get()).is_archive() {
@@ -795,81 +794,12 @@ impl App {
     }
 
     /// Files of other computers are in the clipboard as a text.
-    fn far_files(&self) -> Option<(Vec<PathBuf>, bool)> {
+    pub fn far_files(&self) -> Option<(Vec<PathBuf>, bool)> {
         let text = clip::text()?;
         let far = self.far_files.borrow();
         let files: Vec<PathBuf> = text.lines().filter_map(fs::typed).collect();
         // Something else may have been copied since then.
         (!files.is_empty() && far.0.lines().eq(text.lines())).then_some((files, far.1))
-    }
-
-    /// Files from outside: the clipboard or a drop.
-    fn receive(files: Vec<PathBuf>, to: Location, moving: bool) {
-        let Some(first) = files.first() else { return };
-        let from = Location::Local(fs::parent(first).unwrap_or(first).to_path_buf());
-        let work = move || files.iter().filter_map(|f| Entry::from_path(f).ok()).collect::<Vec<_>>();
-        background(work, move |app, entries| app.transfer(from, entries, to, moving, false));
-    }
-
-    pub fn drag_data(self: &Rc<Self>, side: usize, row: usize) -> DataTransfer {
-        let mut data = DataTransfer::default();
-        let paths = self.with_tab(side, |t| {
-            if t.location.is_archive() {
-                return Vec::new();
-            }
-            match t.row(row) {
-                Some(e) if e.selected => t.target_paths(),
-                Some(e) if !e.is_parent() => vec![e.path.clone()],
-                _ => Vec::new(),
-            }
-        });
-        if paths.iter().any(|p| fs::is_remote(p)) {
-            // Only this program can do something with them.
-            let text: Vec<String> = paths.iter().map(|p| fs::show(p)).collect();
-            data.set_plain_text(text.join("\n").into());
-        } else if !paths.is_empty() {
-            data.set_file_paths(paths);
-        }
-        data
-    }
-
-    pub fn dropped(
-        self: &Rc<Self>,
-        side: usize,
-        row: i32,
-        data: DataTransfer,
-        moving: bool,
-    ) -> bool {
-        let files = match data.file_paths() {
-            Ok(files) => files.map(Path::to_path_buf).collect::<Vec<_>>(),
-            Err(_) => {
-                let text = data.plain_text().unwrap_or_default();
-                text.lines().filter_map(fs::typed).collect()
-            }
-        };
-        let to = self.with_tab(side, |t| {
-            let dir = usize::try_from(row).ok().and_then(|r| t.row(r)).filter(|e| e.is_dir());
-            match (dir, &t.location) {
-                (Some(e), Location::Archive { file, .. }) if !e.is_parent() => Location::Archive {
-                    file: file.clone(),
-                    inner: e.path.to_string_lossy().replace('\\', "/"),
-                },
-                (Some(e), Location::Local(_)) if !e.is_parent() => Location::Local(e.path.clone()),
-                (Some(_), here) => here.parent().map_or(here.clone(), |p| p.0),
-                (None, here) => here.clone(),
-            }
-        });
-        // Dropped where it was taken, or a directory onto itself.
-        if let Location::Local(dir) = &to {
-            if files.iter().any(|f| f == dir) || files.iter().all(|f| fs::parent(f) == Some(dir)) {
-                return false;
-            }
-        }
-        if files.is_empty() {
-            return false;
-        }
-        crate::app::later(self, move |_| App::receive(files, to, moving));
-        true
     }
 
     // ------------------------------------------------------------ Viewer, editor

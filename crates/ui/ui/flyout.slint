@@ -11,6 +11,29 @@ export struct MenuItemInfo {
     checked: bool,
 }
 
+// A button at the top of the context menu; `name` is the command.
+export struct QuickAction { name: string, title: string, enabled: bool }
+
+export global QuickIcons {
+    public pure function icon(name: string) -> image {
+        return name == "CutToClipboard" ? Icons.cut
+            : name == "CopyToClipboard" || name == "Copy" ? Icons.copy
+            : name == "PasteFromClipboard" ? Icons.paste
+            : name == "RenameOnly" ? Icons.rename
+            : name == "Delete" ? Icons.delete
+            : name == "Rename" ? Icons.move
+            : name == "View" ? Icons.eye
+            : name == "Edit" ? Icons.edit
+            : name == "PackFiles" ? Icons.pack
+            : name == "ExtractFiles" ? Icons.extract
+            : name == "CopyFullNamesToClip" ? Icons.link
+            : name == "CompareContents" ? Icons.compare
+            : name == "CheckSumCalc" ? Icons.hash
+            : name == "FileProperties" ? Icons.info
+            : Icons.more;
+    }
+}
+
 export struct FlyoutState {
     open: bool,
     x: length,
@@ -27,6 +50,10 @@ export component Flyout inherits Rectangle {
     in property <FlyoutState> state;
     in property <length> top;
     in property <[MenuItemInfo]> items;
+    in property <[QuickAction]> quick;
+    // The button that the keys have reached, -1 while they are in the list.
+    property <int> quick-current: -1;
+    callback quick-picked(int);
     in-out property <int> current: -1;
     callback picked(int);
     callback closed;
@@ -36,6 +63,18 @@ export component Flyout inherits Rectangle {
     callback typed(string);
     // Left/right: the neighbouring menu of the menu bar.
     callback sideways(int);
+
+    function down() {
+        if (root.quick-current >= 0) { root.quick-current = -1; root.current = root.step(-1, 1); }
+        else if (root.quick.length > 0 && root.step(root.current, 1) <= root.current) { root.current = -1; root.quick-current = 0; }
+        else { root.current = root.step(root.current, 1); }
+    }
+    function up() {
+        if (root.quick-current >= 0) { root.quick-current = -1; root.current = root.step(0, -1); }
+        else if (root.quick.length > 0 && root.step(max(root.current, 0), -1) >= max(root.current, 0)) { root.current = -1; root.quick-current = 0; }
+        else { root.current = root.step(max(root.current, 0), -1); }
+    }
+    changed current => { if (root.current >= 0) { root.quick-current = -1; } }
 
     function step(from: int, by: int) -> int {
         let n = items.length;
@@ -65,8 +104,11 @@ export component Flyout inherits Rectangle {
         init => { self.focus(); }
         key-pressed(e) => {
             if (e.text == Key.Escape || e.text == Key.F10) { root.closed(); }
-            else if (e.text == Key.DownArrow) { root.current = root.step(root.current, 1); }
-            else if (e.text == Key.UpArrow) { root.current = root.step(max(root.current, 0), -1); }
+            else if (e.text == Key.DownArrow) { root.down(); }
+            else if (e.text == Key.UpArrow) { root.up(); }
+            else if (root.quick-current >= 0 && e.text == Key.LeftArrow) { root.quick-current = mod(root.quick-current - 1, root.quick.length); }
+            else if (root.quick-current >= 0 && e.text == Key.RightArrow) { root.quick-current = mod(root.quick-current + 1, root.quick.length); }
+            else if (root.quick-current >= 0 && e.text == Key.Return) { root.quick-picked(root.quick-current); }
             else if (e.text == Key.Home) { root.current = root.step(-1, 1); }
             else if (e.text == Key.End) { root.current = root.step(0, -1); }
             else if (e.text == Key.LeftArrow) { root.sideways(-1); }
@@ -113,6 +155,42 @@ export component Flyout inherits Rectangle {
                             horizontal-alignment: right;
                             vertical-alignment: center;
                         }
+                    }
+                    if root.quick.length > 0: HorizontalLayout {
+                        height: 56px;
+                        spacing: 2px;
+                        for q[i] in root.quick: Rectangle {
+                            horizontal-stretch: 1;
+                            width: (root.state.width - 10px - (root.quick.length - 1) * 2px) / root.quick.length;
+                            border-radius: 4px;
+                            background: quick-touch.has-hover || i == root.quick-current ? Theme.hover : transparent;
+                            accessible-role: button;
+                            accessible-label: q.title;
+                            accessible-enabled: q.enabled;
+                            VerticalLayout {
+                                opacity: q.enabled ? 1 : 0.4;
+                                padding-top: 8px;
+                                padding-bottom: 6px;
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Icon { size: 18px; source: QuickIcons.icon(q.name); }
+                                }
+                                Text {
+                                    text: q.title;
+                                    font-size: 11px;
+                                    color: Theme.text;
+                                    horizontal-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            // One that cannot be used tells why.
+                            quick-touch := TouchArea { clicked => { root.quick-picked(i); } }
+                        }
+                    }
+                    if root.quick.length > 0: Rectangle {
+                        height: 9px;
+                        Rectangle { height: 1px; background: Theme.divider; }
                     }
                     for item[i] in root.items: Rectangle {
                         height: item.separator ? 9px : 32px;

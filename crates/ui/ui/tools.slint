@@ -1,6 +1,7 @@
 import { Button, CheckBox, ComboBox, LineEdit, ListView, SpinBox, Switch, ScrollView, Spinner } from "std-widgets.slint";
 import { Keys, Theme } from "theme.slint";
 import { Icons } from "icons.slint";
+import { QuickIcons } from "flyout.slint";
 import { Card, Heading, Icon, SettingRow, ToolButton } from "widgets.slint";
 
 export component Label inherits Text {
@@ -434,6 +435,8 @@ export struct SettingsForm {
     trash: bool,
     confirm-delete: bool,
     confirm-copy: bool,
+    drag-moves: int,
+    context-menu: int,
     letters-search: bool,
     single-click: bool,
     command-line: bool,
@@ -452,6 +455,7 @@ export struct SettingsForm {
     threads: int,
 }
 
+export struct QuickChoice { name: string, title: string, on: bool }
 export struct KeyInfo { keys: string, title: string }
 // `command` is what the setting becomes, `place` is what is shown.
 export struct ProgramInfo { name: string, place: string, command: string }
@@ -503,6 +507,9 @@ export component SettingsWindow inherits Window {
     // The installed programs that match the filter.
     in property <[ProgramInfo]> programs;
     in property <bool> programs-ready;
+    in property <[QuickChoice]> quick;
+    callback quick-toggled(int);
+    callback quick-moved(int, int);
     in-out property <int> page;
     callback changed();
     callback filter-programs(string);
@@ -526,6 +533,7 @@ export component SettingsWindow inherits Window {
                 NavItem { icon: Icons.eye; text: @tr("Appearance"); active: root.page == 0; clicked => { root.page = 0; } }
                 NavItem { icon: Icons.brief; text: @tr("Panels"); active: root.page == 1; clicked => { root.page = 1; } }
                 NavItem { icon: Icons.copy; text: @tr("Operations"); active: root.page == 2; clicked => { root.page = 2; } }
+                NavItem { icon: Icons.more; text: @tr("Mouse and menu"); active: root.page == 4; clicked => { root.page = 4; } }
                 NavItem { icon: Icons.terminal; text: @tr("Keyboard"); active: root.page == 3; clicked => { root.page = 3; } }
             }
             Rectangle {
@@ -610,6 +618,39 @@ export component SettingsWindow inherits Window {
                             SettingRow {
                                 title: @tr("Open with a single click");
                                 Switch { checked <=> root.form.single-click; toggled => { root.changed(); } }
+                            }
+                        }
+                        if root.page == 4: VerticalLayout {
+                            spacing: 6px;
+                            Heading { text: @tr("Mouse and menu"); }
+                            SettingRow {
+                                title: @tr("Files dropped into a panel");
+                                description: @tr("Ctrl always copies, Shift always moves");
+                                ComboBox { width: 200px; model: [@tr("Are copied"), @tr("Are moved")]; current-index <=> root.form.drag-moves; selected => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Context menu");
+                                description: @tr("Shift and the right button show the other one");
+                                ComboBox { width: 260px; model: [@tr("Of Commander"), @tr("Combined, with quick actions"), @tr("Of the system")]; current-index <=> root.form.context-menu; selected => { root.changed(); } }
+                            }
+                            if root.form.context-menu == 1: Card {
+                                border-radius: 4px;
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 2px;
+                                    Text { text: @tr("Quick actions"); color: Theme.text; }
+                                    Text { text: @tr("The arrows change the order"); font-size: 12px; color: Theme.text-secondary; }
+                                    Rectangle { height: 6px; }
+                                    for q[i] in root.quick: HorizontalLayout {
+                                        height: 34px;
+                                        spacing: 10px;
+                                        CheckBox { checked: q.on; toggled => { root.quick-toggled(i); } }
+                                        VerticalLayout { alignment: center; Icon { source: QuickIcons.icon(q.name); } }
+                                        Cell { text: q.title; horizontal-stretch: 1; }
+                                        ToolButton { icon: Icons.up; tip: @tr("Up"); enabled: q.on && i > 0; clicked => { root.quick-moved(i, -1); } }
+                                        ToolButton { icon: Icons.down; tip: @tr("Down"); enabled: q.on && i + 1 < root.quick.length && root.quick[i + 1].on; clicked => { root.quick-moved(i, 1); } }
+                                    }
+                                }
                             }
                         }
                         if root.page == 2: VerticalLayout {

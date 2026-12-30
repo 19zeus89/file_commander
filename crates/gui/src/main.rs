@@ -5,7 +5,10 @@ mod app;
 mod article;
 mod commands;
 mod computers;
+#[cfg(windows)]
+mod desktop;
 mod dialogs;
+mod exchange;
 mod files;
 mod grid;
 mod icons;
@@ -54,6 +57,7 @@ fn main() -> Result<(), slint::PlatformError> {
     // The title bar can be coloured only when the window exists.
     app::later(&app, |app| {
         dress!(app, app.win);
+        app.accept_drops();
         app.win.invoke_focus_list();
     });
     app.refresh(0);

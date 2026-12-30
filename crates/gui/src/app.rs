@@ -78,6 +78,8 @@ pub struct App {
     pub fetched: RefCell<Vec<crate::computers::Fetched>>,
     /// Those that were put into the clipboard as a text, and whether to move them.
     pub far_files: RefCell<(String, bool)>,
+    /// Files of this window are being dragged.
+    pub dragging: Cell<bool>,
     /// Stops the download for the quick view.
     pub quick_stop: RefCell<Arc<AtomicBool>>,
 }
@@ -270,6 +272,7 @@ impl App {
             statuses: Default::default(),
             fetched: Default::default(),
             far_files: Default::default(),
+            dragging: Default::default(),
             quick_stop: Default::default(),
             watcher: RefCell::new(Watcher::new(|dirs| {
                 post(move |app| {
@@ -351,6 +354,7 @@ impl App {
             commander_office::set_language(lang);
             commander_core::threads::set(set.threads);
             self.win.set_show_command_line(set.show_command_line);
+            self.win.global::<Panels>().set_drag_moves(set.drag_moves.unwrap_or(false));
             self.win.set_show_function_keys(set.show_function_keys);
             self.win.set_show_drives(set.show_drive_bar);
             self.win.set_show_attributes(set.show_attributes);
@@ -1176,13 +1180,21 @@ impl App {
             app.show_tab(side as usize);
             app.command_menu(&["NewTab", "CloseTab", "CloseOtherTabs", "-", "LockTab"], x, y);
         });
-        on!(panels, on_context, |app, side, row, x, y| {
+        on!(panels, on_context, |app, side, row, x, y, other| {
             app.activate(side as usize);
             if row >= 0 {
-                app.with_tab_mut(side as usize, |t| t.cursor = row as usize);
+                let beside = app.with_tab_mut(side as usize, |t| {
+                    t.cursor = row as usize;
+                    t.has_selection() && !t.current().is_some_and(|e| e.selected)
+                });
                 app.sync_cursor(side as usize);
+                // The menu is about the file under the mouse and not about a group
+                // somewhere else.
+                if beside {
+                    app.mark(|t| t.select_all(false));
+                }
             }
-            app.context_menu(row >= 0, x, y);
+            app.context_menu(row >= 0, x, y, other);
         });
         on!(panels, on_drive, |app, side, i| {
             app.activate(side as usize);
@@ -1221,6 +1233,7 @@ impl App {
             // Called while the layout is being computed.
             later(app, move |app| app.sync(side as usize));
         });
+        on!(panels, on_begin_drag, |app, side, row| app.begin_drag(side as usize, row as usize));
         on!(panels, on_drag_data, |app, side, row| app.drag_data(side as usize, row as usize));
         on!(panels, on_drop, |app, side, row, data, moving| {
             app.dropped(side as usize, row, data, moving)

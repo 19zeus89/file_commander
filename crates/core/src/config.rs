@@ -4,6 +4,19 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+/// What the right button of the mouse shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MenuKind {
+    /// The menu of this program.
+    Own,
+    /// The same with quick actions and the way to the menu of the system.
+    Combined,
+    System,
+}
+
+pub const QUICK_ACTIONS: [&str; 5] =
+    ["CutToClipboard", "CopyToClipboard", "PasteFromClipboard", "RenameOnly", "Delete"];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme {
     System,
@@ -36,6 +49,12 @@ pub struct Settings {
     pub delete_to_trash: bool,
     pub confirm_delete: bool,
     pub confirm_copy: bool,
+    /// Files that are dropped into a panel are moved, not copied. `None` in the
+    /// settings of an older version, which has always moved them.
+    pub drag_moves: Option<bool>,
+    pub context_menu: MenuKind,
+    /// Commands at the top of the context menu.
+    pub quick_actions: Vec<String>,
     /// Typing letters in a panel jumps to a file; otherwise they go to the
     /// command line.
     pub letters_search: bool,
@@ -76,6 +95,9 @@ impl Default for Settings {
             delete_to_trash: true,
             confirm_delete: true,
             confirm_copy: true,
+            drag_moves: None,
+            context_menu: MenuKind::Combined,
+            quick_actions: QUICK_ACTIONS.map(String::from).to_vec(),
             letters_search: true,
             show_command_line: true,
             show_function_keys: true,
@@ -188,7 +210,12 @@ impl Config {
 
     pub fn load() -> Config {
         let file = Self::file();
-        let Ok(text) = fs::read_to_string(&file) else { return Config::default() };
+        let Ok(text) = fs::read_to_string(&file) else {
+            let mut new = Config::default();
+            // Nobody has to be told about a change.
+            new.settings.drag_moves = Some(false);
+            return new;
+        };
         match serde_json::from_str(&text) {
             Ok(c) => c,
             Err(_) => {
