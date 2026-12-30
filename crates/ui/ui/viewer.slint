@@ -523,7 +523,7 @@ export component ViewPane inherits Rectangle {
                     key-pressed(e) => {
                         if (e.text == Key.Escape) { View.finding = false; return accept; }
                         if (e.text == Key.F3) { View.find(e.modifiers.shift); return accept; }
-                        if (e.modifiers.control && (e.text == "f" || e.text == "а")) { View.open-search(); return accept; }
+                        if (Keys.with-ctrl(e.text, e.modifiers.control, e.modifiers.alt) == "f") { View.open-search(); return accept; }
                         return reject;
                     }
                 }
@@ -651,8 +651,6 @@ export component ViewMenu inherits Rectangle {
 
 export component ViewerWindow inherits Window {
     title: View.title;
-    preferred-width: 920px;
-    preferred-height: 680px;
     min-width: 580px;
     min-height: 260px;
     icon: Icons.app;
@@ -682,8 +680,6 @@ export component ViewerWindow inherits Window {
 export component EditorWindow inherits Window {
     in property <string> caption;
     title: root.caption;
-    preferred-width: 920px;
-    preferred-height: 680px;
     min-width: 420px;
     min-height: 260px;
     icon: Icons.app;
@@ -714,8 +710,8 @@ export component EditorWindow inherits Window {
             return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
         }
         key-pressed(e) => {
-            if ((e.modifiers.control && (e.text == "s" || e.text == "ы")) || e.text == Key.F2) { root.save(); return accept; }
-            if ((e.modifiers.control && (e.text == "f" || e.text == "а")) || e.text == Key.F7) { root.finding = true; return accept; }
+            if ((Keys.with-ctrl(e.text, e.modifiers.control, e.modifiers.alt) == "s") || e.text == Key.F2) { root.save(); return accept; }
+            if ((Keys.with-ctrl(e.text, e.modifiers.control, e.modifiers.alt) == "f") || e.text == Key.F7) { root.finding = true; return accept; }
             if (e.text == Key.F3) { root.find(""); return accept; }
             if (e.text == Key.Escape || e.text == Key.F10) { root.leave(); return accept; }
             return reject;

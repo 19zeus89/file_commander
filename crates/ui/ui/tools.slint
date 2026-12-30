@@ -36,8 +36,6 @@ export struct RenameRow { old: string, new: string, error: string, changed: bool
 export component RenameWindow inherits Window {
     title: @tr("Multi-rename tool");
     icon: Icons.app;
-    preferred-width: 1020px;
-    preferred-height: 660px;
     min-width: 900px;
     min-height: 440px;
     background: Theme.window;
@@ -212,8 +210,6 @@ export struct SyncRow {
 export component SyncWindow inherits Window {
     title: @tr("Synchronize directories");
     icon: Icons.app;
-    preferred-width: 1000px;
-    preferred-height: 680px;
     min-width: 760px;
     min-height: 440px;
     background: Theme.window;
@@ -347,8 +343,6 @@ export component DiffWindow inherits Window {
     in property <string> caption;
     title: root.caption;
     icon: Icons.app;
-    preferred-width: 1100px;
-    preferred-height: 700px;
     min-width: 600px;
     min-height: 300px;
     background: Theme.window;
@@ -490,8 +484,6 @@ component NavItem inherits Rectangle {
 export component SettingsWindow inherits Window {
     title: @tr("Settings");
     icon: Icons.app;
-    preferred-width: 900px;
-    preferred-height: 710px;
     min-width: 680px;
     min-height: 420px;
     background: Theme.window;

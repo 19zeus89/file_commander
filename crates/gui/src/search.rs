@@ -107,7 +107,7 @@ pub struct SearchTool {
     timer: Timer,
 }
 
-window!(SearchTool, SearchWindow, |this| {
+window!(SearchTool, SearchWindow, (880, 760), |this| {
     this.timer.stop();
     this.search.take();
 });

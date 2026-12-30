@@ -357,6 +357,7 @@ impl Viewer {
         let title = format!("{} — {}", fs::show(&app.origin(&file.path)), tr("View"));
         let v = Viewer::new(app, file, Host::Window(win.clone_strong()), &title);
         crate::dress!(app, win);
+        crate::place::place(win.window(), Some(app.win.window()), (920, 680));
         let _ = win.show();
         crate::dress!(app, win);
         v.resize();
@@ -1428,6 +1429,7 @@ impl Editor {
         e.connect(app);
         e.title();
         crate::dress!(app, e.win);
+        crate::place::place(e.win.window(), Some(app.win.window()), (920, 680));
         let _ = e.win.show();
         crate::dress!(app, e.win);
         keep(app, e);

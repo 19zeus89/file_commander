@@ -227,6 +227,15 @@ pub fn field_key(text: &str, ctrl: bool, alt: bool, shift: bool) -> Option<char>
     (ctrl && !alt && !shift && key != c && "acvxyz".contains(key)).then_some(key)
 }
 
+/// The Latin letter of a key pressed together with Ctrl; empty if it is anything else.
+pub fn with_ctrl(text: &str, ctrl: bool, alt: bool) -> String {
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if ctrl && !alt => latin(c.to_lowercase().next().unwrap_or(c)).into(),
+        _ => String::new(),
+    }
+}
+
 pub fn find_key(key: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.keys.contains(&key))
 }
@@ -1052,6 +1061,12 @@ mod tests {
         assert_eq!(["c", "к", "\u{f727}", ""].map(field), [None; 4]);
         assert_eq!(field_key("с", false, false, false), None);
         assert_eq!(field_key("с", true, true, false), None);
+        // Russian, Ukrainian, English with Caps Lock.
+        for key in ["s", "ы", "і", "І", "S"] {
+            assert_eq!(with_ctrl(key, true, false), "s", "{key}");
+        }
+        assert_eq!(with_ctrl("s", false, false), "");
+        assert_eq!(with_ctrl("s", true, true), "");
         // Ctrl+H is on the same key in Russian.
         let key = key_name("р", true, false, false).unwrap();
         assert_eq!(find_key(&key).map(|c| c.name), Some("ShowSysFiles"));

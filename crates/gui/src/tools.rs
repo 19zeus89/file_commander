@@ -28,7 +28,7 @@ fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
 
 /// The parts that all windows have in common: registration, theme, closing.
 macro_rules! window {
-    ($name:ident, $win:ty, |$this:ident| $on_close:block) => {
+    ($name:ident, $win:ty, $size:expr, |$this:ident| $on_close:block) => {
         impl Child for $name {
             fn close(&self) {
                 let $this = self;
@@ -58,6 +58,7 @@ macro_rules! window {
                     slint::CloseRequestResponse::HideWindow
                 });
                 crate::dress!(app, self.win);
+                crate::place::place(self.win.window(), Some(app.win.window()), $size);
                 if let Err(e) = self.win.show() {
                     return app.error(e.to_string());
                 }
@@ -90,7 +91,7 @@ struct RenameTool {
     before: RefCell<Vec<PathBuf>>,
 }
 
-window!(RenameTool, RenameWindow, |_this| {});
+window!(RenameTool, RenameWindow, (1020, 660), |_this| {});
 
 fn default_rules() -> RenameForm {
     let r = Rules::default();
@@ -262,7 +263,7 @@ struct SyncTool {
     run: Cell<u64>,
 }
 
-window!(SyncTool, SyncWindow, |this| {
+window!(SyncTool, SyncWindow, (1000, 680), |this| {
     this.cancel.borrow().store(true, Ordering::Relaxed);
 });
 
@@ -449,7 +450,7 @@ struct DiffTool {
     blocks: Vec<usize>,
 }
 
-window!(DiffTool, DiffWindow, |_this| {});
+window!(DiffTool, DiffWindow, (1100, 700), |_this| {});
 
 /// Two marked files of the panel, or the files under both cursors.
 pub fn compare_files(app: &Rc<App>) {
@@ -559,7 +560,7 @@ struct SettingsTool {
     filter: RefCell<String>,
 }
 
-window!(SettingsTool, SettingsWindow, |_this| {});
+window!(SettingsTool, SettingsWindow, (900, 710), |_this| {});
 
 pub fn open_settings(app: &Rc<App>, page: i32) {
     let win = new_window!(app, SettingsWindow);

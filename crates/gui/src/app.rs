@@ -167,6 +167,8 @@ macro_rules! dress {
                 _ => false,
             }
         });
+        $win.global::<commander_ui::Keys>()
+            .on_with_ctrl(|text, ctrl, alt| $crate::commands::with_ctrl(&text, ctrl, alt).into());
         let theme = $win.global::<commander_ui::Theme>();
         let cfg = $app.cfg.borrow();
         theme.set_font_size(cfg.settings.font_size);
@@ -193,7 +195,11 @@ macro_rules! dress {
 /// otherwise the window would stay transparent. The theme of the system is not
 /// known before the window exists, so `dark` is asked every time.
 pub fn style<W: ComponentHandle + 'static>(win: &W, dark: fn(&W) -> bool, tries: u32, opaque: fn(&W)) {
-    match crate::platform::style_window(win.window(), dark(win)) {
+    let styled = crate::platform::style_window(win.window(), dark(win));
+    if styled.is_some() {
+        crate::platform::take_keys(win.window());
+    }
+    match styled {
         Some(true) => {}
         None if tries > 0 => {
             let win = win.as_weak();

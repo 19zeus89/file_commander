@@ -10,6 +10,7 @@ mod imp {
         DWMWA_USE_IMMERSIVE_DARK_MODE,
     };
     use windows_sys::Win32::UI::Controls::MARGINS;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetFocus};
 
     /// First build that has DWMWA_SYSTEMBACKDROP_TYPE (Windows 11 22H2).
     const MICA_BUILD: u32 = 22621;
@@ -74,6 +75,20 @@ mod imp {
         if let Ok(RawWindowHandle::Win32(h)) = raw { h.hwnd.get() } else { 0 }
     }
 
+    /// A window that appears behind another program becomes the active one of ours,
+    /// but gets no keyboard focus, not even after a click. Windows sends F4 to such
+    /// a window like Alt+F4, and it would be lost. Other programs do not lose their
+    /// focus here.
+    pub fn take_keys(window: &slint::Window) {
+        let hwnd = handle(window) as HWND;
+        // SAFETY: the handle is alive or null, which is checked.
+        unsafe {
+            if !hwnd.is_null() && GetActiveWindow() == hwnd && GetFocus().is_null() {
+                SetFocus(hwnd);
+            }
+        }
+    }
+
     /// `None` when the window does not exist yet, false when it has to draw its
     /// own background.
     pub fn style_window(window: &slint::Window, dark: bool) -> Option<bool> {
@@ -121,6 +136,8 @@ mod imp {
     pub fn handle(_: &slint::Window) -> isize {
         0
     }
+
+    pub fn take_keys(_: &slint::Window) {}
 
     pub fn style_window(_: &slint::Window, _: bool) -> Option<bool> {
         Some(false)

@@ -12,6 +12,7 @@ mod icons;
 mod office;
 mod page;
 mod pages;
+mod place;
 mod platform;
 mod rows;
 #[cfg(feature = "script")]
@@ -40,9 +41,7 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(feature = "script")]
     script::prepare()?;
     let win = commander_ui::MainWindow::new()?;
-    if let Some((w, h)) = cfg.gui.window {
-        win.window().set_size(slint::LogicalSize::new(w as f32, h as f32));
-    }
+    place::place(win.window(), None, cfg.gui.window.unwrap_or((1240, 780)));
     if let Some(split) = cfg.gui.split {
         win.set_split(split.clamp(0.1, 0.9));
     }
