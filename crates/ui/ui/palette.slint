@@ -1,0 +1,111 @@
+import { LineEdit, ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icon } from "widgets.slint";
+import { QuickIcons } from "flyout.slint";
+
+// `detail` is the keys, or the reason why the command cannot be used now.
+export struct PaletteRow { name: string, title: string, place: string, detail: string, enabled: bool }
+
+// All commands with a search.
+export component Palette inherits Rectangle {
+    in property <[PaletteRow]> rows;
+    in-out property <int> current;
+    callback edited(string);
+    callback picked(PaletteRow);
+    callback closed;
+    property <length> line: 34px;
+
+    function go(to: int) {
+        root.current = max(0, min(root.rows.length - 1, to));
+        if (root.current * root.line < -view.content-y) { view.content-y = -root.current * root.line; }
+        if ((root.current + 1) * root.line > view.height - view.content-y) {
+            view.content-y = view.height - (root.current + 1) * root.line;
+        }
+    }
+
+    TouchArea { clicked => { root.closed(); } }
+    Rectangle {
+        y: 48px;
+        width: min(620px, root.width - 32px);
+        height: min(root.height - 96px, 460px);
+        border-radius: 8px;
+        background: Theme.flyout;
+        border-width: 1px;
+        border-color: Theme.flyout-border;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: Theme.shadow;
+        TouchArea { }
+        FocusScope {
+            capture-key-pressed(e) => {
+                if (e.text == Key.Escape) { root.closed(); return accept; }
+                if (e.text == Key.DownArrow) { root.go(root.current + 1); return accept; }
+                if (e.text == Key.UpArrow) { root.go(root.current - 1); return accept; }
+                if (e.text == Key.PageDown) { root.go(root.current + 10); return accept; }
+                if (e.text == Key.PageUp) { root.go(root.current - 10); return accept; }
+                if (e.text == Key.Return) {
+                    if (root.current >= 0 && root.current < root.rows.length) { root.picked(root.rows[root.current]); }
+                    return accept;
+                }
+                return reject;
+            }
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+                LineEdit {
+                    init => { self.focus(); }
+                    placeholder-text: @tr("Name of a command or its key");
+                    edited(t) => { view.content-y = 0px; root.edited(t); }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    if root.rows.length == 0: Text { text: @tr("Nothing found"); color: Theme.text-secondary; }
+                    view := ListView {
+                        for r[i] in root.rows: Rectangle {
+                            height: root.line;
+                            border-radius: 4px;
+                            background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                            accessible-role: list-item;
+                            accessible-label: r.title;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 18px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Icon {
+                                        source: QuickIcons.icon(r.name);
+                                        tint: r.enabled ? Theme.text-secondary : Theme.text-disabled;
+                                    }
+                                }
+                                Text {
+                                    text: r.title;
+                                    color: r.enabled ? Theme.text : Theme.text-disabled;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: r.place;
+                                    font-size: 12px;
+                                    color: Theme.text-tertiary;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: r.detail;
+                                    min-width: 90px;
+                                    font-size: 12px;
+                                    color: Theme.text-secondary;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                            touch := TouchArea { clicked => { root.current = i; root.picked(r); } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

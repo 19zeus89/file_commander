@@ -80,6 +80,11 @@ pub struct App {
     pub far_files: RefCell<(String, bool)>,
     /// Files of this window are being dragged.
     pub dragging: Cell<bool>,
+    /// The room for the buttons above the panels, what is shown there and the
+    /// commands that do not fit.
+    pub tools_width: Cell<f32>,
+    pub tools_state: RefCell<(String, f32)>,
+    pub tools_rest: RefCell<Vec<String>>,
     /// Stops the download for the quick view.
     pub quick_stop: RefCell<Arc<AtomicBool>>,
 }
@@ -273,6 +278,9 @@ impl App {
             fetched: Default::default(),
             far_files: Default::default(),
             dragging: Default::default(),
+            tools_width: Default::default(),
+            tools_state: Default::default(),
+            tools_rest: Default::default(),
             quick_stop: Default::default(),
             watcher: RefCell::new(Watcher::new(|dirs| {
                 post(move |app| {
@@ -363,6 +371,7 @@ impl App {
         dress!(self, self.win);
         let menus = crate::commands::MENUS.iter().map(|m| tr(m.0).into()).collect::<Vec<SharedString>>();
         self.win.set_menus(ModelRc::new(VecModel::from(menus)));
+        self.sync_names();
         self.rearrange();
         for w in self.windows.borrow().iter() {
             w.restyle(self);
@@ -572,6 +581,7 @@ impl App {
         }
         if side == 0 { self.win.set_left(state) } else { self.win.set_right(state) }
         self.sync_system_menu();
+        self.sync_tools();
     }
 
     pub fn drive_of(&self, path: &Path) -> Option<Drive> {
@@ -1120,6 +1130,7 @@ impl App {
 
     pub fn connect(self: &Rc<Self>) {
         self.connect_dialogs();
+        self.connect_palette();
         self.show_computers();
         ssh::listen(|name, status| {
             let name = name.to_string();

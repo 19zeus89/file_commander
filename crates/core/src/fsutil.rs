@@ -1,10 +1,11 @@
 //! Small platform-specific file system helpers.
 
+use crate::config::After;
 use crate::ops::{self, Ctx, PumpError};
 use crate::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 
 /// Both paths lead to the same existing file.
 pub fn same_file(a: &Path, b: &Path) -> bool {
@@ -668,21 +669,22 @@ pub fn open_default(path: &Path) -> io::Result<()> {
     open::that_detached(path)
 }
 
-/// Opens a terminal window in the directory. With a command, runs it there and
-/// keeps the window open.
-pub fn open_terminal(dir: &Path, command: Option<&str>) -> io::Result<()> {
+/// Opens a terminal window in the directory. With a command, runs it there, and
+/// `after` tells what becomes of the window. The process is returned if its end
+/// is the end of the command.
+pub fn open_terminal(dir: &Path, command: Option<&str>, after: After) -> io::Result<Option<Child>> {
     if let Some(args) = ssh_args(dir, command, true)? {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NEW_CONSOLE: u32 = 0x10;
-            return Command::new("ssh").args(args).creation_flags(CREATE_NEW_CONSOLE).spawn().map(|_| ());
+            return Command::new("ssh").args(args).creation_flags(CREATE_NEW_CONSOLE).spawn().map(Some);
         }
         #[cfg(unix)]
         {
             let line: Vec<String> = args.iter().map(|a| quote_sh(a)).collect();
             let home = dirs::home_dir().unwrap_or_else(|| "/".into());
-            return open_terminal(&home, Some(&format!("ssh {}", line.join(" "))));
+            return open_terminal(&home, Some(&format!("ssh {}", line.join(" "))), after);
         }
     }
     #[cfg(windows)]
@@ -692,33 +694,44 @@ pub fn open_terminal(dir: &Path, command: Option<&str>) -> io::Result<()> {
         if command.is_none()
             && Command::new("wt.exe").arg("-d").arg(terminal_dir(dir)).spawn().is_ok()
         {
-            return Ok(());
+            return Ok(None);
         }
         let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
         let mut c = Command::new(shell);
         c.current_dir(dir).creation_flags(CREATE_NEW_CONSOLE);
         if let Some(cmd) = command {
-            // cmd.exe has its own quoting rules, so the line is passed as is.
-            c.raw_arg("/K").raw_arg(cmd);
+            // cmd.exe has its own quoting rules, so the line is passed as is. With
+            // /S it takes away only the outer quotes.
+            c.raw_arg("/S").raw_arg(if after == After::Stay { "/K" } else { "/C" });
+            c.raw_arg(if after == After::Wait { format!("\"{cmd} & pause\"") } else { format!("\"{cmd}\"") });
         }
-        c.spawn().map(|_| ())
+        c.spawn().map(|c| command.map(|_| c))
     }
     #[cfg(target_os = "macos")]
     {
         let mut c = Command::new("osascript");
+        let end = match after {
+            After::Stay => "",
+            After::Wait => "; read -r _; exit",
+            After::Close => "; exit",
+        };
         let line = match command {
-            Some(cmd) => format!("cd {} && {cmd}", quote_sh(&dir.display().to_string())),
+            Some(cmd) => format!("cd {} && {cmd}{end}", quote_sh(&dir.display().to_string())),
             None => format!("cd {}", quote_sh(&dir.display().to_string())),
         };
         let line = line.replace('\\', "\\\\").replace('"', "\\\"");
         c.args(["-e", &format!("tell application \"Terminal\" to do script \"{line}\"")]);
         c.args(["-e", "tell application \"Terminal\" to activate"]);
-        c.spawn().map(|_| ())
+        c.spawn().map(|_| None)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
-        let line = command.map(|c| format!("{c}; exec {shell}"));
+        let line = command.map(|c| match after {
+            After::Stay => format!("{c}; exec {shell}"),
+            After::Wait => format!("{c}; read -r _"),
+            After::Close => c.to_string(),
+        });
         let mut terminals: Vec<String> = std::env::var("TERMINAL").into_iter().collect();
         for t in ["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "xterm"] {
             terminals.push(t.into());
@@ -732,7 +745,7 @@ pub fn open_terminal(dir: &Path, command: Option<&str>) -> io::Result<()> {
                 c.args([&shell, "-c", line]);
             }
             match c.spawn() {
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(None),
                 Err(e) => last = e,
             }
         }

@@ -2,7 +2,8 @@
 //! context menu.
 
 use crate::app::{background, later, App};
-use crate::commands::{title, QUICK};
+use crate::commands::QUICK;
+use commander_core::config::LINE;
 use crate::dialogs::{Menu, MenuItem};
 use commander_core::config::MenuKind;
 use commander_core::{archive, clip, fs, tr, Entry, Location};
@@ -132,17 +133,19 @@ impl App {
                 "OpenInSystem", "RunTerm",
             ]
         };
-        let quick: Vec<&'static str> = {
-            let chosen = &self.cfg.borrow().settings.quick_actions;
-            let known = chosen.iter().filter_map(|c| QUICK.iter().find(|q| *q == c).copied());
-            if combined { known.collect() } else { Vec::new() }
+        let quick: Vec<String> = {
+            let cfg = self.cfg.borrow();
+            let known = |c: &&String| {
+                QUICK.contains(&c.as_str()) || *c == LINE || cfg.programs.iter().any(|p| p.id == **c)
+            };
+            if combined { cfg.settings.quick_actions.iter().filter(known).cloned().collect() } else { Vec::new() }
         };
         let mut names = names.to_vec();
         names.retain(|n| match *n {
             "GoToFile" => found,
             "GoToTarget" => link,
             // Those are at the top already.
-            n => !quick.contains(&n),
+            n => n == LINE || !quick.iter().any(|q| q == n),
         });
         // Not two lines in a row, nor one at the end.
         names.dedup_by(|a, b| *a == "-" && a == b);
@@ -163,20 +166,24 @@ impl App {
                 app.system_menu(on_file, x, y);
             });
             let usual = self.cfg.borrow().settings.context_menu == MenuKind::System;
-            item.detail = if usual { "Shift+F10" } else { "Ctrl+Shift+F10" }.into();
+            // How to get there at once, without this menu.
+            item.detail = tr(if usual { "right button" } else { "Shift + right button" });
             if let Some(why) = self.system_obstacle(on_file) {
                 item.enabled = false;
                 item.detail = tr(why);
             }
             items.push(item);
         }
-        let quick: Vec<_> = quick.iter().map(|name| (*name, title(name), obstacle(name))).collect();
+        let buttons = quick.iter().filter(|q| *q != LINE).count();
+        let width = buttons as f32 * 88.0 + (quick.len() - buttons) as f32 * 11.0 + 10.0;
+        let quick: Vec<_> = quick.into_iter().map(|n| (self.short_title(&n), obstacle(&n), n)).collect();
+        let quick = quick.into_iter().map(|(title, why, name)| (name, title, why)).collect();
         let several = targets.len() > 1;
         let menu = Menu {
             // It has to be clear that the whole group is meant.
             title: if several { format!("{}: {}", tr("Items"), targets.len()) } else { String::new() },
             items,
-            width: 340f32.max(quick.len() as f32 * 88.0 + 10.0),
+            width: 340f32.max(width),
             quick,
             ..Default::default()
         };
@@ -184,20 +191,22 @@ impl App {
     }
 
     /// Why a command of the context menu cannot be used now.
-    fn obstacle(&self, name: &str, on_file: bool, targets: &[Entry], clipboard: bool) -> Option<&'static str> {
+    pub fn obstacle(&self, name: &str, on_file: bool, targets: &[Entry], clipboard: bool) -> Option<&'static str> {
         let location = self.location(self.active.get());
-        let of_files = !matches!(
+        let of_files = matches!(
             name,
-            "Open" | "PasteFromClipboard" | "MakeDir" | "EditNew" | "Refresh" | "ShowSysFiles" | "OpenInSystem"
-                | "RunTerm" | "CopyPathToClip" | "CompareContents"
-        );
+            "View" | "Edit" | "Copy" | "CopySamePanel" | "Rename" | "Delete" | "DeleteOther" | "Wipe" | "RenameOnly"
+                | "PackFiles" | "ExtractFiles" | "TestArchive" | "OpenArchive" | "CheckSumCalc" | "CheckSumVerify"
+                | "FileSpliter" | "FileLinker" | "FileProperties" | "GoToFile" | "GoToTarget" | "CopyToClipboard"
+                | "CutToClipboard" | "CopyNamesToClip" | "CopyFullNamesToClip" | "MultiRename"
+        ) || self.cfg.borrow().programs.iter().any(|p| p.id == name && commander_core::launch::needs_file(p));
         if of_files && (!on_file || targets.is_empty()) {
             return Some("no file is chosen");
         }
         if let Location::Archive { file, .. } = &location {
             match name {
                 "Edit" | "Rename" | "RenameOnly" | "CutToClipboard" | "CopyToClipboard" | "PackFiles"
-                | "ExtractFiles" | "CheckSumCalc" | "CompareContents" | "MakeDir" | "EditNew" => {
+                | "ExtractFiles" | "CheckSumCalc" | "CompareContents" | "MakeDir" | "EditNew" | "MultiRename" => {
                     return Some("not inside an archive");
                 }
                 "Delete" | "PasteFromClipboard" if !archive::is_editable(file) => {

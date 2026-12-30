@@ -12,15 +12,18 @@ mod exchange;
 mod files;
 mod grid;
 mod icons;
+mod keys;
 mod office;
 mod page;
 mod pages;
+mod palette;
 mod place;
 mod platform;
 mod rows;
 #[cfg(feature = "script")]
 mod script;
 mod search;
+mod setup;
 #[cfg(windows)]
 mod shell;
 mod solid;

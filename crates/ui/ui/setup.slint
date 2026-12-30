@@ -1,0 +1,321 @@
+// The pages of the settings that deal with commands: keys, buttons, own programs
+// and carrying the settings to another computer.
+
+import { Button, LineEdit, ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { QuickIcons } from "flyout.slint";
+import { Card, Heading, Icon, SettingRow, ToolButton } from "widgets.slint";
+
+// `area` is where the keys work; those of other places are only shown.
+export struct KeyInfo { name: string, title: string, area: string, keys: string, changed: bool }
+export struct ToolChoice { name: string, title: string, keys: string }
+export struct ProgramForm { title: string, program: string, arguments: string, folder: string }
+
+component Line inherits Text {
+    color: Theme.text;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Small inherits Text {
+    font-size: 12px;
+    color: Theme.text-secondary;
+    wrap: word-wrap;
+}
+
+component Chip inherits Rectangle {
+    in property <string> text;
+    callback removed;
+    height: 30px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Theme.control-border;
+    background: Theme.control;
+    HorizontalLayout {
+        padding-left: 10px;
+        spacing: 2px;
+        Text { text: root.text; color: Theme.text; vertical-alignment: center; }
+        ToolButton { height: 30px; icon: Icons.close; icon-size: 10px; tip: @tr("Remove"); clicked => { root.removed(); } }
+    }
+}
+
+export component KeysPage inherits Rectangle {
+    in property <[KeyInfo]> rows;
+    in property <string> current;
+    in property <string> title;
+    in property <string> about;
+    in property <[string]> chips;
+    in property <bool> changed-keys;
+    in-out property <bool> waiting;
+    in property <string> message;
+    // The message asks whether another command gives up its key.
+    in property <bool> question;
+    callback filter(string);
+    callback select(string);
+    callback pressed(string, bool, bool, bool);
+    callback removed(int);
+    callback reset();
+    callback reset-all();
+    callback answer(bool);
+
+    VerticalLayout {
+        HorizontalLayout {
+            padding: 16px;
+            padding-left: 28px;
+            padding-right: 28px;
+            spacing: 8px;
+            LineEdit { placeholder-text: @tr("Name of a command or its key"); edited(t) => { root.filter(t); } }
+            Button { text: @tr("Reset all keys"); clicked => { root.reset-all(); } }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if root.rows.length == 0: Text { text: @tr("Nothing found"); color: Theme.text-secondary; }
+            ListView {
+                for k in root.rows: Rectangle {
+                    height: 34px;
+                    background: k.name != "" && k.name == root.current ? Theme.selected : k.name != "" && touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: k.title + " " + k.keys;
+                    HorizontalLayout {
+                        padding-left: 28px;
+                        padding-right: 28px;
+                        spacing: 16px;
+                        Line { text: k.title; color: k.name == "" ? Theme.text-secondary : Theme.text; horizontal-stretch: 1; }
+                        Line { text: k.area; font-size: 12px; color: Theme.text-tertiary; }
+                        Line {
+                            text: k.keys;
+                            min-width: 150px;
+                            color: k.changed ? Theme.accent-text : Theme.text-secondary;
+                            horizontal-alignment: right;
+                        }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.divider; }
+                    touch := TouchArea { enabled: k.name != ""; clicked => { root.select(k.name); } }
+                }
+            }
+        }
+        if root.current != "" || root.question: Rectangle {
+            background: Theme.card;
+            Rectangle { y: 0px; height: 1px; background: Theme.divider; }
+            VerticalLayout {
+                padding: 16px;
+                padding-left: 28px;
+                padding-right: 28px;
+                spacing: 8px;
+                if root.current != "": Text { text: root.title; font-size: 14px; font-weight: 600; color: Theme.text; }
+                if root.current != "" && root.about != "": Small { text: root.about; }
+                if root.current != "" && !root.waiting && !root.question: HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    for c[i] in root.chips: Chip { text: c; removed => { root.removed(i); } }
+                    Button { text: @tr("Add a key"); clicked => { root.waiting = true; } }
+                    if root.changed-keys: Button { text: @tr("As usual"); clicked => { root.reset(); } }
+                }
+                if root.waiting && !root.question: FocusScope {
+                    init => { self.focus(); }
+                    height: 32px;
+                    capture-key-pressed(e) => {
+                        if (e.text == Key.Escape && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift) { root.waiting = false; }
+                        else { root.pressed(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift); }
+                        return accept;
+                    }
+                    Rectangle {
+                        border-radius: 4px;
+                        border-width: 2px;
+                        border-color: Theme.accent;
+                        background: Theme.control;
+                        Text { text: @tr("Press the keys. Esc cancels"); color: Theme.text; }
+                    }
+                }
+                if root.message != "": Text { text: root.message; color: root.question ? Theme.text : Theme.danger; wrap: word-wrap; }
+                if root.question: HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Button { text: root.current == "" ? @tr("Reset") : @tr("Take the key"); primary: true; clicked => { root.answer(true); } }
+                    Button { text: @tr("Cancel"); clicked => { root.answer(false); } }
+                }
+            }
+        }
+    }
+}
+
+export component ToolbarPage inherits VerticalLayout {
+    in property <[ToolChoice]> chosen;
+    in property <[ToolChoice]> others;
+    callback filter(string);
+    callback add(string);
+    callback removed(int);
+    callback moved(int, int);
+    callback reset();
+    spacing: 6px;
+    Heading { text: @tr("Toolbar"); }
+    Card {
+        border-radius: 4px;
+        VerticalLayout {
+            padding: 16px;
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: @tr("Buttons above the panels"); font-size: 14px; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                Button { text: @tr("Separator"); clicked => { root.add("-"); } }
+                Button { text: @tr("As usual"); clicked => { root.reset(); } }
+            }
+            Small { text: @tr("Buttons that do not fit into the window are in the menu at the right edge"); }
+            Rectangle { height: 6px; }
+            for t[i] in root.chosen: HorizontalLayout {
+                height: 34px;
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    Icon { source: QuickIcons.icon(t.name); visible: t.name != "-" && t.name != ">"; }
+                }
+                Line { text: t.title; color: t.name == "-" || t.name == ">" ? Theme.text-tertiary : Theme.text; horizontal-stretch: 1; }
+                ToolButton { icon: Icons.up; tip: @tr("Up"); enabled: i > 0; clicked => { root.moved(i, -1); } }
+                ToolButton { icon: Icons.down; tip: @tr("Down"); enabled: i + 1 < root.chosen.length; clicked => { root.moved(i, 1); } }
+                ToolButton { icon: Icons.close; icon-size: 12px; tip: @tr("Remove"); clicked => { root.removed(i); } }
+            }
+        }
+    }
+    Card {
+        border-radius: 4px;
+        VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+            Text { text: @tr("Other commands"); font-size: 14px; color: Theme.text; }
+            LineEdit { placeholder-text: @tr("Name of a command or its key"); edited(t) => { root.filter(t); } }
+            Rectangle {
+                height: 238px;
+                if root.others.length == 0: Text { text: @tr("Nothing found"); color: Theme.text-secondary; }
+                ListView {
+                    for t in root.others: HorizontalLayout {
+                        height: 34px;
+                        spacing: 10px;
+                        padding-right: 16px;
+                        VerticalLayout { alignment: center; Icon { source: QuickIcons.icon(t.name); } }
+                        Line { text: t.title; horizontal-stretch: 1; }
+                        Line { text: t.keys; font-size: 12px; color: Theme.text-tertiary; }
+                        ToolButton { icon: Icons.add; tip: @tr("Add"); clicked => { root.add(t.name); } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component Input inherits VerticalLayout {
+    in property <string> label;
+    in property <string> hint;
+    in-out property <string> text <=> edit.text;
+    callback edited;
+    spacing: 4px;
+    Text { text: root.label; font-size: 12px; color: Theme.text-secondary; }
+    edit := LineEdit { placeholder-text: root.hint; edited => { root.edited(); } }
+}
+
+export component ProgramsPage inherits VerticalLayout {
+    in property <[ToolChoice]> list;
+    in property <int> current;
+    in-out property <ProgramForm> form;
+    in property <bool> can-browse;
+    callback select(int);
+    callback add();
+    callback removed();
+    callback changed-form();
+    callback browse();
+    spacing: 6px;
+    Heading { text: @tr("Own commands"); }
+    Card {
+        border-radius: 4px;
+        VerticalLayout {
+            padding: 16px;
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 8px;
+                Small { text: @tr("They can get a key and a button and are in the menu \"Commands\""); vertical-alignment: center; horizontal-stretch: 1; }
+                Button { text: @tr("New command"); primary: true; clicked => { root.add(); } }
+            }
+            for p[i] in root.list: Rectangle {
+                height: 34px;
+                border-radius: 4px;
+                background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Line { text: p.title; horizontal-stretch: 1; }
+                    Line { text: p.keys; font-size: 12px; color: Theme.text-tertiary; }
+                }
+                touch := TouchArea { clicked => { root.select(i); } }
+            }
+        }
+    }
+    if root.current >= 0 && root.current < root.list.length: Card {
+        border-radius: 4px;
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            Input { label: @tr("Name"); text <=> root.form.title; edited => { root.changed-form(); } }
+            HorizontalLayout {
+                spacing: 8px;
+                Input { horizontal-stretch: 1; label: @tr("Program"); text <=> root.form.program; edited => { root.changed-form(); } }
+                if root.can-browse: VerticalLayout { alignment: end; Button { text: @tr("Browse…"); clicked => { root.browse(); } } }
+            }
+            Input { label: @tr("Arguments"); hint: "{files}"; text <=> root.form.arguments; edited => { root.changed-form(); } }
+            Input { label: @tr("Folder"); hint: @tr("The folder of the panel"); text <=> root.form.folder; edited => { root.changed-form(); } }
+            Small { text: @tr("{{files}} — all selected files, {{file}} — the file under the cursor, {{name}} — its name, {{folder}} — the folder of the panel, {{other}} — the folder of the second panel. Quotes are needed only around your own text with spaces"); }
+            HorizontalLayout { alignment: start; Button { text: @tr("Delete the command"); clicked => { root.removed(); } } }
+        }
+    }
+}
+
+export component ProfilePage inherits VerticalLayout {
+    // Without the dialogs of the system the path is typed.
+    in property <bool> can-browse;
+    in-out property <string> path <=> path-edit.text;
+    in property <string> title;
+    in property <string> report;
+    in property <bool> question;
+    callback save();
+    callback load();
+    callback reset();
+    callback answer(bool);
+    spacing: 6px;
+    Heading { text: @tr("Transfer"); }
+    Card {
+        border-radius: 4px;
+        visible: !root.can-browse;
+        height: root.can-browse ? 0px : 64px;
+        path-edit := LineEdit { x: 16px; width: parent.width - 32px; height: root.can-browse ? 0px : 32px; }
+    }
+    SettingRow {
+        min-height: 76px;
+        title: @tr("Save the settings to a file");
+        description: @tr("With keys, buttons, own commands, the hotlist and search templates. Without computers, passwords and histories");
+        Button { text: @tr("Save…"); clicked => { root.save(); } }
+    }
+    SettingRow {
+        title: @tr("Take the settings from a file");
+        description: @tr("What is in it is shown first");
+        Button { text: @tr("Open…"); clicked => { root.load(); } }
+    }
+    SettingRow {
+        title: @tr("The settings of a new installation");
+        description: @tr("Own commands, the hotlist and computers stay");
+        Button { text: @tr("Reset…"); clicked => { root.reset(); } }
+    }
+    if root.title != "": Card {
+        border-radius: 4px;
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            Text { text: root.title; font-size: 14px; font-weight: 600; color: Theme.text; wrap: word-wrap; }
+            if root.report != "": Text { text: root.report; color: Theme.text; wrap: word-wrap; }
+            if root.question: HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Button { text: @tr("Apply"); primary: true; clicked => { root.answer(true); } }
+                Button { text: @tr("Cancel"); clicked => { root.answer(false); } }
+            }
+        }
+    }
+}

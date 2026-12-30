@@ -6,13 +6,13 @@ use crate::dialogs::Dialog;
 use crate::rows::NAME_LENGTHS;
 use crate::viewer::forget;
 use commander_core::compare::{self, Action, Stat, SyncItem, SyncOptions};
-use commander_core::config::{MenuKind, SizeFormat, Theme};
+use commander_core::config::{After, MenuKind, Settings, SizeFormat, Theme, LINE, QUICK_ACTIONS};
 use commander_core::ops::Job;
 use commander_core::rename::{self, Case, Preview, Rules, Source};
 use commander_core::view::TextDoc;
 use commander_core::{format, fs, i18n, programs, threads, tr, vfs};
 use commander_ui::{
-    DiffLine, DiffWindow, KeyInfo, ProgramInfo, QuickChoice, RenameForm, RenameRow, RenameWindow,
+    DiffLine, DiffWindow, ProgramInfo, QuickChoice, RenameForm, RenameRow, RenameWindow,
     SettingsForm, SettingsWindow, SyncForm, SyncRow, SyncWindow,
 };
 use slint::{ComponentHandle, ModelRc, Model, SharedString, VecModel};
@@ -554,80 +554,98 @@ fn show_diff(app: &Rc<App>, a: &Path, b: &Path, rows: Vec<compare::DiffRow>) {
 
 // ---------------------------------------------------------------- Settings
 
-struct SettingsTool {
-    win: SettingsWindow,
+pub struct SettingsTool {
+    pub win: SettingsWindow,
+    pub setup: crate::setup::Setup,
     programs: RefCell<Vec<ProgramInfo>>,
     filter: RefCell<String>,
 }
 
 window!(SettingsTool, SettingsWindow, (900, 710), |_this| {});
 
+/// The settings as the window shows them.
+fn form(s: &Settings) -> SettingsForm {
+    SettingsForm {
+        theme: theme_index(s.theme),
+        language: match i18n::LANGUAGES.iter().position(|l| l.0 == s.language) {
+            Some(i) => i as i32 + 1,
+            None => 0,
+        },
+        size_format: (s.size_format == SizeFormat::Bytes) as i32,
+        show_hidden: s.show_hidden,
+        natural_sort: s.natural_sort,
+        case_sensitive: s.case_sensitive_sort,
+        trash: s.delete_to_trash,
+        confirm_delete: s.confirm_delete,
+        confirm_copy: s.confirm_copy,
+        after_command: s.after_command as i32,
+        back_to_panel: s.back_to_panel,
+        drag_moves: s.drag_moves.unwrap_or(false) as i32,
+        context_menu: s.context_menu as i32,
+        letters_search: s.letters_search,
+        single_click: s.single_click_open,
+        command_line: s.show_command_line,
+        function_keys: s.show_function_keys,
+        drive_bar: s.show_drive_bar,
+        attributes: s.show_attributes,
+        whole_names: s.brief_whole_names.min(255) as i32,
+        // A length written into the file by hand is shown as the nearest one.
+        name_length: match s.brief_name_length {
+            0 => 0,
+            n => (1..NAME_LENGTHS.len()).min_by_key(|&i| NAME_LENGTHS[i].abs_diff(n)).unwrap() as i32,
+        },
+        editor_kind: match s.editor.trim() {
+            "" => 0,
+            programs::SYSTEM => 1,
+            _ => 2,
+        },
+        editor: if s.editor.trim() == programs::SYSTEM { "".into() } else { s.editor.as_str().into() },
+        viewer: s.viewer.as_str().into(),
+        font_size: s.font_size.round() as i32,
+        threads_kind: match s.threads {
+            0 => 2,
+            1 => 0,
+            _ => 1,
+        },
+        threads: match s.threads {
+            0 | 1 => threads::available(),
+            n => n.min(threads::available()),
+        } as i32,
+    }
+}
+
+impl SettingsTool {
+    /// Everything again after the settings have been replaced.
+    pub fn reload(&self, app: &App) {
+        let settings = app.cfg.borrow().settings.clone();
+        self.win.set_form(form(&settings));
+        self.show_quick(app, &settings.quick_actions);
+        self.texts(app);
+    }
+}
+
 pub fn open_settings(app: &Rc<App>, page: i32) {
     let win = new_window!(app, SettingsWindow);
-    let form = {
-        let s = &app.cfg.borrow().settings;
-        SettingsForm {
-            theme: theme_index(s.theme),
-            language: match i18n::LANGUAGES.iter().position(|l| l.0 == s.language) {
-                Some(i) => i as i32 + 1,
-                None => 0,
-            },
-            size_format: (s.size_format == SizeFormat::Bytes) as i32,
-            show_hidden: s.show_hidden,
-            natural_sort: s.natural_sort,
-            case_sensitive: s.case_sensitive_sort,
-            trash: s.delete_to_trash,
-            confirm_delete: s.confirm_delete,
-            confirm_copy: s.confirm_copy,
-            drag_moves: s.drag_moves.unwrap_or(false) as i32,
-            context_menu: s.context_menu as i32,
-            letters_search: s.letters_search,
-            single_click: s.single_click_open,
-            command_line: s.show_command_line,
-            function_keys: s.show_function_keys,
-            drive_bar: s.show_drive_bar,
-            attributes: s.show_attributes,
-            whole_names: s.brief_whole_names.min(255) as i32,
-            // A length written into the file by hand is shown as the nearest one.
-            name_length: match s.brief_name_length {
-                0 => 0,
-                n => (1..NAME_LENGTHS.len()).min_by_key(|&i| NAME_LENGTHS[i].abs_diff(n)).unwrap() as i32,
-            },
-            editor_kind: match s.editor.trim() {
-                "" => 0,
-                programs::SYSTEM => 1,
-                _ => 2,
-            },
-            editor: if s.editor.trim() == programs::SYSTEM { "".into() } else { s.editor.as_str().into() },
-            viewer: s.viewer.as_str().into(),
-            font_size: s.font_size.round() as i32,
-            threads_kind: match s.threads {
-                0 => 2,
-                1 => 0,
-                _ => 1,
-            },
-            threads: match s.threads {
-                0 | 1 => threads::available(),
-                n => n.min(threads::available()),
-            } as i32,
-        }
-    };
-    win.set_form(form);
+    win.set_form(form(&app.cfg.borrow().settings));
     win.set_page(page);
     win.set_max_threads(threads::available() as i32);
     win.set_config_path(commander_core::config::Config::dir().display().to_string().into());
-    let t = Rc::new(SettingsTool { win, programs: Default::default(), filter: Default::default() });
-    t.show_quick(&app.cfg.borrow().settings.quick_actions);
-    t.texts();
+    let t = Rc::new(SettingsTool { win, setup: Default::default(), programs: Default::default(), filter: Default::default() });
+    t.show_quick(app, &app.cfg.borrow().settings.quick_actions);
+    t.texts(app);
+    t.connect_setup(app);
     let (me, a) = (Rc::downgrade(&t), Rc::downgrade(app));
     let change = move |f: Box<dyn FnOnce(&mut Vec<String>)>| {
         let me = me.clone();
         later(&a.upgrade().unwrap(), move |app| {
             let Some(me) = me.upgrade() else { return };
             let quick = me.win.get_quick();
-            let mut chosen: Vec<String> = quick.iter().filter(|q| q.on).map(|q| q.name.to_string()).collect();
+            // The box of a chosen one may have been cleared just now.
+            let mut chosen = app.cfg.borrow().settings.quick_actions.clone();
+            chosen.retain(|c| quick.iter().any(|q| q.name == c.as_str()));
             f(&mut chosen);
-            me.show_quick(&chosen);
+            app.cfg.borrow_mut().settings.quick_actions = chosen.clone();
+            me.show_quick(app, &chosen);
             me.apply(app);
         });
     };
@@ -635,11 +653,16 @@ pub fn open_settings(app: &Rc<App>, page: i32) {
     let me = Rc::downgrade(&t);
     t.win.on_quick_toggled(move |i| {
         let Some(q) = me.upgrade().and_then(|me| me.win.get_quick().row_data(i as usize)) else { return };
-        c(Box::new(move |chosen| match chosen.iter().position(|n| *n == q.name.as_str()) {
-            Some(at) => drop(chosen.remove(at)),
-            None => chosen.push(q.name.to_string()),
+        // The chosen ones are the first in the list.
+        c(Box::new(move |chosen| match (i as usize) < chosen.len() {
+            true => drop(chosen.remove(i as usize)),
+            false => chosen.push(q.name.to_string()),
         }));
     });
+    let c = change.clone();
+    t.win.on_quick_line(move || c(Box::new(|chosen| chosen.push(LINE.into()))));
+    let c = change.clone();
+    t.win.on_quick_reset(move || c(Box::new(|chosen| *chosen = QUICK_ACTIONS.map(String::from).to_vec())));
     t.win.on_quick_moved(move |i, by| {
         change(Box::new(move |chosen| {
             let (from, to) = (i as usize, (i + by) as usize);
@@ -686,13 +709,14 @@ fn program_info(p: programs::Program) -> ProgramInfo {
 
 impl SettingsTool {
     /// The chosen actions come first, in their order.
-    fn show_quick(&self, chosen: &[String]) {
-        let known = crate::commands::QUICK;
-        let on = chosen.iter().filter_map(|c| known.iter().find(|k| *k == c)).map(|n| (*n, true));
+    pub fn show_quick(&self, app: &App, chosen: &[String]) {
+        let own = app.cfg.borrow().programs.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        let known: Vec<&str> = crate::commands::QUICK.iter().copied().chain(own.iter().map(String::as_str)).collect();
+        let on = chosen.iter().map(String::as_str).filter(|c| *c == LINE || known.contains(c)).map(|n| (n, true));
         let off = known.iter().filter(|k| !chosen.iter().any(|c| c == *k)).map(|n| (*n, false));
         let row = |(name, on): (&str, bool)| QuickChoice {
             name: name.into(),
-            title: crate::commands::title(name).into(),
+            title: app.short_title(name).into(),
             on,
         };
         self.win.set_quick(model(on.chain(off).map(row).collect()));
@@ -705,7 +729,7 @@ impl SettingsTool {
     }
 
     /// Strings that come from the program and not from the markup.
-    fn texts(&self) {
+    pub fn texts(&self, app: &App) {
         let mut languages = vec![SharedString::from(tr("Like in the system"))];
         languages.extend(i18n::LANGUAGES.iter().map(|l| SharedString::from(l.1)));
         self.win.set_languages(model(languages));
@@ -717,24 +741,10 @@ impl SettingsTool {
         let most = format!("{} ({})", tr("As many as possible"), threads::available());
         let kinds = [tr("Only one thread"), tr("A given number"), most];
         self.win.set_thread_kinds(model(kinds.map(SharedString::from).to_vec()));
-        let row = |keys: String, title: &str| KeyInfo { keys: keys.into(), title: tr(title).into() };
-        let mut keys = vec![
-            row("Tab".into(), "Other panel"),
-            row("Ins, Space".into(), "Mark a file"),
-            row("Shift+↑, Shift+↓".into(), "Mark while moving"),
-            row("Alt+1 … Alt+0".into(), "Tab by number"),
-            row("Ctrl+1 … Ctrl+0".into(), "Drive by number"),
-        ];
-        keys.extend(
-            crate::commands::COMMANDS
-                .iter()
-                .filter(|c| !c.keys.is_empty())
-                .map(|c| row(c.keys.join(", "), c.title)),
-        );
-        self.win.set_keys(model(keys));
+        self.show_setup(app);
     }
 
-    fn apply(&self, app: &Rc<App>) {
+    pub fn apply(&self, app: &Rc<App>) {
         let f = self.win.get_form();
         let language = {
             let s = &mut app.cfg.borrow_mut().settings;
@@ -755,6 +765,12 @@ impl SettingsTool {
             s.delete_to_trash = f.trash;
             s.confirm_delete = f.confirm_delete;
             s.confirm_copy = f.confirm_copy;
+            s.after_command = match f.after_command {
+                1 => After::Wait,
+                2 => After::Close,
+                _ => After::Stay,
+            };
+            s.back_to_panel = f.back_to_panel;
             if s.drag_moves.unwrap_or(false) != (f.drag_moves == 1) {
                 s.drag_moves = Some(f.drag_moves == 1);
             }
@@ -763,8 +779,6 @@ impl SettingsTool {
                 1 => MenuKind::Combined,
                 _ => MenuKind::System,
             };
-            let quick = self.win.get_quick();
-            s.quick_actions = quick.iter().filter(|q| q.on).map(|q| q.name.to_string()).collect();
             s.letters_search = f.letters_search;
             s.single_click_open = f.single_click;
             s.show_command_line = f.command_line;
@@ -789,7 +803,7 @@ impl SettingsTool {
         };
         app.apply_settings();
         if language {
-            self.texts();
+            self.texts(app);
         }
         app.save();
     }

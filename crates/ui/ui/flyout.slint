@@ -30,6 +30,34 @@ export global QuickIcons {
             : name == "CompareContents" ? Icons.compare
             : name == "CheckSumCalc" ? Icons.hash
             : name == "FileProperties" ? Icons.info
+            : name == "MakeDir" ? Icons.newfolder
+            : name == "Search" ? Icons.search
+            : name == "MultiRename" ? Icons.edit
+            : name == "SyncDirs" ? Icons.sync
+            : name == "Refresh" ? Icons.refresh
+            : name == "Exchange" ? Icons.swap
+            : name == "FlatView" ? Icons.flat
+            : name == "ShowSysFiles" ? Icons.hidden
+            : name == "QuickView" ? Icons.quickview
+            : name == "ColumnsView" ? Icons.columns
+            : name == "BriefView" ? Icons.brief
+            : name == "RunTerm" ? Icons.terminal
+            : name == "DirHotList" ? Icons.star
+            : name == "DirHistory" ? Icons.history
+            : name == "ViewHistoryPrev" ? Icons.back
+            : name == "ViewHistoryNext" ? Icons.forward
+            : name == "ChangeDirToParent" ? Icons.up
+            : name == "ChangeDirToHome" ? Icons.home
+            : name == "ChangeDirToRoot" ? Icons.root
+            : name == "NewTab" ? Icons.add
+            : name == "CloseTab" ? Icons.close
+            : name == "LockTab" ? Icons.lock
+            : name == "QuickFilter" ? Icons.filter
+            : name == "ConnectComputer" ? Icons.computer
+            : name == "Options" ? Icons.settings
+            : name == "OpenInSystem" ? Icons.folder
+            : name == "GoToTarget" ? Icons.link
+            : name == "Help" ? Icons.info
             : Icons.more;
     }
 }
@@ -51,6 +79,8 @@ export component Flyout inherits Rectangle {
     in property <length> top;
     in property <[MenuItemInfo]> items;
     in property <[QuickAction]> quick;
+    // How many of them are only lines.
+    in property <int> quick-lines;
     // The button that the keys have reached, -1 while they are in the list.
     property <int> quick-current: -1;
     callback quick-picked(int);
@@ -64,6 +94,10 @@ export component Flyout inherits Rectangle {
     // Left/right: the neighbouring menu of the menu bar.
     callback sideways(int);
 
+    function quick-step(by: int) {
+        root.quick-current = mod(root.quick-current + by, root.quick.length);
+        if (root.quick[root.quick-current].name == "-") { root.quick-current = mod(root.quick-current + by, root.quick.length); }
+    }
     function down() {
         if (root.quick-current >= 0) { root.quick-current = -1; root.current = root.step(-1, 1); }
         else if (root.quick.length > 0 && root.step(root.current, 1) <= root.current) { root.current = -1; root.quick-current = 0; }
@@ -106,8 +140,8 @@ export component Flyout inherits Rectangle {
             if (e.text == Key.Escape || e.text == Key.F10) { root.closed(); }
             else if (e.text == Key.DownArrow) { root.down(); }
             else if (e.text == Key.UpArrow) { root.up(); }
-            else if (root.quick-current >= 0 && e.text == Key.LeftArrow) { root.quick-current = mod(root.quick-current - 1, root.quick.length); }
-            else if (root.quick-current >= 0 && e.text == Key.RightArrow) { root.quick-current = mod(root.quick-current + 1, root.quick.length); }
+            else if (root.quick-current >= 0 && e.text == Key.LeftArrow) { root.quick-step(-1); }
+            else if (root.quick-current >= 0 && e.text == Key.RightArrow) { root.quick-step(1); }
             else if (root.quick-current >= 0 && e.text == Key.Return) { root.quick-picked(root.quick-current); }
             else if (e.text == Key.Home) { root.current = root.step(-1, 1); }
             else if (e.text == Key.End) { root.current = root.step(0, -1); }
@@ -161,13 +195,16 @@ export component Flyout inherits Rectangle {
                         spacing: 2px;
                         for q[i] in root.quick: Rectangle {
                             horizontal-stretch: 1;
-                            width: (root.state.width - 10px - (root.quick.length - 1) * 2px) / root.quick.length;
+                            property <bool> line: q.name == "-";
+                            width: line ? 9px : (root.state.width - 10px - (root.quick.length - 1) * 2px - root.quick-lines * 9px) / max(1, root.quick.length - root.quick-lines);
+                            if line: Rectangle { width: 1px; height: 32px; background: Theme.divider; }
                             border-radius: 4px;
-                            background: quick-touch.has-hover || i == root.quick-current ? Theme.hover : transparent;
+                            background: line ? transparent : quick-touch.has-hover || i == root.quick-current ? Theme.hover : transparent;
                             accessible-role: button;
                             accessible-label: q.title;
                             accessible-enabled: q.enabled;
                             VerticalLayout {
+                                visible: !parent.line;
                                 opacity: q.enabled ? 1 : 0.4;
                                 padding-top: 8px;
                                 padding-bottom: 6px;
@@ -185,7 +222,7 @@ export component Flyout inherits Rectangle {
                                 }
                             }
                             // One that cannot be used tells why.
-                            quick-touch := TouchArea { clicked => { root.quick-picked(i); } }
+                            quick-touch := TouchArea { enabled: !parent.line; clicked => { root.quick-picked(i); } }
                         }
                     }
                     if root.quick.length > 0: Rectangle {

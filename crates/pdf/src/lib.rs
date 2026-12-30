@@ -547,7 +547,8 @@ mod tests {
                 assert!(row[0] == 255 && row[1] > 250 && row[2] < 60 && row[3] < 60, "{job:?} {row:?}");
             }
         }
-        assert!(!doc.is_busy());
+        // The text is read after the pages are known.
+        wait("the text", || !doc.is_busy());
         assert!(doc.0.queue.lock().unwrap().heavy.is_empty());
         std::fs::remove_file(path).unwrap();
     }
@@ -558,7 +559,7 @@ mod tests {
             let path = file(name, data);
             let doc = Document::open(&path);
             wait(name, || doc.sizes().is_some());
-            assert!(!doc.is_busy());
+            wait("the text", || !doc.is_busy());
             std::fs::remove_file(path).unwrap();
             doc.sizes().unwrap().map(|s| s.len())
         };

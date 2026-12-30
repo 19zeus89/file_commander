@@ -14,6 +14,8 @@ export component Icon inherits Image {
 export component ToolButton {
     in property <image> icon;
     in property <string> text;
+    // Only the text, without a picture.
+    in property <bool> plain-text;
     in property <string> tip;
     in property <bool> enabled: true;
     in property <bool> checked;
@@ -41,7 +43,7 @@ export component ToolButton {
             padding-right: 8px;
             spacing: 6px;
             alignment: center;
-            VerticalLayout {
+            if !root.plain-text: VerticalLayout {
                 alignment: center;
                 Icon {
                     size: root.icon-size;

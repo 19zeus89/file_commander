@@ -1,5 +1,6 @@
 use crate::sort::{Sort, SortOptions};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -12,6 +13,48 @@ pub enum MenuKind {
     /// The same with quick actions and the way to the menu of the system.
     Combined,
     System,
+}
+
+/// The settings of a later version are kept aside before they are changed.
+pub const VERSION: u32 = 1;
+
+/// The keys of commands, for every system on its own: they are called by
+/// `std::env::consts::OS`. Only commands that differ from the usual ones are here.
+pub type Keys = BTreeMap<String, BTreeMap<String, Vec<String>>>;
+
+/// A thin line between the buttons.
+pub const LINE: &str = "-";
+/// What follows is at the right edge.
+pub const SPACE: &str = ">";
+
+pub const TOOLBAR: [&str; 25] = [
+    "MakeDir", LINE, "Copy", "Rename", "RenameOnly", "Delete", LINE, "PackFiles", "ExtractFiles", LINE, "Search",
+    "MultiRename", "SyncDirs", "CompareContents", SPACE, "Refresh", "Exchange", "FlatView", "ShowSysFiles",
+    "QuickView", LINE, "ColumnsView", "BriefView", LINE, "RunTerm",
+];
+
+/// What the window of a command does when the command has finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum After {
+    Stay,
+    /// It waits for a key.
+    Wait,
+    Close,
+}
+
+/// A program that the user has made a command of; see [`crate::launch`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Program {
+    /// "User.1": the name of the command for the keys and the buttons.
+    pub id: String,
+    pub title: String,
+    pub program: String,
+    pub arguments: String,
+    /// Empty is the folder of the panel.
+    pub folder: String,
+    /// One that came with a profile is shown before it runs for the first time.
+    pub trusted: bool,
 }
 
 pub const QUICK_ACTIONS: [&str; 5] =
@@ -55,6 +98,13 @@ pub struct Settings {
     pub context_menu: MenuKind,
     /// Commands at the top of the context menu.
     pub quick_actions: Vec<String>,
+    /// The buttons above the panels, with [`LINE`] and [`SPACE`] between them.
+    pub toolbar: Vec<String>,
+    pub keys: Keys,
+    /// For commands of the command line.
+    pub after_command: After,
+    /// The keyboard goes back to the panel after a command.
+    pub back_to_panel: bool,
     /// Typing letters in a panel jumps to a file; otherwise they go to the
     /// command line.
     pub letters_search: bool,
@@ -98,6 +148,10 @@ impl Default for Settings {
             drag_moves: None,
             context_menu: MenuKind::Combined,
             quick_actions: QUICK_ACTIONS.map(String::from).to_vec(),
+            toolbar: TOOLBAR.map(String::from).to_vec(),
+            keys: Keys::new(),
+            after_command: After::Stay,
+            back_to_panel: true,
             letters_search: true,
             show_command_line: true,
             show_function_keys: true,
@@ -178,7 +232,10 @@ pub struct Template {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// 0 is a file from the time before there were versions.
+    pub version: u32,
     pub settings: Settings,
+    pub programs: Vec<Program>,
     pub hotlist: Vec<Bookmark>,
     /// Computers that are reached over SSH, shown as drives.
     pub servers: Vec<commander_ssh::Server>,
@@ -214,16 +271,43 @@ impl Config {
             let mut new = Config::default();
             // Nobody has to be told about a change.
             new.settings.drag_moves = Some(false);
+            new.version = VERSION;
             return new;
         };
-        match serde_json::from_str(&text) {
+        let mut read = match serde_json::from_str::<Config>(&text) {
             Ok(c) => c,
             Err(_) => {
-                // Do not destroy a file that somebody edited by hand.
-                let _ = fs::rename(&file, file.with_extension("json.broken"));
-                Config::default()
+                // Do not destroy a file that somebody edited by hand. What can be
+                // understood is used.
+                let _ = fs::copy(&file, file.with_extension("json.broken"));
+                serde_json::from_str(&text).map_or_else(|_| Config::default(), |v| Self::lenient(v))
             }
+        };
+        if read.version > VERSION {
+            let _ = fs::copy(&file, file.with_extension(format!("v{}.json", read.version)));
         }
+        read.version = VERSION;
+        read
+    }
+
+    fn lenient(mut value: serde_json::Value) -> Config {
+        let settings = value.get_mut("settings").map(serde_json::Value::take);
+        if let Some(object) = value.as_object_mut() {
+            object.remove("settings");
+        }
+        let mut unknown = Vec::new();
+        let mut c: Config = crate::profile::fill(value, &mut unknown);
+        c.settings = crate::profile::fill(settings.unwrap_or_default(), &mut unknown);
+        c
+    }
+
+    /// Keeps the file as it is now, before a change that cannot be taken back.
+    pub fn backup(&self) -> io::Result<PathBuf> {
+        self.save()?;
+        let now = chrono::Local::now().format("%Y-%m-%d %H-%M-%S");
+        let to = Self::dir().join(format!("config {now}.json"));
+        fs::copy(Self::file(), &to)?;
+        Ok(to)
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -271,5 +355,14 @@ mod tests {
         assert!(c.settings.delete_to_trash);
         let text = serde_json::to_string(&c).unwrap();
         assert!(serde_json::from_str::<Config>(&text).is_ok());
+    }
+
+    #[test]
+    fn one_bad_value_does_not_cost_the_others() {
+        let text = r#"{"settings":{"theme":"Pink","font_size":15.0,"new_thing":1},"command_history":["dir"],"hotlist":7}"#;
+        let c = Config::lenient(serde_json::from_str(text).unwrap());
+        assert_eq!((c.settings.theme, c.settings.font_size), (Theme::System, 15.0));
+        assert_eq!((c.command_history, c.hotlist.len()), (vec!["dir".to_string()], 0));
+        assert_eq!(Config::lenient(serde_json::json!(5)).settings.font_size, 13.0);
     }
 }

@@ -16,7 +16,7 @@ pub struct Program {
 }
 
 #[cfg(windows)]
-pub use os::pick_folder;
+pub use os::{pick_file, pick_folder};
 
 /// The installed programs by name. It takes a moment.
 pub fn installed() -> Vec<Program> {
@@ -107,6 +107,33 @@ mod os {
                 dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
                 let start = HSTRING::from(start.as_os_str());
                 if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&start, None) {
+                    let _ = dialog.SetFolder(&item);
+                }
+                dialog.Show(Some(HWND(owner as _)))?;
+                Ok(PathBuf::from(take(dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?)))
+            }
+        };
+        ask().ok()
+    }
+
+    /// The same for a file, also for one that is still to be written.
+    pub fn pick_file(owner: isize, start: &Path, save: bool, extension: &str) -> Option<PathBuf> {
+        use windows::Win32::Foundation::HWND;
+        let _com = Com::new();
+        let ask = || -> windows::core::Result<PathBuf> {
+            unsafe {
+                let kind = if save { &FileSaveDialog } else { &FileOpenDialog };
+                let dialog: IFileDialog = CoCreateInstance(kind, None, CLSCTX_ALL)?;
+                dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)?;
+                let (name, mask) = (HSTRING::from(extension), HSTRING::from(format!("*.{extension}")));
+                let kinds = [Common::COMDLG_FILTERSPEC { pszName: PCWSTR(mask.as_ptr()), pszSpec: PCWSTR(mask.as_ptr()) }];
+                dialog.SetFileTypes(&kinds)?;
+                dialog.SetDefaultExtension(&name)?;
+                if let Some(file) = start.file_name() {
+                    dialog.SetFileName(&HSTRING::from(file))?;
+                }
+                let folder = HSTRING::from(start.parent().unwrap_or(start).as_os_str());
+                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&folder, None) {
                     let _ = dialog.SetFolder(&item);
                 }
                 dialog.Show(Some(HWND(owner as _)))?;

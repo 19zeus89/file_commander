@@ -89,6 +89,57 @@ mod imp {
         }
     }
 
+    /// Brings the window back when the console of a command has gone. Nothing
+    /// happens if the user has gone to another program meanwhile.
+    pub fn return_after(mut child: std::process::Child, window: &slint::Window) {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, IsWindow, SetForegroundWindow};
+        let ours = handle(window);
+        if ours == 0 {
+            return;
+        }
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            // The console may belong to the terminal of Windows 11 and not to the
+            // child, so it is the window that has come right after the start.
+            let (mut console, mut last) = (0, ours);
+            let mut now = || {
+                // SAFETY: it has no conditions.
+                let at = unsafe { GetForegroundWindow() } as isize;
+                if at != 0 {
+                    last = at;
+                    if console == 0 && at != ours && start.elapsed() < Duration::from_secs(3) {
+                        console = at;
+                    }
+                }
+                (console, last)
+            };
+            while matches!(child.try_wait(), Ok(None)) {
+                now();
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            let (console, last) = now();
+            // The window goes a little later than the process.
+            for _ in 0..20 {
+                // SAFETY: handles that may be gone already are what is asked for.
+                let gone = unsafe { IsWindow(console as HWND) } == 0;
+                if console == 0 || last != console {
+                    return;
+                }
+                if gone {
+                    // SAFETY: the same.
+                    unsafe {
+                        if IsIconic(ours as HWND) == 0 {
+                            SetForegroundWindow(ours as HWND);
+                        }
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+    }
+
     /// `None` when the window does not exist yet, false when it has to draw its
     /// own background.
     pub fn style_window(window: &slint::Window, dark: bool) -> Option<bool> {
@@ -138,6 +189,8 @@ mod imp {
     }
 
     pub fn take_keys(_: &slint::Window) {}
+
+    pub fn return_after(_: std::process::Child, _: &slint::Window) {}
 
     pub fn style_window(_: &slint::Window, _: bool) -> Option<bool> {
         Some(false)

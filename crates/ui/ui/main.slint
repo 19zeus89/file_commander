@@ -5,7 +5,8 @@ import { Card, Icon, ToolButton, VLine } from "widgets.slint";
 import { BriefColumn, DriveInfo, FilePanel, FileRow, Panels, PanelState, TabInfo } from "panel.slint";
 import { ContentDialog, DialogState, Field } from "dialog.slint";
 import { Probe, ViewMenu, ViewPane } from "viewer.slint";
-import { Flyout, FlyoutState, MenuItemInfo, QuickAction } from "flyout.slint";
+import { Flyout, FlyoutState, MenuItemInfo, QuickAction, QuickIcons } from "flyout.slint";
+import { Palette, PaletteRow } from "palette.slint";
 
 export struct SystemMenuItem {
     // "\u{E001}⸺" is a separator.
@@ -25,6 +26,11 @@ export global SystemMenu {
     in property <[SystemMenuInfo]> menus;
     callback command(string);
 }
+
+// A button above the panels: 0 a command, 1 a line, 2 the space before the right edge.
+export struct Tool { name: string, title: string, tip: string, kind: int, icon: bool, checked: bool }
+// A button at the bottom.
+export struct FunctionInfo { name: string, key: string, title: string }
 
 export struct OpInfo {
     title: string,
@@ -87,7 +93,7 @@ component FunctionKey inherits Rectangle {
     HorizontalLayout {
         alignment: center;
         spacing: 7px;
-        Text {
+        if root.key != "": Text {
             text: root.key;
             font-size: 11px;
             font-weight: 600;
@@ -239,6 +245,7 @@ export component MainWindow inherits Window {
     in property <FlyoutState> flyout;
     in property <[MenuItemInfo]> flyout-items;
     in property <[QuickAction]> flyout-quick;
+    in property <int> flyout-quick-lines;
     callback flyout-quick-picked(int);
     // What is under dragged files, see `Panels.drag-x`.
     out property <int> drop-side: left-panel.drop-inside ? 0 : right-panel.drop-inside ? 1 : -1;
@@ -259,6 +266,21 @@ export component MainWindow inherits Window {
     in property <bool> quick-open;
     // The side covered by the quick view.
     in property <int> quick-side: 1;
+
+    in property <[Tool]> tools;
+    // Some of them do not fit.
+    in property <bool> tools-more;
+    callback tools-room(length);
+    callback tools-rest(length, length);
+    in property <[FunctionInfo]> functions;
+    in property <bool> palette-open;
+    in property <[PaletteRow]> palette-rows;
+    in-out property <int> palette-current;
+    callback palette-edited(string);
+    callback palette-picked(PaletteRow);
+    callback palette-closed();
+    // The keyboard is in a field for text or in the quick view.
+    out property <bool> typing: !keys.has-focus;
 
     in property <string> prompt;
     in-out property <string> command-line <=> command-edit.text;
@@ -356,36 +378,37 @@ export component MainWindow inherits Window {
                 padding-right: 8px;
                 padding-bottom: 6px;
                 spacing: 2px;
-                ToolButton {
-                    icon: Icons.newfolder;
-                    text: @tr("New folder");
-                    tip: "F7";
-                    clicked => { root.command("MakeDir"); }
+                tools-room := Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    preferred-width: 0px;
+                    changed width => { root.tools-room(self.width); }
+                    init => { root.tools-room(self.width); }
+                    HorizontalLayout {
+                        width: parent.width;
+                        spacing: 2px;
+                        for t in root.tools: HorizontalLayout {
+                            horizontal-stretch: t.kind == 2 ? 1 : 0;
+                            if t.kind == 1: VerticalLayout { alignment: center; padding-left: 4px; padding-right: 4px; VLine { } }
+                            if t.kind == 2: Rectangle { horizontal-stretch: 1; min-width: 0px; }
+                            if t.kind == 0: ToolButton {
+                                plain-text: !t.icon;
+                                icon: t.name == "ShowSysFiles" && t.checked ? Icons.eye : QuickIcons.icon(t.name);
+                                text: t.title;
+                                tip: t.tip;
+                                checked: t.checked;
+                                clicked => { root.command(t.name); }
+                            }
+                        }
+                        // Without a stretch in the list the buttons stay on the left.
+                        Rectangle { horizontal-stretch: root.tools-more ? 1 : 0.001; min-width: 0px; }
+                        if root.tools-more: rest := ToolButton {
+                            icon: Icons.more;
+                            tip: @tr("More commands");
+                            clicked => { root.tools-rest(self.absolute-position.x, self.absolute-position.y + self.height + 2px); }
+                        }
+                    }
                 }
-                VerticalLayout { alignment: center; padding-left: 4px; padding-right: 4px; VLine { } }
-                ToolButton { icon: Icons.copy; tip: @tr("Copy") + " (F5)"; clicked => { root.command("Copy"); } }
-                ToolButton { icon: Icons.move; tip: @tr("Move") + " (F6)"; clicked => { root.command("Rename"); } }
-                ToolButton { icon: Icons.rename; tip: @tr("Rename") + " (F2)"; clicked => { root.command("RenameOnly"); } }
-                ToolButton { icon: Icons.delete; tip: @tr("Delete") + " (F8)"; clicked => { root.command("Delete"); } }
-                VerticalLayout { alignment: center; padding-left: 4px; padding-right: 4px; VLine { } }
-                ToolButton { icon: Icons.pack; tip: @tr("Pack files") + " (Alt+F5)"; clicked => { root.command("PackFiles"); } }
-                ToolButton { icon: Icons.extract; tip: @tr("Extract files") + " (Alt+F9)"; clicked => { root.command("ExtractFiles"); } }
-                VerticalLayout { alignment: center; padding-left: 4px; padding-right: 4px; VLine { } }
-                ToolButton { icon: Icons.search; tip: @tr("Search") + " (Alt+F7)"; clicked => { root.command("Search"); } }
-                ToolButton { icon: Icons.edit; tip: @tr("Multi-rename tool") + " (Ctrl+M)"; clicked => { root.command("MultiRename"); } }
-                ToolButton { icon: Icons.sync; tip: @tr("Synchronize directories"); clicked => { root.command("SyncDirs"); } }
-                ToolButton { icon: Icons.compare; tip: @tr("Compare by contents"); clicked => { root.command("CompareContents"); } }
-                Rectangle { horizontal-stretch: 1; }
-                ToolButton { icon: Icons.refresh; tip: @tr("Refresh") + " (Ctrl+R)"; clicked => { root.command("Refresh"); } }
-                ToolButton { icon: Icons.swap; tip: @tr("Swap panels") + " (Ctrl+U)"; clicked => { root.command("Exchange"); } }
-                ToolButton { icon: Icons.flat; checked: root.flat; tip: @tr("Flat view") + " (Ctrl+B)"; clicked => { root.command("FlatView"); } }
-                ToolButton { icon: root.show-hidden ? Icons.eye : Icons.hidden; checked: root.show-hidden; tip: @tr("Hidden files") + " (Ctrl+H)"; clicked => { root.command("ShowSysFiles"); } }
-                ToolButton { icon: Icons.quickview; checked: root.quick-open; tip: @tr("Quick view") + " (Ctrl+Q)"; clicked => { root.command("QuickView"); } }
-                VerticalLayout { alignment: center; padding-left: 4px; padding-right: 4px; VLine { } }
-                ToolButton { icon: Icons.columns; checked: !root.brief-view; tip: @tr("Columns") + " (Ctrl+F2)"; clicked => { root.command("ColumnsView"); } }
-                ToolButton { icon: Icons.brief; checked: root.brief-view; tip: @tr("Brief") + " (Ctrl+F1)"; clicked => { root.command("BriefView"); } }
-                VerticalLayout { alignment: center; padding-left: 4px; padding-right: 4px; VLine { } }
-                ToolButton { icon: Icons.terminal; tip: @tr("Terminal") + " (F9)"; clicked => { root.command("RunTerm"); } }
             }
 
             // Panels
@@ -502,14 +525,7 @@ export component MainWindow inherits Window {
                 padding: 6px;
                 padding-top: 6px;
                 spacing: 4px;
-                FunctionKey { key: "F3"; text: @tr("View"); clicked => { root.command("View"); } }
-                FunctionKey { key: "F4"; text: @tr("Edit"); clicked => { root.command("Edit"); } }
-                FunctionKey { key: "F5"; text: @tr("Copy"); clicked => { root.command("Copy"); } }
-                FunctionKey { key: "F6"; text: @tr("Move"); clicked => { root.command("Rename"); } }
-                FunctionKey { key: "F7"; text: @tr("New folder"); clicked => { root.command("MakeDir"); } }
-                FunctionKey { key: "F8"; text: @tr("Delete"); clicked => { root.command("Delete"); } }
-                FunctionKey { key: "F9"; text: @tr("Terminal"); clicked => { root.command("RunTerm"); } }
-                FunctionKey { key: "Alt+X"; text: @tr("Exit"); clicked => { root.command("Exit"); } }
+                for f in root.functions: FunctionKey { key: f.key; text: f.title; clicked => { root.command(f.name); } }
             }
         }
     }
@@ -560,6 +576,7 @@ export component MainWindow inherits Window {
         state: root.flyout;
         items: root.flyout-items;
         quick: root.flyout-quick;
+        quick-lines: root.flyout-quick-lines;
         quick-picked(i) => { root.flyout-quick-picked(i); }
         current <=> root.flyout-current;
         picked(i) => { root.flyout-picked(i); }
@@ -567,6 +584,14 @@ export component MainWindow inherits Window {
         removed(i) => { root.flyout-removed(i); }
         typed(t) => { root.flyout-typed(t); }
         sideways(d) => { root.flyout-sideways(d); }
+    }
+
+    if root.palette-open: Palette {
+        rows: root.palette-rows;
+        current <=> root.palette-current;
+        edited(t) => { root.palette-edited(t); }
+        picked(r) => { root.palette-picked(r); }
+        closed => { root.palette-closed(); }
     }
 
     ViewMenu { width: root.width; height: root.height; }

@@ -919,9 +919,6 @@ msgstr "Иначе они вводятся в командную строку"
 msgid "Open with a single click"
 msgstr "Открывать одним щелчком"
 
-msgid "Shift+F8 does the opposite"
-msgstr "Shift+F8 делает наоборот"
-
 msgid "Ask for the target before copying and moving"
 msgstr "Спрашивать, куда копировать и перемещать"
 
@@ -1082,19 +1079,19 @@ msgid "Previous tab"
 msgstr "Предыдущая вкладка"
 
 msgid "Sort by name"
-msgstr "По имени"
+msgstr "Сортировать по имени"
 
 msgid "Sort by extension"
-msgstr "По расширению"
+msgstr "Сортировать по расширению"
 
 msgid "Sort by date"
-msgstr "По дате"
+msgstr "Сортировать по дате"
 
 msgid "Sort by size"
-msgstr "По размеру"
+msgstr "Сортировать по размеру"
 
 msgid "Sort by attributes"
-msgstr "По атрибутам"
+msgstr "Сортировать по атрибутам"
 
 msgid "Reverse the order"
 msgstr "Обратный порядок"
@@ -2182,9 +2179,6 @@ msgstr "Копируются"
 msgid "Are moved"
 msgstr "Перемещаются"
 
-msgid "Shift and the right button show the other one"
-msgstr "Shift и правая кнопка показывают другое меню"
-
 msgid "Of Commander"
 msgstr "Commander"
 
@@ -2211,3 +2205,267 @@ msgstr "только для файлов этого компьютера"
 
 msgid "the files are in different folders"
 msgstr "файлы из разных папок"
+
+msgid "right button"
+msgstr "правая кнопка"
+
+msgid "Shift + right button"
+msgstr "Shift + правая кнопка"
+
+msgid "More commands"
+msgstr "Ещё команды"
+
+msgid "Name of a command or its key"
+msgstr "Название команды или её клавиша"
+
+msgid "Nothing found"
+msgstr "Ничего не найдено"
+
+msgid "Reset all keys"
+msgstr "Сбросить все клавиши"
+
+msgid "Take the key"
+msgstr "Забрать клавишу"
+
+msgid "Add a key"
+msgstr "Добавить клавишу"
+
+msgid "As usual"
+msgstr "По умолчанию"
+
+msgid "Press the keys. Esc cancels"
+msgstr "Нажмите сочетание. Esc — отмена"
+
+msgid "Toolbar"
+msgstr "Панель кнопок"
+
+msgid "Buttons above the panels"
+msgstr "Кнопки над панелями"
+
+msgid "Separator"
+msgstr "Разделитель"
+
+msgid "Buttons that do not fit into the window are in the menu at the right edge"
+msgstr "Кнопки, которым не хватило места, собраны в меню у правого края"
+
+msgid "Other commands"
+msgstr "Другие команды"
+
+msgid "Own commands"
+msgstr "Свои команды"
+
+msgid "They can get a key and a button and are in the menu \"Commands\""
+msgstr "Им можно дать клавишу и кнопку, они есть в меню «Команды»"
+
+msgid "New command"
+msgstr "Новая команда"
+
+msgid "Program"
+msgstr "Программа"
+
+msgid "Arguments"
+msgstr "Аргументы"
+
+msgid "The folder of the panel"
+msgstr "Папка панели"
+
+msgid "{{files}} — all selected files, {{file}} — the file under the cursor, {{name}} — its name, {{folder}} — the folder of the panel, {{other}} — the folder of the second panel. Quotes are needed only around your own text with spaces"
+msgstr "{{files}} — все выделенные файлы, {{file}} — файл под курсором, {{name}} — его имя, {{folder}} — папка панели, {{other}} — папка второй панели. Кавычки нужны только вокруг своего текста с пробелами"
+
+msgid "Delete the command"
+msgstr "Удалить команду"
+
+msgid "Transfer"
+msgstr "Перенос настроек"
+
+msgid "Save the settings to a file"
+msgstr "Сохранить настройки в файл"
+
+msgid "With keys, buttons, own commands, the hotlist and search templates. Without computers, passwords and histories"
+msgstr "С клавишами, кнопками, своими командами, избранными папками и шаблонами поиска. Без компьютеров, паролей и истории"
+
+msgid "Save…"
+msgstr "Сохранить…"
+
+msgid "Take the settings from a file"
+msgstr "Взять настройки из файла"
+
+msgid "What is in it is shown first"
+msgstr "Сначала будет показано, что в нём"
+
+msgid "Open…"
+msgstr "Открыть…"
+
+msgid "The settings of a new installation"
+msgstr "Исходные настройки"
+
+msgid "Own commands, the hotlist and computers stay"
+msgstr "Свои команды, избранные папки и компьютеры останутся"
+
+msgid "Reset…"
+msgstr "Сбросить…"
+
+msgid "Window of a command from the command line"
+msgstr "Окно команды из командной строки"
+
+msgid "When the command has finished"
+msgstr "Когда команда завершилась"
+
+msgid "Stays open"
+msgstr "Остаётся открытым"
+
+msgid "Waits for a key"
+msgstr "Ждёт нажатия клавиши"
+
+msgid "Closes at once"
+msgstr "Сразу закрывается"
+
+msgid "Back to the panel after a command"
+msgstr "Возвращаться в панель после команды"
+
+msgid "Otherwise the keyboard stays in the command line"
+msgstr "Иначе клавиатура остаётся в командной строке"
+
+msgid "The file comes from a later version, a part of it may be lost."
+msgstr "Файл из более новой версии, часть настроек может потеряться."
+
+msgid "Own commands, each is shown before it runs for the first time"
+msgstr "Свои команды, каждая будет показана перед первым запуском"
+
+msgid "Commands with other keys"
+msgstr "Команд с другими клавишами"
+
+msgid "The keys are for another system, those of this one stay as they are."
+msgstr "Клавиши в файле для другой системы, здешние останутся как есть."
+
+msgid "Unknown command"
+msgstr "Неизвестная команда"
+
+msgid "the key belongs to \"{}\""
+msgstr "клавиша уже у команды «{}»"
+
+msgid "Unknown setting"
+msgstr "Неизвестная настройка"
+
+msgid "This will not be used"
+msgstr "Не будет использовано"
+
+msgid "The settings of now are kept in a file beside the settings."
+msgstr "Нынешние настройки сохранятся отдельным файлом в папке настроек."
+
+msgid "{} does the opposite"
+msgstr "{} делает наоборот"
+
+msgid "The other one: Shift + right button, {}"
+msgstr "Другое меню: Shift + правая кнопка, {}"
+
+msgid "The key {} belongs to:"
+msgstr "Клавиша {} уже занята командой:"
+
+msgid "The settings are saved"
+msgstr "Настройки сохранены"
+
+msgid "There are no settings of Commander in this file"
+msgstr "В этом файле нет настроек Commander"
+
+msgid "The former ones are here"
+msgstr "Прежние лежат здесь"
+
+msgid "The settings are changed"
+msgstr "Настройки изменены"
+
+msgid "All commands get their usual keys again. Your keys will be lost."
+msgstr "Все команды получат обычные клавиши. Ваши назначения пропадут."
+
+msgid "All settings, keys and buttons become as in a new installation."
+msgstr "Все настройки, клавиши и кнопки станут как после установки."
+
+msgid "The rest at the right edge"
+msgstr "Остальные у правого края"
+
+msgid "This command came with imported settings. It will run:"
+msgstr "Эта команда пришла с чужими настройками. Она запустит:"
+
+msgid "In the folder:"
+msgstr "В папке:"
+
+msgid "Makes a copy beside the file"
+msgstr "Создаёт копию рядом с файлом"
+
+msgid "If the recycle bin is off in the settings, it is used here"
+msgstr "Если корзина в настройках отключена, здесь она используется"
+
+msgid "Overwrites the contents first, nothing can be restored"
+msgstr "Сначала затирает содержимое, восстановить нельзя"
+
+msgid "Also for archives with an unusual extension"
+msgstr "Подходит и для архивов с необычным расширением"
+
+msgid "Counts all folders of the panel"
+msgstr "Считает все папки панели"
+
+msgid "That of Windows, or that of Commander if the first one is usual"
+msgstr "Меню Windows или, если оно выбрано обычным, меню Commander"
+
+msgid "Selects files that are only here or newer"
+msgstr "Выделяет файлы, которые есть только здесь или новее"
+
+msgid "Until the panel is closed"
+msgstr "До закрытия вкладки"
+
+msgid "Shows only the files whose names fit"
+msgstr "Показывает только файлы с подходящими именами"
+
+msgid "The files of all subfolders in one list"
+msgstr "Файлы всех вложенных папок одним списком"
+
+msgid "Shows the current file in the other panel"
+msgstr "Показывает текущий файл в другой панели"
+
+msgid "Opens the folder under the cursor there"
+msgstr "Открывает там папку под курсором"
+
+msgid "Opens the current folder there"
+msgstr "Открывает там текущую папку"
+
+msgid "It stays in its folder"
+msgstr "Она остаётся в своей папке"
+
+msgid "Finds a command by its name or key"
+msgstr "Находит команду по названию или клавише"
+
+msgid "This key moves the cursor"
+msgstr "Эта клавиша двигает курсор"
+
+msgid "This key marks files"
+msgstr "Эта клавиша выделяет файлы"
+
+msgid "The panels need this key themselves"
+msgstr "Эта клавиша нужна самим панелям"
+
+msgid "The system takes this key"
+msgstr "Эту клавишу забирает система"
+
+msgid "Letters and digits alone are for typing"
+msgstr "Буквы и цифры без Ctrl и Alt нужны для набора"
+
+msgid "Clear the line"
+msgstr "Очистить строку"
+
+msgid "Go to the panel"
+msgstr "Перейти в панель"
+
+msgid "Viewer"
+msgstr "Просмотр"
+
+msgid "Next and previous match"
+msgstr "Следующее и предыдущее совпадение"
+
+msgid "Editor"
+msgstr "Редактор"
+
+msgid "All commands"
+msgstr "Все команды"
+
+msgid "Run"
+msgstr "Запустить"

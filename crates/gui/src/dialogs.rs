@@ -254,7 +254,7 @@ impl App {
                     Some((_, title, Some(why))) => app.toast(format!("{title}: {why}")),
                     Some((name, ..)) => {
                         app.close_menu();
-                        app.command(name);
+                        app.command(&name);
                     }
                     None => {}
                 }
@@ -352,7 +352,7 @@ pub struct Menu {
     pub items: Vec<MenuItem>,
     pub width: f32,
     /// Buttons at the top: the command, its name and why it cannot be used now.
-    pub quick: Vec<(&'static str, String, Option<String>)>,
+    pub quick: Vec<(String, String, Option<String>)>,
     /// A letter opens its item at once instead of only moving to it.
     pub letters: bool,
     /// The Delete key on an item.
@@ -375,10 +375,12 @@ impl App {
         self.generation.set(self.generation.get() + 1);
         self.win.set_flyout_items(ModelRc::new(VecModel::from(items)));
         let quick = menu.quick.iter().map(|(name, title, obstacle)| QuickAction {
-            name: (*name).into(),
+            name: name.as_str().into(),
             title: title.as_str().into(),
             enabled: obstacle.is_none(),
         });
+        let lines = menu.quick.iter().filter(|q| q.0 == commander_core::config::LINE).count();
+        self.win.set_flyout_quick_lines(lines as i32);
         self.win.set_flyout_quick(ModelRc::new(VecModel::from(quick.collect::<Vec<_>>())));
         self.win.set_flyout_current(current as i32);
         self.win.set_flyout(FlyoutState {

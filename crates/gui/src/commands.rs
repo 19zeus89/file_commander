@@ -3,7 +3,9 @@
 
 use crate::app::{later, App};
 use crate::dialogs::{Dialog, Menu, MenuItem};
-use commander_core::config::{Bookmark, ViewMode};
+use crate::keys;
+use commander_core::config::{After, Bookmark, Program, ViewMode, LINE, SPACE};
+use commander_core::launch;
 use commander_core::keyboard::latin;
 use commander_core::sort::SortKey;
 use commander_core::drives::DriveKind;
@@ -20,13 +22,12 @@ pub const QUICK: &[&str] = &[
 ];
 
 /// The short name of a command for a button.
-pub fn title(name: &str) -> String {
+fn short_title(name: &str) -> String {
     match name {
-        // Beside "Cut" and "Paste" it is clear what is meant; the other two go
-        // straight to the second panel.
+        LINE => tr("Separator"),
+        SPACE => tr("The rest at the right edge"),
+        // Beside "Cut" and "Paste" it is clear what is meant.
         "CopyToClipboard" => tr("Copy"),
-        "Copy" => format!("{} (F5)", tr("Copy")),
-        "Rename" => format!("{} (F6)", tr("Move")),
         "CopyFullNamesToClip" => tr("Copy the path"),
         _ => tr(find(name).map_or("", |c| c.title)),
     }
@@ -146,8 +147,31 @@ commands! {
     "HorizontalFilePanels", "Panels one above the other";
     "FullScreen", "Full screen", "F11", "Alt+F11";
     "Options", "Settings", "Ctrl+,";
+    "Palette", "All commands", "Ctrl+Shift+P";
     "Help", "Keyboard shortcuts", "F1";
     "About", "About the program";
+}
+
+/// What the title alone does not say.
+pub fn about(name: &str) -> &'static str {
+    match name {
+        "CopySamePanel" => "Makes a copy beside the file",
+        "DeleteOther" => "If the recycle bin is off in the settings, it is used here",
+        "Wipe" => "Overwrites the contents first, nothing can be restored",
+        "OpenArchive" => "Also for archives with an unusual extension",
+        "CountDirContent" => "Counts all folders of the panel",
+        "OtherContextMenu" => "That of Windows, or that of Commander if the first one is usual",
+        "CompareDirectories" => "Selects files that are only here or newer",
+        "SaveSelection" => "Until the panel is closed",
+        "QuickFilter" => "Shows only the files whose names fit",
+        "FlatView" => "The files of all subfolders in one list",
+        "QuickView" => "Shows the current file in the other panel",
+        "TransferLeft" | "TransferRight" => "Opens the folder under the cursor there",
+        "TargetEqualSource" => "Opens the current folder there",
+        "LockTab" => "It stays in its folder",
+        "Palette" => "Finds a command by its name or key",
+        _ => "",
+    }
 }
 
 pub const MENUS: &[(&str, &[&str])] = &[
@@ -166,7 +190,8 @@ pub const MENUS: &[(&str, &[&str])] = &[
     ("Commands", &[
         "Search", "QuickFilter", "QuickSearch", "MultiRename", "SyncDirs", "CompareContents", "-",
         "DirHotList", "DirHistory", "CmdHistory", "-", "CountDirContent", "RunTerm",
-        "OpenInSystem", "ConnectComputer", "-", "Exchange", "TargetEqualSource",
+        "OpenInSystem", "ConnectComputer", "-", "Exchange", "TargetEqualSource", "-",
+        "Palette",
     ]),
     ("Tabs", &[
         "NewTab", "OpenDirInNewTab", "CloseTab", "CloseOtherTabs", "LockTab", "-", "NextTab",
@@ -256,10 +281,6 @@ pub fn with_ctrl(text: &str, ctrl: bool, alt: bool) -> String {
     }
 }
 
-pub fn find_key(key: &str) -> Option<&'static Command> {
-    COMMANDS.iter().find(|c| c.keys.contains(&key))
-}
-
 pub fn find(name: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.name == name)
 }
@@ -276,6 +297,9 @@ impl App {
                 crate::desktop::cancel_drag();
             }
             return true;
+        }
+        if self.win.get_typing() && !for_panel(&key) {
+            return false;
         }
         let side = self.active.get();
         let searching = !self.search.borrow().is_empty();
@@ -330,8 +354,9 @@ impl App {
                 }
             }
             _ => {
-                if let Some(c) = find_key(&key) {
-                    self.command(c.name);
+                let command = keys::command(&self.own_keys(), &key);
+                if let Some(name) = command {
+                    self.command(&name);
                     return true;
                 }
                 if let Some(n) = digit(&key, "Alt+") {
@@ -490,7 +515,15 @@ impl App {
     pub fn run_command_line(self: &Rc<Self>, text: &str) {
         let line = text.trim().to_string();
         self.win.set_command_line(SharedString::new());
-        self.win.invoke_focus_list();
+        let (after, back) = {
+            let set = &self.cfg.borrow().settings;
+            (set.after_command, set.back_to_panel)
+        };
+        if back || line.is_empty() {
+            self.win.invoke_focus_list();
+        } else {
+            self.win.invoke_focus_command();
+        }
         if line.is_empty() {
             return;
         }
@@ -507,8 +540,10 @@ impl App {
             return self.go_typed(side, &line);
         }
         let dir = self.work_dir();
-        if let Err(e) = commander_core::fsutil::open_terminal(&dir, Some(&line)) {
-            self.error(format!("{line}\n{}", commander_core::ops::describe(&e)));
+        match commander_core::fsutil::open_terminal(&dir, Some(&line), after) {
+            Ok(Some(child)) if back => crate::platform::return_after(child, self.win.window()),
+            Ok(_) => {}
+            Err(e) => self.error(format!("{line}\n{}", commander_core::ops::describe(&e))),
         }
     }
 
@@ -519,7 +554,7 @@ impl App {
 
     // ------------------------------------------------------------ Menus
 
-    fn is_checked(&self, name: &str) -> bool {
+    pub fn is_checked(&self, name: &str) -> bool {
         let side = self.active.get();
         let panels = self.panels.borrow();
         let tab = panels[side].tab();
@@ -542,20 +577,118 @@ impl App {
         }
     }
 
-    pub fn menu_items(&self, names: &[&'static str]) -> Vec<MenuItem> {
+    pub fn menu_items(&self, names: &[impl AsRef<str>]) -> Vec<MenuItem> {
         let mut items = Vec::new();
-        for name in names {
-            let Some(c) = find(name) else {
+        for name in names.iter().map(AsRef::as_ref) {
+            let Some(title) = self.title(name) else {
                 items.push(MenuItem::separator());
                 continue;
             };
+            let command = name.to_string();
             items.push(
-                MenuItem::new(tr(c.title), move |app| app.command(c.name))
-                    .detail(c.keys.first().copied().unwrap_or_default())
+                MenuItem::new(title, move |app| app.command(&command))
+                    .detail(self.key_of(name))
                     .checked(self.is_checked(name)),
             );
         }
         items
+    }
+
+    // ------------------------------------------------------------ Names and keys
+
+    pub fn own_keys(&self) -> keys::Own {
+        let cfg = self.cfg.borrow();
+        let mut own = cfg.settings.keys.get(keys::OS).cloned().unwrap_or_default();
+        // A command that this version does not know must not hold a key.
+        own.retain(|name, _| find(name).is_some() || cfg.programs.iter().any(|p| p.id == *name));
+        own
+    }
+
+    /// The first key of a command as it is shown, or nothing.
+    pub fn key_of(&self, name: &str) -> String {
+        keys::of(&self.own_keys(), name).first().map(|k| keys::shown(k)).unwrap_or_default()
+    }
+
+    fn program(&self, name: &str) -> Option<Program> {
+        self.cfg.borrow().programs.iter().find(|p| p.id == name).cloned()
+    }
+
+    /// `None` if there is no such command, as with separators.
+    pub fn title(&self, name: &str) -> Option<String> {
+        match find(name) {
+            Some(c) => Some(tr(c.title)),
+            None => self.program(name).map(|p| p.title),
+        }
+    }
+
+    /// For a button; a separator has a name there, too.
+    pub fn short_title(&self, name: &str) -> String {
+        let title = self.program(name).map_or_else(|| short_title(name), |p| p.title);
+        match name {
+            // The key tells it from the copying to the clipboard.
+            "Copy" | "Rename" if !self.key_of(name).is_empty() => format!("{title} ({})", self.key_of(name)),
+            _ => title,
+        }
+    }
+
+    /// All that can be called, in the order of the program.
+    pub fn all_commands(&self) -> Vec<String> {
+        let own = self.cfg.borrow().programs.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        COMMANDS.iter().map(|c| c.name.to_string()).chain(own).collect()
+    }
+
+    // ------------------------------------------------------------ Own commands
+
+    fn run_program(self: &Rc<Self>, p: Program) {
+        let side = self.active.get();
+        let (here, other) = (self.location(side), self.location(1 - side).work_dir());
+        let entries = self.targets();
+        let folder = here.work_dir();
+        let far = fs::is_remote(&folder) || fs::is_remote(&other) && (p.arguments.clone() + &p.folder).contains("{other}");
+        let why = if launch::needs_file(&p) && entries.is_empty() {
+            Some("no file is chosen")
+        } else if here.is_archive() {
+            Some("not inside an archive")
+        } else if far || entries.iter().any(|e| fs::is_remote(&e.path)) {
+            Some("only for files of this computer")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return self.toast(format!("{}: {}", p.title, tr(why)));
+        }
+        let under = self.with_tab(side, |t| t.current().filter(|e| !e.is_parent()).map(|e| e.path.clone()));
+        let files: Vec<_> = entries.into_iter().map(|e| e.path).collect();
+        let place = launch::Place { file: under.or_else(|| files.first().cloned()), files, folder, other };
+        if p.trusted {
+            return self.launch_program(&p, &place);
+        }
+        let list = launch::arguments(&p.arguments, &place);
+        let list: Vec<_> = list.iter().map(|a| format!("    {}", a.display())).collect();
+        let text = format!(
+            "{}\n\n{}\n{}\n\n{}\n{}",
+            tr("This command came with imported settings. It will run:"),
+            p.program,
+            list.join("\n"),
+            tr("In the folder:"),
+            launch::folder(&p, &place).display()
+        );
+        Dialog::new(p.title.clone()).message(text).width(640.0).buttons(&["Run", "Cancel"]).danger(true).accept(
+            self,
+            move |app, _| {
+                if let Some(mine) = app.cfg.borrow_mut().programs.iter_mut().find(|q| q.id == p.id) {
+                    mine.trusted = true;
+                }
+                app.save();
+                app.launch_program(&p, &place);
+            },
+        );
+    }
+
+    fn launch_program(self: &Rc<Self>, p: &Program, place: &launch::Place) {
+        if let Err(e) = launch::run(p, place) {
+            self.error(format!("{}\n{}", p.program, commander_core::ops::describe(&e)));
+        }
     }
 
     /// Shows the menu at the top of the screen (macOS) as it has to be now.
@@ -564,7 +697,8 @@ impl App {
             return;
         }
         let names = MENUS.iter().flat_map(|m| m.1);
-        let state = (tr("Files"), names.map(|n| self.is_checked(n)).collect::<Vec<_>>());
+        let marks = names.map(|n| self.is_checked(n)).collect::<Vec<_>>();
+        let state = (format!("{}{:?}", tr("Files"), self.own_keys()), marks);
         // Building it again is not free, and this is called for every step.
         if self.system_menu.replace(state.clone()) == state {
             return;
@@ -572,9 +706,9 @@ impl App {
         let menus = MENUS.iter().map(|(title, names)| {
             let items = names.iter().map(|name| match find(name) {
                 Some(c) => SystemMenuItem {
-                    title: match c.keys.first() {
-                        Some(key) => format!("{}    {}", tr(c.title), mac_key(key)).into(),
-                        None => tr(c.title).into(),
+                    title: match self.key_of(c.name) {
+                        key if key.is_empty() => tr(c.title).into(),
+                        key => format!("{}    {key}", tr(c.title)).into(),
                     },
                     command: c.name.into(),
                     checkable: CHECKABLE.contains(&c.name),
@@ -599,11 +733,17 @@ impl App {
     }
 
     pub fn main_menu(self: &Rc<Self>, i: usize, x: f32, y: f32) {
-        let items = self.menu_items(MENUS[i].1);
+        let mut names: Vec<String> = MENUS[i].1.iter().map(|n| n.to_string()).collect();
+        let own = self.cfg.borrow().programs.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        if MENUS[i].0 == "Commands" && !own.is_empty() {
+            names.push(LINE.into());
+            names.extend(own);
+        }
+        let items = self.menu_items(&names);
         self.show_menu(Menu { items, width: 340.0, ..Default::default() }, x, y, 0);
     }
 
-    pub fn command_menu(self: &Rc<Self>, names: &[&'static str], x: f32, y: f32) {
+    pub fn command_menu(self: &Rc<Self>, names: &[impl AsRef<str>], x: f32, y: f32) {
         let items = self.menu_items(names);
         self.show_menu(Menu { items, width: 280.0, ..Default::default() }, x, y, usize::MAX);
     }
@@ -739,6 +879,11 @@ impl App {
     // ------------------------------------------------------------ Commands
 
     pub fn command(self: &Rc<Self>, name: &str) {
+        // A button may have to look pressed now.
+        later(self, |app| app.sync_tools());
+        if let Some(p) = self.program(name) {
+            return self.run_program(p);
+        }
         let side = self.active.get();
         match name {
             "View" => self.view_file(),
@@ -805,6 +950,7 @@ impl App {
             "CompareContents" => crate::tools::compare_files(self),
             "Options" => crate::tools::open_settings(self, 0),
             "Help" => crate::tools::open_settings(self, 3),
+            "Palette" => self.open_palette(),
             "QuickFilter" => {
                 let open = !self.filter_open[side].get();
                 self.filter_open[side].set(open);
@@ -825,7 +971,7 @@ impl App {
             "DirHistory" => self.history_menu(),
             "CmdHistory" => self.command_history_menu(),
             "RunTerm" => {
-                if let Err(e) = commander_core::fsutil::open_terminal(&self.work_dir(), None) {
+                if let Err(e) = commander_core::fsutil::open_terminal(&self.work_dir(), None, After::Stay) {
                     self.error(commander_core::ops::describe(&e));
                 }
             }
@@ -1009,37 +1155,29 @@ impl App {
     }
 }
 
-/// The keys as macOS writes them. Command is there what Ctrl is elsewhere. They
-/// are only shown: as keys of the menu they would be taken from text fields.
-fn mac_key(key: &str) -> String {
-    let (mut rest, mut out) = (key, String::new());
-    for (name, sign) in [("Ctrl+", "⌘"), ("Alt+", "⌥"), ("Shift+", "⇧")] {
-        if let Some(r) = rest.strip_prefix(name).filter(|r| !r.is_empty()) {
-            out += sign;
-            rest = r;
-        }
-    }
-    out + match rest {
-        "Enter" => "↩",
-        "Del" => "⌦",
-        "Backspace" => "⌫",
-        "Tab" => "⇥",
-        "Esc" => "⎋",
-        "Up" => "↑",
-        "Down" => "↓",
-        "Left" => "←",
-        "Right" => "→",
-        "PgUp" => "⇞",
-        "PgDn" => "⇟",
-        "Home" => "↖",
-        "End" => "↘",
-        other => other,
-    }
-}
-
 fn digit(key: &str, prefix: &str) -> Option<usize> {
     let d = key.strip_prefix(prefix)?.parse::<usize>().ok().filter(|d| *d < 10)?;
     Some((d + 9) % 10)
+}
+
+/// Whether a key means something to the panels while a text is being typed. The
+/// field takes what it needs first; what is left must not touch files.
+fn for_panel(key: &str) -> bool {
+    let base = match key.rfind('+') {
+        Some(i) if i + 1 < key.len() => &key[i + 1..],
+        // "Ctrl++" ends with the key itself.
+        Some(_) => "+",
+        None => key,
+    };
+    let (ctrl, alt) = (key.starts_with("Ctrl+"), key.contains("Alt+"));
+    let function = base.len() > 1 && base.starts_with('F');
+    let text = base.chars().count() == 1;
+    match base {
+        _ if alt || function => true,
+        "Space" | "Del" | "Backspace" | "Ins" | "Home" | "End" | "Left" | "Right" => false,
+        "A" | "C" | "V" | "X" | "Y" | "Z" => false,
+        _ => ctrl || !text,
+    }
 }
 
 pub fn short_path(p: &std::path::Path) -> String {
@@ -1076,7 +1214,7 @@ mod tests {
         assert_eq!(with_ctrl("s", true, true), "");
         // Ctrl+H is on the same key in Russian.
         let key = key_name("р", true, false, false).unwrap();
-        assert_eq!(find_key(&key).map(|c| c.name), Some("ShowSysFiles"));
+        assert_eq!(keys::command(&keys::Own::new(), &key).as_deref(), Some("ShowSysFiles"));
         assert_eq!(key_name("+", false, false, true).as_deref(), Some("+"));
         assert_eq!(key_name("\u{f708}", false, true, false).as_deref(), Some("Alt+F5"));
         assert_eq!(key_name("\u{11}", true, false, false), None);
@@ -1086,10 +1224,11 @@ mod tests {
     }
 
     #[test]
-    fn keys_of_macos() {
-        assert_eq!(mac_key("Ctrl+Shift+F5"), "⌘⇧F5");
-        assert_eq!(mac_key("Alt+Shift+Enter"), "⌥⇧↩");
-        assert_eq!((mac_key("+"), mac_key("Ctrl++"), mac_key("Ctrl+-")), ("+".into(), "⌘+".into(), "⌘-".into()));
+    fn typing_does_not_touch_files() {
+        let no = ["Del", "Shift+Del", "Ctrl+Del", "A", "+", "Shift+Ins", "Ctrl+V", "Ctrl+Z", "Space", "Backspace", "Ctrl+Left"];
+        assert_eq!(no.map(for_panel), [false; 11]);
+        let yes = ["F5", "Shift+F8", "Alt+F7", "Alt+X", "Ctrl+R", "Ctrl+Shift+P", "Ctrl++", "Esc", "Tab", "Down", "Alt+Left"];
+        assert_eq!(yes.map(for_panel), [true; 11]);
     }
 
     #[test]
@@ -1100,6 +1239,9 @@ mod tests {
         keys.dedup();
         assert_eq!(all, keys.len(), "one key for two commands");
         assert!(CHECKABLE.iter().all(|n| find(n).is_some()));
+        for name in commander_core::config::TOOLBAR.iter().chain(QUICK).filter(|n| ![LINE, SPACE].contains(n)) {
+            assert!(find(name).is_some(), "{name}");
+        }
         for (_, items) in MENUS {
             for name in items.iter().filter(|n| **n != "-") {
                 assert!(find(name).is_some(), "{name}");

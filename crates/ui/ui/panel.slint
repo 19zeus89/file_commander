@@ -50,12 +50,16 @@ export struct PanelState {
     generation: int,
 }
 
+// The names of commands with their keys.
+export struct KeyTips { back: string, forward: string, parent: string, root: string, hotlist: string, history: string }
+
 // Everything a panel tells the program; `side` is 0 for left, 1 for right.
 export global Panels {
     // The panel whose path is being typed, -1 if none. The one who takes the
     // focus ends it: the field itself also loses the focus when the user only
     // looks into another window.
     in-out property <int> editing: -1;
+    in property <KeyTips> tips;
     callback activate(side: int);
     callback click(side: int, row: int, ctrl: bool, shift: bool);
     callback open(side: int, row: int);
@@ -377,27 +381,27 @@ export component FilePanel inherits Rectangle {
                         icon: Icons.back;
                         icon-size: 14px;
                         enabled: root.state.can-back;
-                        tip: @tr("Back") + " (Alt+←)";
+                        tip: Panels.tips.back;
                         clicked => { Panels.command(root.side, "ViewHistoryPrev"); }
                     }
                     ToolButton {
                         icon: Icons.forward;
                         icon-size: 14px;
                         enabled: root.state.can-forward;
-                        tip: @tr("Forward") + " (Alt+→)";
+                        tip: Panels.tips.forward;
                         clicked => { Panels.command(root.side, "ViewHistoryNext"); }
                     }
                     ToolButton {
                         icon: Icons.up;
                         icon-size: 14px;
-                        tip: @tr("Parent directory") + " (Ctrl+PgUp)";
+                        tip: Panels.tips.parent;
                         clicked => { Panels.command(root.side, "ChangeDirToParent"); }
                     }
                     ToolButton {
                         icon: Icons.root;
                         icon-size: 14px;
                         enabled: root.state.crumbs.length > 1;
-                        tip: @tr("Root of the drive") + " (Ctrl+\\)";
+                        tip: Panels.tips.root;
                         clicked => { Panels.command(root.side, "ChangeDirToRoot"); }
                     }
                     Rectangle {
@@ -467,12 +471,12 @@ export component FilePanel inherits Rectangle {
                     }
                     ToolButton {
                         icon: Icons.star;
-                        tip: @tr("Directory hotlist") + " (Ctrl+D)";
+                        tip: Panels.tips.hotlist;
                         clicked => { Panels.command(root.side, "DirHotList"); }
                     }
                     ToolButton {
                         icon: Icons.history;
-                        tip: @tr("Directory history") + " (Alt+↓)";
+                        tip: Panels.tips.history;
                         clicked => { Panels.command(root.side, "DirHistory"); }
                     }
                 }

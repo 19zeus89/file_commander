@@ -3,6 +3,7 @@ import { Keys, Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { QuickIcons } from "flyout.slint";
 import { Card, Heading, Icon, SettingRow, ToolButton } from "widgets.slint";
+import { KeyInfo, KeysPage, ProfilePage, ProgramForm, ProgramsPage, ToolbarPage, ToolChoice } from "setup.slint";
 
 export component Label inherits Text {
     color: Theme.text-secondary;
@@ -435,6 +436,9 @@ export struct SettingsForm {
     trash: bool,
     confirm-delete: bool,
     confirm-copy: bool,
+    // 0: the window stays, 1: waits for a key, 2: closes.
+    after-command: int,
+    back-to-panel: bool,
     drag-moves: int,
     context-menu: int,
     letters-search: bool,
@@ -456,7 +460,6 @@ export struct SettingsForm {
 }
 
 export struct QuickChoice { name: string, title: string, on: bool }
-export struct KeyInfo { keys: string, title: string }
 // `command` is what the setting becomes, `place` is what is shown.
 export struct ProgramInfo { name: string, place: string, command: string }
 
@@ -501,6 +504,55 @@ export component SettingsWindow inherits Window {
     // What the processor allows.
     in property <int> max-threads: 1;
     in property <[KeyInfo]> keys;
+    in property <string> key-current;
+    in property <string> key-title;
+    in property <string> key-about;
+    in property <[string]> key-chips;
+    in property <bool> key-changed;
+    in-out property <bool> key-waiting;
+    in property <string> key-message;
+    in property <bool> key-question;
+    callback key-filter(string);
+    callback key-select(string);
+    callback key-pressed(string, bool, bool, bool);
+    callback key-removed(int);
+    callback key-reset();
+    callback key-reset-all();
+    callback key-answer(bool);
+
+    in property <[ToolChoice]> tools;
+    in property <[ToolChoice]> tools-others;
+    callback tools-filter(string);
+    callback tools-add(string);
+    callback tools-removed(int);
+    callback tools-moved(int, int);
+    callback tools-reset();
+
+    in property <[ToolChoice]> own;
+    in property <int> own-current: -1;
+    in-out property <ProgramForm> own-form;
+    callback own-select(int);
+    callback own-add();
+    callback own-removed();
+    callback own-changed();
+    callback own-browse();
+
+    // The system has a dialog for files.
+    in property <bool> can-browse;
+    in-out property <string> profile-path;
+    in property <string> profile-title;
+    in property <string> profile-report;
+    in property <bool> profile-question;
+    callback profile-save();
+    callback profile-load();
+    callback profile-reset();
+    callback profile-answer(bool);
+    // The dialog of the system has a file.
+    callback profile-chosen(bool);
+
+    // Descriptions with the keys that the commands have now.
+    in property <string> delete-hint;
+    in property <string> menu-hint;
     in property <string> config-path;
     // The name of the program of the system for texts.
     in property <string> system-editor;
@@ -510,12 +562,18 @@ export component SettingsWindow inherits Window {
     in property <[QuickChoice]> quick;
     callback quick-toggled(int);
     callback quick-moved(int, int);
+    callback quick-line();
+    callback quick-reset();
     in-out property <int> page;
     callback changed();
     callback filter-programs(string);
     callback leave();
 
-    FocusScope {
+    // The element with the focus may have gone, and Escape has to work.
+    changed page => { scope.focus(); }
+    changed key-waiting => { if (!self.key-waiting) { scope.focus(); } }
+    changed own-current => { if (self.own-current < 0) { scope.focus(); } }
+    scope := FocusScope {
         capture-key-pressed(e) => {
             return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
         }
@@ -531,10 +589,13 @@ export component SettingsWindow inherits Window {
                 spacing: 4px;
                 alignment: start;
                 NavItem { icon: Icons.eye; text: @tr("Appearance"); active: root.page == 0; clicked => { root.page = 0; } }
+                NavItem { icon: Icons.columns; text: @tr("Toolbar"); active: root.page == 5; clicked => { root.page = 5; } }
                 NavItem { icon: Icons.brief; text: @tr("Panels"); active: root.page == 1; clicked => { root.page = 1; } }
                 NavItem { icon: Icons.copy; text: @tr("Operations"); active: root.page == 2; clicked => { root.page = 2; } }
                 NavItem { icon: Icons.more; text: @tr("Mouse and menu"); active: root.page == 4; clicked => { root.page = 4; } }
                 NavItem { icon: Icons.terminal; text: @tr("Keyboard"); active: root.page == 3; clicked => { root.page = 3; } }
+                NavItem { icon: Icons.play; text: @tr("Own commands"); active: root.page == 6; clicked => { root.page = 6; } }
+                NavItem { icon: Icons.swap; text: @tr("Transfer"); active: root.page == 7; clicked => { root.page = 7; } }
             }
             Rectangle {
                 background: Theme.layer;
@@ -630,22 +691,27 @@ export component SettingsWindow inherits Window {
                             }
                             SettingRow {
                                 title: @tr("Context menu");
-                                description: @tr("Shift and the right button show the other one");
-                                ComboBox { width: 260px; model: [@tr("Of Commander"), @tr("Combined, with quick actions"), @tr("Of the system")]; current-index <=> root.form.context-menu; selected => { root.changed(); } }
+                                description: root.menu-hint;
+                                ComboBox { width: 220px; model: [@tr("Of Commander"), @tr("Combined, with quick actions"), @tr("Of the system")]; current-index <=> root.form.context-menu; selected => { root.changed(); } }
                             }
                             if root.form.context-menu == 1: Card {
                                 border-radius: 4px;
                                 VerticalLayout {
                                     padding: 16px;
                                     spacing: 2px;
-                                    Text { text: @tr("Quick actions"); color: Theme.text; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { text: @tr("Quick actions"); color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                                        Button { text: @tr("Separator"); clicked => { root.quick-line(); } }
+                                        Button { text: @tr("As usual"); clicked => { root.quick-reset(); } }
+                                    }
                                     Text { text: @tr("The arrows change the order"); font-size: 12px; color: Theme.text-secondary; }
                                     Rectangle { height: 6px; }
                                     for q[i] in root.quick: HorizontalLayout {
                                         height: 34px;
                                         spacing: 10px;
                                         CheckBox { checked: q.on; toggled => { root.quick-toggled(i); } }
-                                        VerticalLayout { alignment: center; Icon { source: QuickIcons.icon(q.name); } }
+                                        VerticalLayout { alignment: center; Icon { source: QuickIcons.icon(q.name); visible: q.name != "-"; } }
                                         Cell { text: q.title; horizontal-stretch: 1; }
                                         ToolButton { icon: Icons.up; tip: @tr("Up"); enabled: q.on && i > 0; clicked => { root.quick-moved(i, -1); } }
                                         ToolButton { icon: Icons.down; tip: @tr("Down"); enabled: q.on && i + 1 < root.quick.length && root.quick[i + 1].on; clicked => { root.quick-moved(i, 1); } }
@@ -653,12 +719,43 @@ export component SettingsWindow inherits Window {
                                 }
                             }
                         }
+                        if root.page == 5: ToolbarPage {
+                            chosen: root.tools;
+                            others: root.tools-others;
+                            filter(t) => { root.tools-filter(t); }
+                            add(n) => { root.tools-add(n); }
+                            removed(i) => { root.tools-removed(i); }
+                            moved(i, by) => { root.tools-moved(i, by); }
+                            reset => { root.tools-reset(); }
+                        }
+                        if root.page == 6: ProgramsPage {
+                            list: root.own;
+                            current: root.own-current;
+                            form <=> root.own-form;
+                            can-browse: root.can-browse;
+                            select(i) => { root.own-select(i); }
+                            add => { root.own-add(); }
+                            removed => { root.own-removed(); }
+                            changed-form => { root.own-changed(); }
+                            browse => { root.own-browse(); }
+                        }
+                        if root.page == 7: ProfilePage {
+                            can-browse: root.can-browse;
+                            path <=> root.profile-path;
+                            title: root.profile-title;
+                            report: root.profile-report;
+                            question: root.profile-question;
+                            save => { root.profile-save(); }
+                            load => { root.profile-load(); }
+                            reset => { root.profile-reset(); }
+                            answer(yes) => { root.profile-answer(yes); }
+                        }
                         if root.page == 2: VerticalLayout {
                             spacing: 6px;
                             Heading { text: @tr("Operations"); }
                             SettingRow {
                                 title: @tr("Delete to the recycle bin");
-                                description: @tr("Shift+F8 does the opposite");
+                                description: root.delete-hint;
                                 Switch { checked <=> root.form.trash; toggled => { root.changed(); } }
                             }
                             SettingRow {
@@ -677,6 +774,16 @@ export component SettingsWindow inherits Window {
                                     if root.form.threads-kind == 1: SpinBox { minimum: min(2, root.max-threads); maximum: root.max-threads; value <=> root.form.threads; edited => { root.changed(); } }
                                     ComboBox { width: 260px; model: root.thread-kinds; current-index <=> root.form.threads-kind; selected => { root.changed(); } }
                                 }
+                            }
+                            SettingRow {
+                                title: @tr("Window of a command from the command line");
+                                description: @tr("When the command has finished");
+                                ComboBox { width: 260px; model: [@tr("Stays open"), @tr("Waits for a key"), @tr("Closes at once")]; current-index <=> root.form.after-command; selected => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Back to the panel after a command");
+                                description: @tr("Otherwise the keyboard stays in the command line");
+                                Switch { checked <=> root.form.back-to-panel; toggled => { root.changed(); } }
                             }
                             SettingRow {
                                 title: @tr("Editor for F4");
@@ -726,18 +833,23 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                if root.page == 3: ListView {
-                    for k in root.keys: Rectangle {
-                        height: 34px;
-                        HorizontalLayout {
-                            padding-left: 28px;
-                            padding-right: 28px;
-                            spacing: 16px;
-                            Cell { text: k.title; horizontal-stretch: 1; }
-                            Cell { text: k.keys; color: Theme.text-secondary; horizontal-alignment: right; }
-                        }
-                        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.divider; }
-                    }
+                if root.page == 3: KeysPage {
+                    rows: root.keys;
+                    current: root.key-current;
+                    title: root.key-title;
+                    about: root.key-about;
+                    chips: root.key-chips;
+                    changed-keys: root.key-changed;
+                    waiting <=> root.key-waiting;
+                    message: root.key-message;
+                    question: root.key-question;
+                    filter(t) => { root.key-filter(t); }
+                    select(n) => { root.key-select(n); }
+                    pressed(t, c, a, s) => { root.key-pressed(t, c, a, s); }
+                    removed(i) => { root.key-removed(i); }
+                    reset => { root.key-reset(); }
+                    reset-all => { root.key-reset-all(); }
+                    answer(yes) => { root.key-answer(yes); }
                 }
             }
         }
