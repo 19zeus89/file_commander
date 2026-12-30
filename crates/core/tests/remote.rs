@@ -113,6 +113,15 @@ fn copies_and_moves_both_ways() {
     run(copy(t.far("moved/tree"), t.far("twice"), false));
     assert_eq!((t.there("twice/tree/one.txt"), t.there("moved/tree/one.txt")), ("one".into(), "one".into()));
 
+    // Over a file that is there.
+    put(t.here("new/one.txt"), "a newer text");
+    run(copy(t.here("new/one.txt"), t.far("twice/tree"), false));
+    assert_eq!(t.there("twice/tree/one.txt"), "a newer text");
+    let all: Vec<_> = fs::read_dir(t.far("twice/tree")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(all.len(), 3, "{all:?}");
+    fsutil::save(&t.far("twice/tree/one.txt"), b"edited").unwrap();
+    assert_eq!(t.there("twice/tree/one.txt"), "edited");
+
     // Away from there.
     run(copy(t.far("moved/tree"), t.here("taken"), true));
     assert_eq!(get(&t.here("taken/tree/sub/two.txt")).len(), 800_000);
@@ -157,8 +166,15 @@ fn deletes() {
     // There is no recycle bin.
     run(Job::Delete { paths: vec![t.far("d/sub")], mode: DeleteMode::Trash });
     assert!(!fs::exists(t.far("d/sub")));
-    run(Job::Delete { paths: vec![t.far("d")], mode: DeleteMode::Wipe });
-    assert!(!fs::exists(t.far("d")));
+    // The server does not tell whether the file has other names.
+    let op = Op::spawn(Job::Delete { paths: vec![t.far("d")], mode: DeleteMode::Wipe });
+    while !matches!(op.snapshot().question, Some(Question::OtherNames { names: None, .. })) {
+        assert!(!op.is_finished());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(t.there("d/b"), "b");
+    op.answer(Answer::NameOnly);
+    assert!(op.wait().partial && !fs::exists(t.far("d")));
 }
 
 #[test]

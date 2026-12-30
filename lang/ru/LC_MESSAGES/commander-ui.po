@@ -1944,3 +1944,108 @@ msgstr "Здесь нельзя создать ссылку"
 
 msgid "Copy the contents"
 msgstr "Скопировать содержимое"
+
+msgid "There is a link to another folder"
+msgstr "Здесь ссылка на другую папку"
+
+msgid "The file has other names"
+msgstr "У файла есть другие имена"
+
+msgid "The file may have other names"
+msgstr "У файла могут быть другие имена"
+
+msgid "Links cannot be kept in the archive"
+msgstr "В архиве нельзя сохранить ссылку"
+
+msgid "Everything written there would get into the other folder. It should come from:"
+msgstr "Всё, что туда записать, попадёт в другую папку. Источник:"
+
+msgid "Names of this file (hard links)"
+msgstr "Имён у этого файла (жёсткие ссылки)"
+
+msgid "It is not known how many names the file has, so it is not wiped."
+msgstr "Неизвестно, сколько имён у файла, поэтому он не затирается."
+
+msgid "Wiping would destroy the contents under all names. Without it the contents stay readable under the others."
+msgstr "Затирание уничтожило бы содержимое под всеми именами. Без него содержимое останется доступным под остальными."
+
+msgid "The link leads out of the packed files. What is there can be packed instead of it."
+msgstr "Ссылка ведёт за пределы упаковываемых файлов. Вместо неё можно упаковать то, что там находится."
+
+msgid "What the link leads to can be packed instead of it."
+msgstr "Вместо ссылки можно упаковать то, на что она ведёт."
+
+msgid "Use the new name"
+msgstr "Под новым именем"
+
+msgid "Write to the other folder"
+msgstr "Записать в ту папку"
+
+msgid "Delete only this name"
+msgstr "Удалить только это имя"
+
+msgid "Delete all such names"
+msgstr "Удалить все такие имена"
+
+msgid "Pack the contents"
+msgstr "Упаковать содержимое"
+
+msgid "Pack the contents of all"
+msgstr "Упаковать все"
+
+msgid "An unfinished copy could not be deleted"
+msgstr "Не удалось удалить недописанную копию"
+
+msgid "The originals stay: not all of them are in the archive"
+msgstr "Исходные файлы оставлены: в архив попало не всё"
+
+msgid "A link with this name already exists"
+msgstr "Ссылка с таким именем уже есть"
+
+msgid "Skipped, a link has this name"
+msgstr "Пропущено, это имя занято ссылкой"
+
+msgid "The file has changed while it was copied, so the original stays"
+msgstr "Файл изменился во время копирования, поэтому исходный оставлен"
+
+msgid "Skipped, the file has other names"
+msgstr "Пропущено, у файла есть другие имена"
+
+msgid "Only the name was deleted, the contents were not wiped"
+msgstr "Удалено только имя, содержимое не затёрто"
+
+msgid "The folder is a link now; compare the folders again"
+msgstr "Папка стала ссылкой, сравните папки заново"
+
+msgid "The link leads out of the folder, nothing is extracted there"
+msgstr "Ссылка ведёт за пределы папки, туда ничего не распаковано"
+
+msgid "Not packed, the link leads back to a folder that it is in"
+msgstr "Не упаковано, ссылка ведёт в папку, внутри которой находится"
+
+msgid "The link was not packed"
+msgstr "Ссылка не упакована"
+
+msgid "The old file is here"
+msgstr "Прежний файл здесь"
+
+msgid "The file may be damaged. The new contents are here"
+msgstr "Файл мог быть повреждён. Новое содержимое здесь"
+
+msgid "done, but not everything"
+msgstr "выполнено частично"
+
+msgid "Another program has changed the file in the meantime"
+msgstr "Тем временем файл изменила другая программа"
+
+msgid "Wiped"
+msgstr "Затёрто"
+
+msgid "Only the name deleted"
+msgstr "Удалено только имя"
+
+msgid "Skipped"
+msgstr "Пропущено"
+
+msgid "A directory cannot be placed inside itself"
+msgstr "Папку нельзя поместить внутрь неё самой"

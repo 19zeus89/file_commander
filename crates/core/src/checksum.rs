@@ -142,7 +142,7 @@ pub fn create(
         };
         ctx.finish_file();
     }
-    if let Err(e) = fs::write(output, &text) {
+    if let Err(e) = crate::fsutil::save(output, text.as_bytes()) {
         ctx.fail(output, &e);
     }
     ctx.report(text);

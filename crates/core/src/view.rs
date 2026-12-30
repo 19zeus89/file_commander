@@ -565,7 +565,7 @@ impl TextDoc {
                 out.extend_from_slice(&bytes);
             }
         }
-        crate::fs::write(path, out)
+        crate::fsutil::save(path, &out)
     }
 }
 

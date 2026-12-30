@@ -6,7 +6,7 @@ use crate::icons::Icons;
 use crate::rows::{brief_columns, widest_names, Rows};
 use commander_core::config::{Config, Theme as ThemeSetting, ViewMode};
 use commander_core::drives::{Drive, DriveKind};
-use commander_core::ops::{Answer, Job, Op, Phase, Progress};
+use commander_core::ops::{Answer, Exists, Job, Op, Phase, Progress};
 use commander_core::panel::{Load, Loaded, Panel, Tab};
 use commander_core::watch::Watcher;
 use commander_core::{archive, format, fs, fsutil, network, phone, ssh, tr, vfs, Entry, Location};
@@ -867,7 +867,7 @@ impl App {
             base,
             picks: vec![pick],
             dest,
-            exists: commander_core::ops::Exists::Overwrite,
+            exists: Exists::Overwrite,
         };
         self.run_op(Op::spawn(job), Some(Box::new(move |app, p| {
             if !p.cancelled && result.exists() {
@@ -966,8 +966,11 @@ impl App {
                             answer = Answer::Password(typed);
                         }
                     }
-                    // A changed name counts more than the first button.
-                    _ if r.button == 0 && typed != old => answer = Answer::Rename(typed),
+                    _ if matches!(answer, Answer::Rename(_)) => answer = Answer::Rename(typed),
+                    // A changed name counts more than "Overwrite".
+                    _ if matches!(answer, Answer::Exists(Exists::Overwrite, false)) && typed != old => {
+                        answer = Answer::Rename(typed)
+                    }
                     _ => {}
                 }
             }
@@ -1005,7 +1008,11 @@ impl App {
         let mut report: Vec<String> = p.report.into_iter().collect();
         report.extend(p.notes);
         if !report.is_empty() {
-            Dialog::new(r.op.title.clone())
+            let title = match p.partial {
+                true => format!("{}: {}", r.op.title, tr("done, but not everything")),
+                false => r.op.title.clone(),
+            };
+            Dialog::new(title)
                 .report(report.join("\n"))
                 .buttons(&["OK"])
                 .show(self, |_, _| {});

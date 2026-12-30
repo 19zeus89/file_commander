@@ -93,7 +93,15 @@ export component ContentDialog inherits Rectangle {
                 return accept;
             }
             if (e.text == Key.Tab || e.text == Key.Backtab) {
-                return reject;
+                // From one field to the next.
+                if (!self.has-focus) { return reject; }
+                if (e.text == Key.Backtab) {
+                    root.focused-button = mod(root.focused-button + root.state.buttons.length - 1, root.state.buttons.length);
+                    return accept;
+                }
+                root.focused-button = mod(root.focused-button + 1, root.state.buttons.length);
+                // After the last button the first field follows.
+                return root.focused-button == 0 && root.fields.length > 0 ? reject : accept;
             }
             // Shortcuts of the main window must not work now.
             return accept;
@@ -212,6 +220,19 @@ export component ContentDialog inherits Rectangle {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // After the last field the buttons follow. Without this the files below would
+        // get the keys.
+        FocusScope {
+            width: 0px;
+            height: 0px;
+            changed has-focus => {
+                if (self.has-focus) {
+                    root.focused-button = min(1, root.state.buttons.length - 1);
+                    keys.focus();
                 }
             }
         }

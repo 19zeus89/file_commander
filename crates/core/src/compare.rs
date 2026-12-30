@@ -269,10 +269,10 @@ pub fn steps(left: &Path, right: &Path, items: &[SyncItem]) -> Vec<SyncStep> {
         .filter_map(|i| {
             let (l, r) = (left.join(&i.rel), right.join(&i.rel));
             Some(match i.action {
-                Action::ToRight => SyncStep::Copy { from: l, to: r },
-                Action::ToLeft => SyncStep::Copy { from: r, to: l },
-                Action::DeleteLeft => SyncStep::Delete(l),
-                Action::DeleteRight => SyncStep::Delete(r),
+                Action::ToRight => SyncStep::Copy { from: l, to: r, root: right.into() },
+                Action::ToLeft => SyncStep::Copy { from: r, to: l, root: left.into() },
+                Action::DeleteLeft => SyncStep::Delete { path: l, root: left.into() },
+                Action::DeleteRight => SyncStep::Delete { path: r, root: right.into() },
                 Action::Equal | Action::Unknown | Action::Skip => return None,
             })
         })

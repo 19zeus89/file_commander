@@ -2,6 +2,7 @@
 //! whether the program runs in a window or in a terminal.
 
 pub mod archive;
+mod busy;
 pub mod checksum;
 pub mod clip;
 pub mod compare;

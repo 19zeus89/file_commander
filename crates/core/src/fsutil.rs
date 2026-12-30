@@ -159,12 +159,84 @@ pub fn identity(path: &Path) -> Option<(u64, u64)> {
     if fs::is_remote(path) {
         return None;
     }
+    names(path).map(|n| n.1)
+}
+
+/// How many names the file has, and its [`identity`].
+pub type Names = (u64, (u64, u64));
+
+pub fn names(path: &Path) -> Option<Names> {
+    if fs::is_remote(path) {
+        return None;
+    }
     #[cfg(windows)]
-    return sys::identity(path);
+    return sys::names(&sys::open_link(path, 0).ok()?);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    std::fs::symlink_metadata(path).ok().map(|m| sys::names(&m))
+}
+
+/// The same for a file that is open, so that it cannot be another one.
+pub fn names_of(file: &fs::File) -> Option<Names> {
+    let fs::File::Local(f) = file else { return None };
+    #[cfg(windows)]
+    return sys::names(f);
+    #[cfg(unix)]
+    f.metadata().ok().map(|m| sys::names(&m))
+}
+
+/// What a folder is, no matter by which path or link it is reached.
+pub fn folder_id(dir: &Path) -> Option<(u64, u64)> {
+    if fs::is_remote(dir) {
+        return None;
+    }
+    #[cfg(windows)]
+    return sys::folder_id(dir);
+    #[cfg(unix)]
+    std::fs::metadata(dir).ok().map(|m| sys::names(&m).1)
+}
+
+pub fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Where the path really is, without the `\\?\` of Windows if it can do without.
+pub fn real_place(path: &Path) -> io::Result<PathBuf> {
+    let real = fs::canonicalize(path)?;
+    if cfg!(windows) && !fs::is_remote(&real) {
+        let text = real.to_string_lossy();
+        if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+            return Ok(PathBuf::from(format!(r"\\{share}")));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\").filter(|r| r.as_bytes().get(1) == Some(&b':')) {
+            return Ok(rest.into());
+        }
+    }
+    Ok(real)
+}
+
+/// Tells whether a file is still the one that the user has seen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stamp {
+    link: bool,
+    dir: bool,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+}
+
+impl Stamp {
+    pub fn new(m: &Metadata) -> Stamp {
+        Stamp {
+            link: m.file_type().is_symlink(),
+            dir: m.is_dir(),
+            size: m.len(),
+            modified: m.modified().ok(),
+            created: m.created().ok(),
+        }
+    }
+
+    pub fn of(path: &Path) -> Option<Stamp> {
+        fs::symlink_metadata(path).ok().map(|m| Stamp::new(&m))
     }
 }
 
@@ -172,23 +244,108 @@ pub fn identity(path: &Path) -> Option<(u64, u64)> {
 pub fn aside(path: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
-    fs::child(fs::parent(path).unwrap_or(path), &format!(".new{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
+    let dir = fs::parent(path).unwrap_or(path);
+    loop {
+        let name = format!(".new{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
+        let new = fs::child(dir, &name);
+        // Another program with this number may have left one.
+        if fs::is_remote(&new) || std::fs::symlink_metadata(&new).is_err() {
+            return new;
+        }
+    }
+}
+
+/// Puts something finished in the place of a file or a link. Until then the old
+/// one is there. After a failure both are.
+pub fn replace(new: &Path, to: &Path) -> io::Result<()> {
+    let link = is_link(to);
+    let local = !fs::is_remote(new) && !fs::is_remote(to);
+    if !link {
+        #[cfg(windows)]
+        if local && to.exists() {
+            sys::keep_rights(to, new)?;
+        }
+        let first = match fs::rename(new, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        if local {
+            let old = std::fs::symlink_metadata(to).map(|m| m.permissions());
+            make_writable(to);
+            return fs::rename(new, to).map_err(|_| {
+                if let Ok(p) = old {
+                    let _ = fs::set_permissions(to, p);
+                }
+                first
+            });
+        }
+    }
+    let old = aside(to);
+    fs::rename(to, &old)?;
+    if let Err(e) = fs::rename(new, to) {
+        return Err(match fs::rename(&old, to) {
+            Ok(()) => e,
+            Err(_) => io::Error::new(e.kind(), format!("{e}\n{}: {}", crate::tr("The old file is here"), fs::show(&old))),
+        });
+    }
+    remove_file(&old)
+}
+
+/// Finds out early whether [`replace`] will be refused.
+pub fn check_replace(to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if !fs::is_remote(to) {
+        const DELETE: u32 = 0x0001_0000;
+        return match sys::open_link(to, DELETE) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    let _ = to;
+    Ok(())
+}
+
+/// Writes a file as an editor does: it stays the same file, with its rights and its
+/// other names. If this fails on the way, the new contents are kept beside it.
+pub fn save(path: &Path, data: &[u8]) -> io::Result<()> {
+    if !fs::exists(path) {
+        return fs::write(path, data);
+    }
+    let mut spare = aside(path);
+    let mut res = fs::write(&spare, data);
+    if res.is_err() {
+        // Not everybody who may change the file may make another one.
+        let _ = fs::remove_file(&spare);
+        spare = aside(&std::env::temp_dir().join("x"));
+        res = fs::write(&spare, data);
+    }
+    if res.is_err() {
+        let _ = fs::remove_file(&spare);
+        return res;
+    }
+    let before = fs::metadata(path).ok().map(|m| Stamp::new(&m));
+    let done = fs::write(path, data);
+    let untouched = || fs::metadata(path).ok().map(|m| Stamp::new(&m)) == before;
+    if done.is_ok() || untouched() {
+        let _ = fs::remove_file(&spare);
+        return done;
+    }
+    done.map_err(|e| {
+        let kept = crate::tr("The file may be damaged. The new contents are here");
+        io::Error::new(e.kind(), format!("{}\n{kept}: {}", ops::describe(&e), fs::show(&spare)))
+    })
 }
 
 /// Copies the contents, the time and, if both sides have them, the attributes.
-pub fn copy_data(ctx: &mut Ctx, src: &Path, to: &Path, meta: &Metadata) -> Result<(), PumpError> {
+/// There must be nothing at `to`; after a failure there is nothing, too.
+pub fn copy_new(ctx: &mut Ctx, src: &Path, to: &Path, meta: &Metadata) -> Result<(), PumpError> {
     if let Some(m) = meta.local().filter(|_| !fs::is_remote(to)) {
-        return sys::copy_data(ctx, src, to, m);
+        return sys::copy_new(ctx, src, to, m);
     }
-    let res = ops::copy_streams(ctx, src, to).and_then(|()| {
-        // The data is there, so a server that refuses the rest is no reason to fail.
-        let _ = copy_attributes(src, to, meta);
-        Ok(())
-    });
-    if res.is_err() {
-        let _ = fs::remove_file(to);
-    }
-    res
+    ops::copy_streams(ctx, src, to)?;
+    // The data is there, so a server that refuses the rest is no reason to fail.
+    let _ = copy_attributes(src, to, meta);
+    Ok(())
 }
 
 pub fn copy_attributes(src: &Path, to: &Path, meta: &Metadata) -> io::Result<()> {
@@ -253,7 +410,7 @@ mod sys {
     const TAG_JUNCTION: u32 = 0xA000_0003;
 
     /// The link itself, not what it leads to.
-    fn open_link(path: &Path, access: u32) -> io::Result<std::fs::File> {
+    pub fn open_link(path: &Path, access: u32) -> io::Result<std::fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
         const BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -314,14 +471,66 @@ mod sys {
         done.map(|_| ())
     }
 
-    pub fn identity(path: &Path) -> Option<(u64, u64)> {
+    pub fn folder_id(dir: &Path) -> Option<(u64, u64)> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let f = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(7)
+            .custom_flags(BACKUP_SEMANTICS)
+            .open(dir)
+            .ok()?;
+        names(&f).map(|n| n.1)
+    }
+
+    /// The rights that somebody has given to the old file itself go on to the new
+    /// one; those of the folder it has already.
+    pub fn keep_rights(old: &Path, new: &Path) -> io::Result<()> {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
+        };
+        use windows_sys::Win32::Security::{
+            GetAce, GetSecurityDescriptorControl, ACE_HEADER, DACL_SECURITY_INFORMATION, INHERITED_ACE,
+            PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
+        };
+        use std::ptr::null_mut as null;
+        let (old, new) = (wide(old), wide(new));
+        let (mut acl, mut all) = (null(), null());
+        // SAFETY: NUL-terminated strings; `acl` lies in `all`, which is freed last.
+        unsafe {
+            let dacl = DACL_SECURITY_INFORMATION;
+            if GetNamedSecurityInfoW(old.as_ptr(), SE_FILE_OBJECT, dacl, null(), null(), &mut acl, null(), &mut all) != 0 {
+                return Ok(());
+            }
+            let (mut control, mut revision) = (0, 0);
+            GetSecurityDescriptorControl(all, &mut control, &mut revision);
+            let protected = control & SE_DACL_PROTECTED != 0;
+            // A drive without rights has no list.
+            let count = if acl.is_null() { 0 } else { (*acl).AceCount as u32 };
+            let own = (0..count).any(|i| {
+                let mut ace = null();
+                GetAce(acl, i, &mut ace) != 0 && (*(ace as *const ACE_HEADER)).AceFlags as u32 & INHERITED_ACE == 0
+            });
+            let mut code = 0;
+            if !acl.is_null() && (protected || own) {
+                let how = if protected { PROTECTED_DACL_SECURITY_INFORMATION } else { UNPROTECTED_DACL_SECURITY_INFORMATION };
+                code = SetNamedSecurityInfoW(new.as_ptr(), SE_FILE_OBJECT, dacl | how, null(), null(), acl, null());
+            }
+            LocalFree(all);
+            if code == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(code as i32)) }
+        }
+    }
+
+    pub fn names(f: &std::fs::File) -> Option<Names> {
         use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
-        let f = open_link(path, 0).ok()?;
         // SAFETY: plain data; the handle is open during the call.
         unsafe {
             let mut i: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-            (GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut i) != 0)
-                .then(|| (i.dwVolumeSerialNumber as u64, (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64))
+            (GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut i) != 0).then(|| {
+                let id = (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64;
+                (i.nNumberOfLinks as u64, (i.dwVolumeSerialNumber as u64, id))
+            })
         }
     }
 
@@ -359,7 +568,8 @@ mod sys {
 
     /// CopyFileEx keeps attributes, times and alternate data streams, and
     /// removes the target itself when it is cancelled.
-    pub fn copy_data(ctx: &mut Ctx, src: &Path, to: &Path, _: &Metadata) -> Result<(), PumpError> {
+    pub fn copy_new(ctx: &mut Ctx, src: &Path, to: &Path, _: &Metadata) -> Result<(), PumpError> {
+        const FAIL_IF_EXISTS: u32 = 1;
         let (from_w, to_w) = (wide(src), wide(to));
         let mut watch = Watch { ctx, done: 0, cancelled: false };
         // SAFETY: both strings are NUL-terminated and outlive the call.
@@ -370,7 +580,7 @@ mod sys {
                 Some(on_progress),
                 &mut watch as *mut Watch as *const c_void,
                 std::ptr::null_mut(),
-                0,
+                FAIL_IF_EXISTS,
             )
         };
         if ok != 0 {
@@ -422,22 +632,15 @@ mod sys {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
 
-    pub fn copy_data(
-        ctx: &mut Ctx,
-        src: &Path,
-        to: &Path,
-        meta: &Metadata,
-    ) -> Result<(), PumpError> {
-        match ops::copy_streams(ctx, src, to) {
-            Ok(()) => {
-                let _ = copy_attributes(src, to, meta);
-                Ok(())
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(to);
-                Err(e)
-            }
-        }
+    pub fn copy_new(ctx: &mut Ctx, src: &Path, to: &Path, meta: &Metadata) -> Result<(), PumpError> {
+        ops::copy_streams(ctx, src, to)?;
+        let _ = copy_attributes(src, to, meta);
+        Ok(())
+    }
+
+    pub fn names(m: &Metadata) -> Names {
+        use std::os::unix::fs::MetadataExt;
+        (m.nlink(), (m.dev(), m.ino()))
     }
 
     pub fn set_attrs(path: &Path, mode: u32) -> io::Result<()> {

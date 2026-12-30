@@ -9,7 +9,7 @@ use crate::viewer::Viewer;
 use crate::{keys, Screen};
 use commander_core::config::{Config, SavedPanel, SavedTab, ViewMode};
 use commander_core::drives::Drive;
-use commander_core::ops::{Answer, Job, Op, Phase, Progress, Question};
+use commander_core::ops::{Answer, Exists, Job, Op, Phase, Progress, Question};
 use commander_core::panel::{Load, Loaded, Panel, Tab};
 use commander_core::sort::SortKey;
 use commander_core::view::FileView;
@@ -857,7 +857,7 @@ impl App {
             sources: vec![path.to_path_buf()],
             dest,
             rename: None,
-            exists: commander_core::ops::Exists::Overwrite,
+            exists: Exists::Overwrite,
             moving: false,
         };
         self.run_op(Op::spawn(job), Some(Box::new(move |app, p| {
@@ -1016,7 +1016,7 @@ impl App {
             base,
             picks: vec![pick],
             dest,
-            exists: commander_core::ops::Exists::Overwrite,
+            exists: Exists::Overwrite,
         };
         let after: After = Box::new(move |app, p| {
             if !p.cancelled && result.exists() {
@@ -1063,7 +1063,9 @@ impl App {
                     if answer != Answer::Cancel {
                         answer = Answer::Password(typed);
                     }
-                } else if r.button == 0 && typed != old {
+                } else if matches!(answer, Answer::Rename(_))
+                    || matches!(answer, Answer::Exists(Exists::Overwrite, false)) && typed != old
+                {
                     answer = Answer::Rename(typed);
                 }
             }
@@ -1101,7 +1103,11 @@ impl App {
         let mut report: Vec<String> = p.report.into_iter().collect();
         report.extend(p.notes);
         if !report.is_empty() {
-            self.info(&r.op.title, report.join("\n"));
+            let title = match p.partial {
+                true => format!("{}: {}", r.op.title, tr("done, but not everything")),
+                false => r.op.title.clone(),
+            };
+            self.info(&title, report.join("\n"));
         }
     }
 

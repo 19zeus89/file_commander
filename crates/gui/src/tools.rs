@@ -306,7 +306,7 @@ pub fn open_sync(app: &Rc<App>) {
             return me.win.set_status(tr("There is nothing to do").into());
         }
         let deletions =
-            steps.iter().filter(|s| matches!(s, commander_core::ops::SyncStep::Delete(_))).count();
+            steps.iter().filter(|s| matches!(s, commander_core::ops::SyncStep::Delete { .. })).count();
         forget(&app, &me);
         let mut text = format!("{}: {}", tr("Files to copy"), steps.len() - deletions);
         if deletions > 0 {
