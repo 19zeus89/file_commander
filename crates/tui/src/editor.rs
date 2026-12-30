@@ -366,7 +366,7 @@ impl Editor {
             "Ctrl+C" | "Ctrl+Ins" | "Ctrl+X" | "Shift+Del" => {
                 if let Some((a, b)) = self.range() {
                     if let Err(e) = clipboard::set_text(&self.copy(a, b)) {
-                        self.status = e.to_string();
+                        self.status = commander_core::ops::describe(&e);
                     } else if matches!(name, "Ctrl+X" | "Shift+Del") {
                         self.change();
                         self.cut(a, b);

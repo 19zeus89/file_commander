@@ -74,7 +74,7 @@ pub fn view(app: &Rc<App>, path: &Path) {
     let external = app.cfg.borrow().settings.viewer.trim().to_string();
     if !external.is_empty() {
         if let Err(e) = fsutil::run_with_file(&external, path) {
-            app.error(format!("{external}\n{e}"));
+            app.error(format!("{external}\n{}", commander_core::ops::describe(&e)));
         }
         return;
     }
@@ -105,7 +105,7 @@ pub fn edit(app: &Rc<App>, path: &Path) {
         };
         if let Err(e) = started {
             let name = if external == programs::SYSTEM { tr("The one of the system") } else { external };
-            app.error(format!("{name}\n{e}"));
+            app.error(format!("{name}\n{}", commander_core::ops::describe(&e)));
         }
         return;
     }
@@ -914,7 +914,7 @@ impl Viewer {
         }
         match clip::set_text(&text) {
             Ok(()) => self.say(tr("Copied")),
-            Err(e) => self.say(e.to_string()),
+            Err(e) => self.say(commander_core::ops::describe(&e)),
         }
     }
 
@@ -1177,7 +1177,7 @@ impl Viewer {
         match Target::of(link, &self.path) {
             Some(Target::Web(url)) => {
                 if let Err(e) = fsutil::open_default(Path::new(&url)) {
-                    self.say(e.to_string());
+                    self.say(commander_core::ops::describe(&e));
                 }
             }
             Some(Target::Anchor(name)) => {
@@ -1343,7 +1343,7 @@ impl Viewer {
         }
         let file = match self.file.borrow().share() {
             Ok(f) => f,
-            Err(e) => return self.say(e.to_string()),
+            Err(e) => return self.say(commander_core::ops::describe(&e)),
         };
         self.say(tr("Searching…"));
         let (send, answer) = std::sync::mpsc::channel();

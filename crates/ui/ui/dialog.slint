@@ -66,6 +66,13 @@ export component ContentDialog inherits Rectangle {
     // Many answers (overwrite, skip, ...) wrap into a grid.
     property <int> per-row: state.buttons.length > 4 ? 3 : max(2, state.buttons.length);
 
+    function reveal(y: length, height: length) {
+        let above = scroll.absolute-position.y - y + 24px;
+        let below = y + height + 12px - scroll.absolute-position.y - scroll.visible-height;
+        if (above > 0px) { scroll.content-y = min(0px, scroll.content-y + above); }
+        else if (below > 0px) { scroll.content-y -= below; }
+    }
+
     background: Theme.smoke;
     // Nothing below may react.
     TouchArea { scroll-event => { return accept; } }
@@ -120,77 +127,97 @@ export component ContentDialog inherits Rectangle {
             clip: true;
 
             content := VerticalLayout {
-                VerticalLayout {
-                    padding: 24px;
-                    padding-bottom: 20px;
-                    spacing: 12px;
+                // On a small screen the fields scroll, the buttons always stay in view.
+                scroll := ScrollView {
                     vertical-stretch: 1;
-                    Text {
-                        text: root.state.title;
-                        font-size: 20px;
-                        font-weight: 600;
-                        color: Theme.text;
-                        wrap: word-wrap;
-                    }
-                    if root.state.message != "": Text {
-                        text: root.state.message;
-                        font-size: 14px;
-                        color: Theme.text;
-                        wrap: word-wrap;
-                    }
-                    if root.state.report != "": Rectangle {
-                        height: 320px;
-                        border-radius: 4px;
-                        background: Theme.card;
-                        border-width: 1px;
-                        border-color: Theme.control-border;
-                        clip: true;
-                        ScrollView {
-                            VerticalLayout {
-                                padding: 10px;
-                                alignment: start;
-                                TextInput {
-                                    text: root.state.report;
-                                    read-only: true;
-                                    single-line: false;
-                                    wrap: word-wrap;
-                                    font-family: Theme.mono;
-                                    font-size: 12px;
-                                    color: Theme.text;
-                                }
-                            }
-                        }
-                    }
-                    for f[i] in root.fields: VerticalLayout {
-                        spacing: 4px;
-                        if f.label != "" && f.kind != FieldKind.check: Text {
-                            text: f.label;
-                            font-size: 13px;
-                            color: f.kind == FieldKind.note ? Theme.text-secondary : Theme.text;
+                    min-height: 0px;
+                    preferred-height: body.preferred-height;
+                    content-width: box.width;
+                    content-height: body.preferred-height;
+                    body := VerticalLayout {
+                        y: 0;
+                        width: box.width;
+                        padding: 24px;
+                        padding-bottom: 20px;
+                        spacing: 12px;
+                        Text {
+                            text: root.state.title;
+                            font-size: 20px;
+                            font-weight: 600;
+                            color: Theme.text;
                             wrap: word-wrap;
                         }
-                        if f.kind == FieldKind.text || f.kind == FieldKind.password: LineEdit {
-                            text: f.value;
-                            input-type: f.kind == FieldKind.password ? InputType.password : InputType.text;
-                            init => {
-                                if (root.first-input == -1 || root.first-input == i) {
-                                    root.first-input = i;
-                                    self.focus();
-                                    self.select-all();
+                        if root.state.message != "": Text {
+                            text: root.state.message;
+                            font-size: 14px;
+                            color: Theme.text;
+                            wrap: word-wrap;
+                        }
+                        if root.state.report != "": Rectangle {
+                            height: 320px;
+                            border-radius: 4px;
+                            background: Theme.card;
+                            border-width: 1px;
+                            border-color: Theme.control-border;
+                            clip: true;
+                            ScrollView {
+                                VerticalLayout {
+                                    padding: 10px;
+                                    alignment: start;
+                                    TextInput {
+                                        text: root.state.report;
+                                        read-only: true;
+                                        single-line: false;
+                                        wrap: word-wrap;
+                                        font-family: Theme.mono;
+                                        font-size: 12px;
+                                        color: Theme.text;
+                                    }
                                 }
                             }
-                            edited(t) => { root.edited(i, t); }
-                            accepted => { root.pressed(0); }
                         }
-                        if f.kind == FieldKind.check: CheckBox {
-                            text: f.label;
-                            checked: f.checked;
-                            toggled => { root.toggled(i, self.checked); }
-                        }
-                        if f.kind == FieldKind.combo: ComboBox {
-                            model: f.options;
-                            current-index: f.index;
-                            selected => { root.chosen(i, self.current-index); }
+                        for f[i] in root.fields: VerticalLayout {
+                            spacing: 4px;
+                            if f.label != "" && f.kind != FieldKind.check: Text {
+                                text: f.label;
+                                // Known at once, or the lines of a long path are counted wrongly.
+                                width: box.width - 48px;
+                                font-size: 13px;
+                                color: f.kind == FieldKind.note ? Theme.text-secondary : Theme.text;
+                                wrap: word-wrap;
+                            }
+                            if f.kind == FieldKind.text || f.kind == FieldKind.password: LineEdit {
+                                // No binding: typing would break it, and the program may still
+                                // have to change the text because of another field.
+                                property <string> given: f.value;
+                                changed has-focus => { if (self.has-focus) { root.reveal(self.absolute-position.y, self.height); } }
+                                changed given => { if (self.text != self.given) { self.text = self.given; } }
+                                input-type: f.kind == FieldKind.password ? InputType.password : InputType.text;
+                                init => {
+                                    self.text = f.value;
+                                    if (root.first-input == -1 || root.first-input == i) {
+                                        root.first-input = i;
+                                        self.focus();
+                                        self.select-all();
+                                    }
+                                }
+                                edited(t) => { root.edited(i, t); }
+                                accepted => { root.pressed(0); }
+                            }
+                            if f.kind == FieldKind.check: CheckBox {
+                                text: f.label;
+                                checked: f.checked;
+                                changed has-focus => { if (self.has-focus) { root.reveal(self.absolute-position.y, self.height); } }
+                                toggled => { root.toggled(i, self.checked); }
+                            }
+                            if f.kind == FieldKind.combo: ComboBox {
+                                model: f.options;
+                                changed has-focus => { if (self.has-focus) { root.reveal(self.absolute-position.y, self.height); } }
+                                property <int> given: f.index;
+                                changed given => { if (self.current-index != self.given) { self.current-index = self.given; } }
+                                init => { self.current-index = f.index; }
+                                selected => { root.chosen(i, self.current-index); }
+                            }
                         }
                     }
                 }

@@ -30,6 +30,16 @@ impl Rows {
         self.notify.reset();
     }
 
+    /// All of them in the final order. Tells where the row `at` is now.
+    fn replace(&self, all: Vec<Found>, at: usize) -> usize {
+        let key = |f: &Found| (f.path.clone(), f.inner.clone());
+        let old = self.found.borrow().get(at).map(key);
+        let new = old.and_then(|k| all.iter().position(|f| key(f) == k)).unwrap_or(0);
+        *self.found.borrow_mut() = all;
+        self.notify.reset();
+        new
+    }
+
     fn extend(&self, more: Vec<Found>) {
         let at = self.found.borrow().len();
         let count = more.len();
@@ -517,7 +527,12 @@ impl SearchTool {
         let found = self.rows.row_count();
         let q = &self.last.borrow().0;
         let what = if q.with_text { format!("{}, \"{}\"", q.masks, q.text) } else { q.masks.clone() };
-        let state = if running { String::new() } else { format!("{}  ·  ", tr("Finished")) };
+        let stopped = self.search.borrow().as_ref().is_some_and(|s| s.is_stopped());
+        let state = match (running, stopped) {
+            (true, _) => String::new(),
+            (_, true) => format!("{}  ·  ", tr("The search was stopped")),
+            _ => format!("{}  ·  ", tr("Finished")),
+        };
         let card = SearchCard {
             id: self.id,
             title: format!("{}: {what} — {}", tr("Search"), self.win.get_form().folder).into(),
@@ -600,6 +615,7 @@ impl SearchTool {
         self.rows.clear();
         self.win.set_found(0);
         self.win.set_current(0);
+        self.win.set_moved(false);
         self.win.set_running(true);
         self.say(tr("Searching…"));
         let me = Rc::downgrade(self);
@@ -621,14 +637,25 @@ impl SearchTool {
     fn poll(&self) {
         let known = self.rows.row_count();
         let Some(s) = self.search.borrow().as_ref().map(|s| s.poll(known)) else { return };
-        self.rows.extend(s.found);
+        if s.finished {
+            let new = self.rows.replace(s.found, self.win.get_current().max(0) as usize);
+            self.win.set_found(self.rows.row_count() as i32);
+            // The same file stays under the cursor and at the same place of the
+            // window. Without a choice of the user the list begins at its top.
+            if self.win.get_moved() {
+                self.win.invoke_follow(new as i32);
+            }
+        } else {
+            self.rows.extend(s.found);
+        }
         let count = self.rows.row_count();
         self.win.set_found(count as i32);
         let total = format!("{}: {count}", tr("Found"));
         if s.finished {
             self.timer.stop();
             self.win.set_running(false);
-            self.say(format!("{total}, {}: {}", tr("checked"), s.scanned));
+            let total = format!("{total}, {}: {}", tr("checked"), s.scanned);
+            self.say(if s.stopped { format!("{}. {total}", tr("The search was stopped")) } else { total });
         } else {
             self.say(format!("{total}   {}", s.current));
         }

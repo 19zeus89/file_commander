@@ -20,6 +20,8 @@ pub struct Find {
     root: PathBuf,
     masks: String,
     found: Vec<Found>,
+    /// All of them are here and in order.
+    complete: bool,
     status: String,
     at: usize,
     top: usize,
@@ -141,6 +143,7 @@ impl Find {
                     root: root.to_path_buf(),
                     masks: q.masks,
                     found: Vec::new(),
+                    complete: false,
                     status: String::new(),
                     at: 0,
                     top: 0,
@@ -211,14 +214,32 @@ impl Find {
         true
     }
 
-    pub fn draw(&mut self, c: &mut Canvas) -> Option<(u16, u16)> {
+    fn poll(&mut self) {
         let s = self.search.poll(self.found.len());
-        self.found.extend(s.found);
-        self.status = if s.finished {
-            format!("{}: {}, {}: {}", tr("Found"), self.found.len(), tr("checked"), s.scanned)
-        } else {
-            format!("{}: {}   {}", tr("Found"), self.found.len(), s.current)
-        };
+        if !s.finished {
+            self.found.extend(s.found);
+            self.status = format!("{}: {}   {}", tr("Found"), self.found.len(), s.current);
+            return;
+        }
+        self.complete = true;
+        // The same file stays under the cursor and at the same place of the screen.
+        // At the first line there was no choice yet.
+        let key = |f: &Found| (f.path.clone(), f.inner.clone());
+        if let Some(old) = self.found.get(self.at).filter(|_| self.at > 0).map(key) {
+            let new = s.found.iter().position(|f| key(f) == old).unwrap_or(0);
+            self.top = (self.top + new).saturating_sub(self.at);
+            self.at = new;
+        }
+        self.found = s.found;
+        let stopped = if s.stopped { format!("{}. ", tr("The search was stopped")) } else { String::new() };
+        self.status =
+            format!("{stopped}{}: {}, {}: {}", tr("Found"), self.found.len(), tr("checked"), s.scanned);
+    }
+
+    pub fn draw(&mut self, c: &mut Canvas) -> Option<(u16, u16)> {
+        if !self.complete {
+            self.poll();
+        }
         let a = c.area();
         c.fill(a, VIEW);
         self.rows = (a.height as usize).saturating_sub(3).max(1);

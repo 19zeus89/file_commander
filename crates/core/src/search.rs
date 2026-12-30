@@ -366,12 +366,27 @@ pub struct Status {
     pub scanned: u64,
     pub current: String,
     pub finished: bool,
+    /// The user has ended it, so there may be more.
+    pub stopped: bool,
+}
+
+/// The threads find the files in any order; this one is always the same: by
+/// folder and name, also inside of archives.
+fn in_order(found: &mut [Found]) {
+    // A folder comes before its neighbours with a longer name: "a/b", then "a b".
+    let plain = |s: String| s.to_lowercase().replace(['/', '\\'], "\0");
+    found.sort_by_cached_key(|f| {
+        let (place, name) = f.place();
+        (plain(place.display()), name.unwrap_or_default().to_lowercase(), f.show())
+    });
 }
 
 /// A search running in the background.
 pub struct Search {
     status: Arc<Mutex<Status>>,
     cancel: Arc<AtomicBool>,
+    /// Equal files stand together.
+    grouped: bool,
 }
 
 impl Drop for Search {
@@ -384,6 +399,7 @@ impl Search {
     pub fn start(p: Params) -> Search {
         let status = Arc::new(Mutex::new(Status::default()));
         let cancel = Arc::new(AtomicBool::new(false));
+        let grouped = p.same.is_some();
         let w = Worker {
             params: p,
             all: Mutex::default(),
@@ -397,27 +413,48 @@ impl Search {
                 w.duplicates(same);
             }
             let mut s = w.status.lock().unwrap();
+            if w.params.same.is_none() {
+                in_order(&mut s.found);
+            }
             s.finished = true;
             s.current.clear();
         });
-        Search { status, cancel }
+        Search { status, cancel, grouped }
+    }
+
+    /// The user has ended it before it was ready.
+    pub fn is_stopped(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
     }
 
     pub fn stop(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        // Pressed too late it changes nothing.
+        if !self.status.lock().unwrap().finished {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
-    /// Results starting from index `from`; the rest of the status as is.
+    /// New results, those from index `from` on. When the search has finished, all of
+    /// them once more and in order.
     pub fn poll(&self, from: usize) -> Status {
         // It may take a while until the thread notices.
         let stopped = self.cancel.load(Ordering::Relaxed);
-        let s = self.status.lock().unwrap();
-        Status {
-            found: s.found.get(from..).unwrap_or_default().to_vec(),
-            scanned: s.scanned,
-            current: s.current.clone(),
-            finished: s.finished || stopped,
+        let (mut status, sorted) = {
+            let s = self.status.lock().unwrap();
+            let finished = s.finished || stopped;
+            let status = Status {
+                found: s.found.get(if finished { 0 } else { from }..).unwrap_or_default().to_vec(),
+                scanned: s.scanned,
+                current: s.current.clone(),
+                finished,
+                stopped,
+            };
+            (status, s.finished || self.grouped)
+        };
+        if status.finished && !sorted {
+            in_order(&mut status.found);
         }
+        status
     }
 }
 
@@ -1374,6 +1411,56 @@ mod tests {
         }
         let f = s.poll(0).found.remove(0);
         assert_eq!((f.path, f.inner.as_deref()), (t.path().join("pack.zip"), Some("in/one.txt")));
+    }
+
+    #[test]
+    fn always_in_the_same_order() {
+        let t = tempfile::tempdir().unwrap();
+        for dir in ["b", "a b", "a/b", "A2"] {
+            fs::create_dir_all(t.path().join(dir)).unwrap();
+            for i in 0..40 {
+                // Files of different sizes are ready at different times.
+                let text = "needle ".repeat(1 + (i * 7919) % 5000);
+                fs::write(t.path().join(dir).join(format!("File{i:02}.txt")), text).unwrap();
+            }
+        }
+        put(t.path(), "b/pack.zip", &zipped(&[("z/x.txt", b"needle"), ("a.txt", b"needle")]));
+        let search = |stop: bool| {
+            let q = Query { archives: true, ..text("needle") };
+            let s = Search::start(q.params(vec![t.path().into()]).unwrap());
+            loop {
+                let status = s.poll(0);
+                if status.finished {
+                    assert_eq!(status.stopped, stop);
+                    return status.found.iter().map(|f| f.show()).collect::<Vec<_>>();
+                }
+                if stop && status.found.len() > 5 {
+                    s.stop();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let first = search(false);
+        assert_eq!(first.len(), 162);
+        let short = |s: &String| s[t.path().to_string_lossy().len() + 1..].replace('\\', "/");
+        let at = [0, 40, 80, 120, 160, 161].map(|i| short(&first[i]));
+        assert_eq!(at, ["a/b/File00.txt", "a b/File00.txt", "A2/File00.txt", "b/File00.txt", "b/pack.zip/a.txt", "b/pack.zip/z/x.txt"]);
+        for _ in 0..3 {
+            assert_eq!(search(false), first);
+        }
+    }
+
+    #[test]
+    fn a_part_is_in_order_too() {
+        let place = std::env::temp_dir();
+        let found = |n: &str| Found { path: place.join(n), inner: None, size: 0, modified: None, is_dir: false, group: 0 };
+        let status = Status { found: ["c", "B", "a"].map(found).to_vec(), ..Default::default() };
+        let s = Search { status: Arc::new(Mutex::new(status)), cancel: Default::default(), grouped: false };
+        assert_eq!(s.poll(3).found.len(), 0);
+        s.stop();
+        let end = s.poll(3);
+        assert!(end.stopped && end.finished);
+        assert_eq!(end.found.iter().map(|f| f.name()).collect::<Vec<_>>(), ["a", "B", "c"]);
     }
 
     #[test]

@@ -351,7 +351,7 @@ impl App {
     pub fn copy_text(self: &Rc<Self>, text: &str) {
         match clip::set_text(text) {
             Ok(()) => self.toast(tr("Copied")),
-            Err(e) => self.error(e.to_string()),
+            Err(e) => self.error(commander_core::ops::describe(&e)),
         }
     }
 
@@ -481,7 +481,7 @@ impl App {
         }
         let dir = self.work_dir();
         if let Err(e) = commander_core::fsutil::open_terminal(&dir, Some(&line)) {
-            self.error(format!("{line}\n{e}"));
+            self.error(format!("{line}\n{}", commander_core::ops::describe(&e)));
         }
     }
 
@@ -819,7 +819,7 @@ impl App {
             "CmdHistory" => self.command_history_menu(),
             "RunTerm" => {
                 if let Err(e) = commander_core::fsutil::open_terminal(&self.work_dir(), None) {
-                    self.error(e.to_string());
+                    self.error(commander_core::ops::describe(&e));
                 }
             }
             "OpenInSystem" => match self.work_dir() {

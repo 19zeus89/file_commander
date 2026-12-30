@@ -296,7 +296,10 @@ impl App {
             }
             Event::Mouse(m) => self.mouse(m),
             Event::Paste(text) => match (self.dialogs.front_mut(), self.pages.last_mut()) {
-                (Some(d), _) => d.paste(&text),
+                (Some(d), _) => {
+                    d.paste(&text);
+                    d.changed();
+                }
                 (_, Some(Page::Edit(e))) => e.paste(&text),
                 (_, Some(_)) => {}
                 _ => self.command.insert(&text),
@@ -317,6 +320,7 @@ impl App {
         let name = keys::name(&k);
         if let Some(d) = self.dialogs.front_mut() {
             let outcome = d.key(&k);
+            d.changed();
             return self.close_dialog(outcome);
         }
         if let Some(m) = &mut self.menu {
@@ -517,6 +521,7 @@ impl App {
                 MouseEventKind::ScrollUp => d.wheel(false),
                 _ if down => {
                     let outcome = d.click(x, y);
+                    d.changed();
                     self.close_dialog(outcome);
                 }
                 _ => {}
@@ -687,7 +692,7 @@ impl App {
             let Location::Archive { file, .. } = &target else { return };
             let file = file.clone();
             return Dialog::new(tr("Password required"))
-                .message(fs::show(&file))
+                .message(archive::password_request(&file))
                 .password(&tr("Password"))
                 .buttons(&["OK", "Cancel"])
                 .accept(self, move |app, r| {
@@ -850,7 +855,7 @@ impl App {
     fn download(&mut self, path: &Path, then: impl FnOnce(&mut App, PathBuf) + 'static) {
         let dest = match fsutil::temp_dir() {
             Ok(d) => d,
-            Err(e) => return self.error(e.to_string()),
+            Err(e) => return self.error(commander_core::ops::describe(&e)),
         };
         let copy = dest.join(fs::fitting_name(path.file_name().unwrap_or_default(), &dest));
         let job = Job::Copy {
@@ -952,7 +957,7 @@ impl App {
                 Ok(s) if !s.success() => {
                     writeln!(out, "\n[{}: {}]", tr("exit code"), s.code().unwrap_or(-1))?
                 }
-                Err(e) => writeln!(out, "{e}")?,
+                Err(e) => writeln!(out, "{}", commander_core::ops::describe(&e))?,
                 _ => {}
             }
             write!(out, "\n{}", tr("Press any key…"))?;
@@ -1007,7 +1012,7 @@ impl App {
     ) {
         let dest = match fsutil::temp_dir() {
             Ok(d) => d,
-            Err(e) => return self.error(e.to_string()),
+            Err(e) => return self.error(commander_core::ops::describe(&e)),
         };
         let pick = inner.to_string_lossy().replace('\\', "/");
         let result = dest.join(pick.rsplit('/').next().unwrap_or_default());
@@ -1122,7 +1127,7 @@ impl App {
     }
 
     pub fn io_error(&mut self, path: &Path, e: &io::Error) {
-        self.error(format!("{}\n{}", fs::show(&path), commander_core::ops::describe(e)));
+        self.error(format!("{}\n{}", fs::show(&path), commander_core::ops::describe_fully(path, e)));
     }
 
     // ------------------------------------------------------------ Viewer, editor

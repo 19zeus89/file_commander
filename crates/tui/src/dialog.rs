@@ -131,6 +131,8 @@ pub struct Dialog {
     /// A letter opens its item of the list at once instead of only moving to it.
     pub letters: bool,
     pub done: Option<Done>,
+    /// Makes the rest fit what has been changed.
+    pub follow: Option<Follow>,
     /// Fields first, then buttons.
     focus: usize,
     scroll: usize,
@@ -139,6 +141,8 @@ pub struct Dialog {
     /// Places of the controls for the mouse.
     spots: Vec<(Rect, usize)>,
 }
+
+type Follow = Box<dyn Fn(&mut Dialog)>;
 
 pub struct Reply {
     pub button: usize,
@@ -181,6 +185,7 @@ impl Dialog {
             error: false,
             letters: false,
             done: None,
+            follow: None,
             focus: 0,
             scroll: 0,
             lines: 0,
@@ -222,6 +227,20 @@ impl Dialog {
     pub fn list(mut self, items: Vec<String>, at: usize) -> Self {
         self.fields.push((String::new(), Control::List { items, at, top: 0 }));
         self
+    }
+
+    pub fn follow(mut self, f: impl Fn(&mut Dialog) + 'static) -> Self {
+        f(&mut self);
+        self.follow = Some(Box::new(f));
+        self
+    }
+
+    /// Has to be called after everything the user does.
+    pub fn changed(&mut self) {
+        if let Some(f) = self.follow.take() {
+            f(self);
+            self.follow = Some(f);
+        }
     }
 
     pub fn buttons(mut self, names: &[&str]) -> Self {

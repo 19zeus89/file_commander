@@ -362,6 +362,8 @@ export component SearchWindow inherits Window {
     in property <string> status;
     in property <bool> failed;
     in-out property <int> current;
+    // The user has chosen a row.
+    in-out property <bool> moved;
     in-out property <int> page;
 
     callback run();
@@ -393,7 +395,13 @@ export component SearchWindow inherits Window {
     // The field with the focus is gone with its page.
     changed page => { scope.focus(); }
 
-    function step(by: int) { root.current = max(0, min(root.current + by, root.found - 1)); }
+    function step(by: int) { root.moved = true; root.current = max(0, min(root.current + by, root.found - 1)); }
+    // The rows have got another order, the chosen one is at `to` now.
+    public function follow(to: int) {
+        let by = (root.current - to) * 28px;
+        root.current = to;
+        root.scroll(by);
+    }
     // Straight away, without the animation of the list.
     function scroll(by: length) {
         list.content-y = max(min(list.visible-height - root.found * 28px, 0px), min(0px, list.content-y + by));
@@ -745,7 +753,7 @@ export component SearchWindow inherits Window {
                         Cell { x: parent.width - 136px; width: 116px; height: 100%; text: r.date; color: Theme.text-secondary; }
                         row := TouchArea {
                             scroll-event(e) => { root.scroll(e.delta-y); return accept; }
-                            clicked => { root.current = i; scope.focus(); }
+                            clicked => { root.moved = true; root.current = i; scope.focus(); }
                             double-clicked => { root.go(i); }
                         }
                     }

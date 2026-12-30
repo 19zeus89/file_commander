@@ -214,6 +214,68 @@ fn walking_and_archives() {
 }
 
 #[test]
+fn name_of_an_archive_follows_its_format() {
+    let mut r = Run::new();
+    r.cursor_on("sub");
+    r.keys("Alt+F5");
+    let there = |name: &str| format!("right{}{name}", std::path::MAIN_SEPARATOR);
+    r.wait_for(&there("sub.zip"));
+    r.keys("Tab Right");
+    let screen = r.screen();
+    assert!(screen.matches("sub.7z").count() == 2 && !screen.contains("sub.zip"), "{screen}");
+    // The typed ending changes the format.
+    r.keys("Shift+Tab End Backspace Backspace");
+    r.text("tar.gz");
+    let screen = r.screen();
+    assert!(screen.matches("sub.tar.gz").count() == 2 && screen.matches("tar.gz").count() == 3, "{screen}");
+    // It cannot have a password; what has been typed comes back.
+    r.keys("Tab Tab Tab");
+    r.text("secret");
+    r.keys("Enter");
+    r.wait_for("Only zip and 7z archives can have a password");
+    r.keys("Enter");
+    r.wait_for("sub.tar.gz");
+    r.keys("Tab Left Left");
+    assert!(r.screen().contains("sub.7z"));
+    r.keys("Enter");
+    let file = r.right().join("sub.7z");
+    r.wait_file(&file);
+}
+
+#[test]
+fn a_wrong_password_is_told() {
+    let mut r = Run::new();
+    r.cursor_on("sub");
+    r.keys("Alt+F5");
+    r.wait_for("Pack files");
+    r.keys("Tab Tab Tab");
+    r.text("right");
+    r.keys("Enter");
+    let zip = r.right().join("sub.zip");
+    r.wait_file(&zip);
+    std::fs::remove_dir_all(r.left().join("sub")).unwrap();
+    r.keys("Tab");
+    r.wait("sub.zip", |r| r.app.panels[1].tab_mut().focus("sub.zip"));
+    for _ in 0..2 {
+        r.keys("Alt+F9 Enter");
+        r.wait_for("Password required");
+        assert!(!r.screen().contains("It was wrong"));
+        r.text("other");
+        r.keys("Enter");
+        r.wait_for("It was wrong");
+        r.keys("Esc");
+        r.wait("the end", |r| r.app.ops.is_empty());
+    }
+    r.keys("Alt+F9 Enter");
+    r.wait_for("Password required");
+    r.text("right");
+    r.keys("Enter");
+    let file = r.left().join("sub/deep.txt");
+    r.wait_file(&file);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "deep");
+}
+
+#[test]
 fn viewer_and_editor() {
     let mut r = Run::new();
     r.cursor_on("b.txt");

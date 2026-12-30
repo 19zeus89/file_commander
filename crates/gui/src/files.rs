@@ -2,7 +2,7 @@
 
 use crate::app::{background, App};
 use crate::dialogs::Dialog;
-use commander_core::archive::{self, PackOptions, PACK_FORMATS};
+use commander_core::archive::{self, Agreement, PackOptions, PACK_FORMATS};
 use commander_core::checksum::Algo;
 use commander_core::ops::{self, AttrChange, DeleteMode, Exists, Job, Op};
 use commander_core::{clip, format, fs, fsutil, rename, tr, vfs, Entry, Location};
@@ -35,15 +35,13 @@ fn names(list: &[Entry], from: &Location) -> String {
     s.join("\n")
 }
 
-/// Strips a known archive extension: "a.tar.gz" -> "a".
-fn archive_stem(name: &str) -> &str {
-    let lower = name.to_lowercase();
-    PACK_FORMATS
-        .iter()
-        .filter(|f| lower.ends_with(&format!(".{f}")))
-        .map(|f| &name[..name.len() - f.len() - 1])
-        .min_by_key(|s| s.len())
-        .unwrap_or(name)
+/// What the dialog of packing shows.
+struct PackForm {
+    name: String,
+    format: usize,
+    level: usize,
+    password: String,
+    moving: bool,
 }
 
 impl App {
@@ -321,43 +319,61 @@ impl App {
             _ => location.title().trim_end_matches([':', '\\', '/']).to_string(),
         };
         let name = if name.is_empty() { "archive".to_string() } else { name };
-        let base = location.work_dir();
         let target = fs::child(&self.location(1 - side).work_dir(), &format!("{name}.zip"));
+        let form = PackForm { name: fs::show(&target), format: 0, level: 2, password: String::new(), moving: false };
+        self.ask_pack(targets, location.work_dir(), form);
+    }
+
+    fn ask_pack(self: &Rc<Self>, targets: Vec<Entry>, base: PathBuf, form: PackForm) {
         let formats: Vec<String> = PACK_FORMATS.iter().map(|s| s.to_string()).collect();
         let levels = ["Store", "Fast", "Normal", "Best"].map(tr);
-        Dialog::new(tr("Pack files"))
+        let folder = base.clone();
+        let result = move |name: &str, format: usize| {
+            let path = vfs::resolve_input(&folder, &archive::full_name(name, format));
+            format!("{} {}", tr("Will be created:"), fs::show(&path))
+        };
+        let same = Agreement::new(form.format);
+        let mut dialog = Dialog::new(tr("Pack files"))
             .message(what(&targets))
             .width(560.0)
-            .text(&tr("Archive"), fs::show(&target))
-            .combo(&tr("Format"), &formats, 0)
-            .combo(&tr("Compression"), &levels, 2)
+            .text(&tr("Archive"), form.name.as_str())
+            .combo(&tr("Format"), &formats, form.format)
+            .combo(&tr("Compression"), &levels, form.level)
             .password(&tr("Password (zip and 7z)"))
-            .check(&tr("Delete the files after packing"), false)
-            .buttons(&["Pack", "Cancel"])
-            .accept(self, move |app, r| {
-                let typed = vfs::resolve_input(&base, &r.text(0));
-                let name = typed.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let stem = archive_stem(&name);
-                let chosen = PACK_FORMATS[r.index(1)];
-                // A known extension typed by hand wins over an untouched list.
-                let ext = match name.strip_prefix(stem).map(|e| e.trim_start_matches('.')) {
-                    Some(e) if !e.is_empty() && chosen == "zip" => e.to_string(),
-                    _ => chosen.to_string(),
-                };
-                let target = typed.with_file_name(format!("{stem}.{ext}"));
-                let password = Some(r.text(3)).filter(|p| !p.is_empty());
-                if password.is_some() && !matches!(ext.as_str(), "zip" | "7z") {
-                    return app.error(tr("Only zip and 7z archives can have a password"));
-                }
-                let job = Job::Pack {
-                    sources: Self::sources(&targets),
-                    target,
-                    prefix: String::new(),
-                    options: PackOptions { level: [0, 3, 6, 9][r.index(2)], password },
-                    moving: r.checked(4),
-                };
-                app.start_job(job, false);
-            });
+            .check(&tr("Delete the files after packing"), form.moving)
+            .note(result(&form.name, form.format))
+            .follow(move |f| {
+                let (name, format) = same.settle(&f[0].value, f[1].index.max(0) as usize);
+                f[5].label = result(&name, format).into();
+                f[0].value = name.into();
+                f[1].index = format as i32;
+            })
+            .buttons(&["Pack", "Cancel"]);
+        dialog.fields[3].value = form.password.into();
+        dialog.accept(self, move |app, r| {
+            let form = PackForm {
+                name: r.text(0),
+                format: r.index(1),
+                level: r.index(2),
+                password: r.text(3),
+                moving: r.checked(4),
+            };
+            let target = vfs::resolve_input(&base, &archive::full_name(&form.name, form.format));
+            if !form.password.is_empty() && !archive::can_encrypt(&target) {
+                app.error(tr("Only zip and 7z archives can have a password"));
+                // Nothing that has been typed is lost.
+                return app.ask_pack(targets, base, form);
+            }
+            let password = Some(form.password).filter(|p| !p.is_empty());
+            let job = Job::Pack {
+                sources: Self::sources(&targets),
+                target,
+                prefix: String::new(),
+                options: PackOptions { level: [0, 3, 6, 9][form.level], password },
+                moving: form.moving,
+            };
+            app.start_job(job, false);
+        });
     }
 
     pub fn extract_dialog(self: &Rc<Self>) {
@@ -394,7 +410,7 @@ impl App {
                 let many = files.len() > 1;
                 for file in files {
                     let name = fs::show_name(file.file_name().unwrap_or_default());
-                    let stem = match archive_stem(&name) {
+                    let stem = match archive::stem(&name) {
                         s if s == name => commander_core::entry::split_ext(&name).0,
                         s => s,
                     };
@@ -735,7 +751,7 @@ impl App {
             // The system cannot use such files, but this program can paste them.
             let text: Vec<String> = paths.iter().map(|p| fs::show(p)).collect();
             if let Err(e) = clip::set_text(&text.join("\n")) {
-                return self.error(e.to_string());
+                return self.error(ops::describe(&e));
             }
             self.far_files.replace((text.join("\n"), cut));
             return self.toast(format!(
@@ -750,7 +766,7 @@ impl App {
                 tr(if cut { "Ready to be moved" } else { "Copied" }),
                 paths.len()
             )),
-            Err(e) => self.error(e.to_string()),
+            Err(e) => self.error(ops::describe(&e)),
         }
     }
 
@@ -930,16 +946,4 @@ fn attribute_bits(unix: bool) -> Vec<(&'static str, u32)> {
         ("Others: write", 0o002),
         ("Others: execute", 0o001),
     ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stems() {
-        assert_eq!(archive_stem("a.tar.gz"), "a");
-        assert_eq!(archive_stem("a.b.zip"), "a.b");
-        assert_eq!(archive_stem("photo.jpg"), "photo.jpg");
-    }
 }

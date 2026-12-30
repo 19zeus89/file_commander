@@ -19,6 +19,8 @@ pub struct Dialog {
     pub width: f32,
     pub fields: Vec<Field>,
     pub done: Option<Done>,
+    /// Makes the other fields fit the one that has been changed.
+    pub follow: Option<Rc<dyn Fn(&mut [Field])>>,
 }
 
 /// What the user entered.
@@ -57,6 +59,7 @@ impl Dialog {
             width: 460.0,
             fields: Vec::new(),
             done: None,
+            follow: None,
         }
     }
 
@@ -108,6 +111,16 @@ impl Dialog {
         })
     }
 
+    /// A line that only tells something; `follow` may change it.
+    pub fn note(self, text: impl Into<SharedString>) -> Self {
+        self.field(Field { kind: FieldKind::Note, label: text.into(), ..Default::default() })
+    }
+
+    pub fn follow(mut self, f: impl Fn(&mut [Field]) + 'static) -> Self {
+        self.follow = Some(Rc::new(f));
+        self
+    }
+
     pub fn buttons(mut self, names: &[&str]) -> Self {
         self.buttons = names.iter().map(|n| tr(n)).collect();
         self
@@ -144,7 +157,7 @@ impl App {
     }
 
     pub fn io_error(self: &Rc<Self>, path: &Path, e: &std::io::Error) {
-        self.error(format!("{}\n{}", commander_core::fs::show(path), commander_core::ops::describe(e)));
+        self.error(format!("{}\n{}", commander_core::fs::show(path), commander_core::ops::describe_fully(path, e)));
     }
 
     /// Dialogs are shown one after another.
@@ -169,27 +182,37 @@ impl App {
         *self.dialog.borrow_mut() = Some(d);
     }
 
+    fn dialog_changed(&self, i: i32, change: impl FnOnce(&mut Field)) {
+        let fields = {
+            let mut dialog = self.dialog.borrow_mut();
+            let Some(d) = dialog.as_mut() else { return };
+            change(&mut d.fields[i as usize]);
+            // Without it nothing has to be shown again.
+            let Some(follow) = d.follow.clone() else { return };
+            follow(&mut d.fields);
+            d.fields.clone()
+        };
+        let shown = self.win.get_dialog_fields();
+        for (n, f) in fields.into_iter().enumerate() {
+            if shown.row_data(n).is_some_and(|old| old != f) {
+                shown.set_row_data(n, f);
+            }
+        }
+    }
+
     pub fn connect_dialogs(self: &Rc<Self>) {
         let win = &self.win;
-        // The shown fields are left alone: setting the text that is being
-        // edited would move the text cursor.
         let app = Rc::downgrade(self);
         win.on_dialog_edited(move |i, text| {
-            if let Some(d) = app.upgrade().unwrap().dialog.borrow_mut().as_mut() {
-                d.fields[i as usize].value = text;
-            }
+            app.upgrade().unwrap().dialog_changed(i, |f| f.value = text);
         });
         let app = Rc::downgrade(self);
         win.on_dialog_toggled(move |i, on| {
-            if let Some(d) = app.upgrade().unwrap().dialog.borrow_mut().as_mut() {
-                d.fields[i as usize].checked = on;
-            }
+            app.upgrade().unwrap().dialog_changed(i, |f| f.checked = on);
         });
         let app = Rc::downgrade(self);
         win.on_dialog_chosen(move |i, n| {
-            if let Some(d) = app.upgrade().unwrap().dialog.borrow_mut().as_mut() {
-                d.fields[i as usize].index = n;
-            }
+            app.upgrade().unwrap().dialog_changed(i, |f| f.index = n);
         });
         let app = Rc::downgrade(self);
         win.on_dialog_pressed(move |i| {

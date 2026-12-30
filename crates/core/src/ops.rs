@@ -74,7 +74,7 @@ pub enum Question {
     FileExists { source: FileInfo, target: FileInfo },
     Error { path: PathBuf, message: String },
     NoSpace { need: u64, free: u64 },
-    Password { file: PathBuf },
+    Password { text: String },
     /// The link cannot be made there.
     Link { path: PathBuf, target: PathBuf, message: String },
     /// A folder comes to a place where a link to another folder is.
@@ -122,7 +122,7 @@ impl Question {
                 tr("Available"),
                 crate::format::human(*free)
             ),
-            Question::Password { file } => fs::show(&file),
+            Question::Password { text } => text.clone(),
             Question::Link { path, target, message } => {
                 format!("{}\n→ {}\n\n{message}", fs::show(path), fs::show(target))
             }
@@ -679,7 +679,7 @@ impl Ctx {
     }
 
     pub fn ask_password(&mut self, file: &Path) -> Result<String, Cancelled> {
-        match self.ask(Question::Password { file: file.to_path_buf() })? {
+        match self.ask(Question::Password { text: archive::password_request(file) })? {
             Answer::Password(p) => Ok(p),
             _ => Err(Cancelled),
         }
@@ -807,7 +807,7 @@ impl Ctx {
                 Err(PumpError::Cancelled) => return Err(Cancelled),
                 Err(PumpError::Io(e)) => e,
             };
-            let q = Question::Error { path: path.to_path_buf(), message: describe(&e) };
+            let q = Question::Error { path: path.to_path_buf(), message: describe_fully(path, &e) };
             if self.ask_unless(q, |r| r.skip_errors)? == Some(Answer::Retry) {
                 continue;
             }
@@ -986,16 +986,82 @@ pub fn free_name(path: &Path) -> PathBuf {
         .expect("infinite range")
 }
 
-/// Strips Rust's "(os error 5)" tail.
-pub fn describe(e: &io::Error) -> String {
-    if let Some(p) = commander_ssh::problem(e) {
-        return fs::explain(p);
-    }
+/// The text of the system, without Rust's "(os error 5)" tail.
+fn told(e: &io::Error) -> String {
     let s = e.to_string();
     match s.rfind(" (os error") {
         Some(i) => s[..i].to_string(),
         None => s,
     }
+}
+
+/// The usual troubles; `None` for the rare ones.
+fn usual(e: &io::Error) -> Option<&'static str> {
+    use io::ErrorKind as K;
+    // Rust has no names for these.
+    #[cfg(windows)]
+    match e.raw_os_error() {
+        Some(32 | 33) => return Some("The file is used by another program"),
+        Some(21) => return Some("The device is not ready"),
+        Some(23 | 1117) => return Some("The disk has a damaged place, or the device fails"),
+        Some(53 | 67) => return Some("The network folder cannot be found"),
+        Some(86 | 1326) => return Some("The user name or the password is wrong"),
+        Some(225) => return Some("The antivirus does not let this file be opened"),
+        Some(1314) => return Some("There is no right to do this"),
+        _ => {}
+    }
+    Some(match e.kind() {
+        K::NotFound => "There is no such file or folder",
+        K::PermissionDenied => "Access is denied",
+        K::AlreadyExists => "A file or folder with this name already exists",
+        K::StorageFull => "There is not enough space on the disk",
+        K::QuotaExceeded => "The limit of disk space is used up",
+        K::ReadOnlyFilesystem => "The disk is protected from writing",
+        K::ResourceBusy | K::ExecutableFileBusy => "The file is used by another program",
+        K::DirectoryNotEmpty => "The folder is not empty",
+        K::NotADirectory => "This is not a folder",
+        K::IsADirectory => "This is a folder",
+        K::FileTooLarge => "The file is too large",
+        K::InvalidFilename => "Such a name is not possible here",
+        K::CrossesDevices => "The files are on different disks",
+        K::TimedOut => "There is no answer for too long",
+        K::ConnectionRefused | K::HostUnreachable | K::NetworkUnreachable | K::NetworkDown => {
+            "The computer cannot be reached"
+        }
+        K::ConnectionReset | K::ConnectionAborted | K::NotConnected | K::BrokenPipe => "The connection is lost",
+        K::UnexpectedEof => "The file ends too early, it is damaged",
+        K::Unsupported => "This is not supported here",
+        K::OutOfMemory => "There is not enough memory",
+        _ => return None,
+    })
+}
+
+/// One line in the language of the program. The code lets the user look for more.
+pub fn describe(e: &io::Error) -> String {
+    if let Some(p) = commander_ssh::problem(e) {
+        return fs::explain(p);
+    }
+    // A text of our own is more exact than the kind.
+    let text = if e.get_ref().is_some() { None } else { usual(e).map(tr) };
+    let text = text.unwrap_or_else(|| told(e));
+    match e.raw_os_error() {
+        Some(code) => format!("{} ({} {code})", text.trim_end_matches(['.', ' ']), tr("code")),
+        None => text,
+    }
+}
+
+/// The same for a window: with what the system says about it.
+pub fn describe_fully(path: &Path, e: &io::Error) -> String {
+    let mut text = describe(e);
+    let gone = e.kind() == io::ErrorKind::NotFound;
+    if let Some(target) = gone.then(|| fs::read_link(path).ok()).flatten() {
+        text = format!("{}\n→ {}\n\n{text}", tr("The link leads to something that does not exist"), fs::show(&target));
+    }
+    let system = told(e);
+    if e.raw_os_error().is_some() && !text.contains(system.trim_end_matches('.')) {
+        text = format!("{text}\n{}: {system}", tr("Message of the system"));
+    }
+    text
 }
 
 /// Where the user wants the files to go: an existing directory, or a new name
@@ -1464,7 +1530,7 @@ fn copy_link(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool) -> Result<Linke
         let q = Question::Link {
             path: src.to_path_buf(),
             target: fs::read_link(src).unwrap_or_default(),
-            message: describe(&e),
+            message: describe_fully(src, &e),
         };
         match ctx.ask_unless(q, |r| r.skip_errors)? {
             Some(Answer::Retry) => continue,
@@ -2064,6 +2130,44 @@ mod tests {
 
     /// Where links cannot be made the user may take the contents. A move leaves
     /// the link and what is behind it where they are.
+    #[test]
+    fn errors_in_our_words() {
+        let missing = fs::metadata(Path::new("there is no such thing")).unwrap_err();
+        let code = missing.raw_os_error().unwrap();
+        assert_eq!(describe(&missing), format!("There is no such file or folder (code {code})"));
+        assert_eq!(describe(&io::ErrorKind::PermissionDenied.into()), "Access is denied");
+        // Texts of our own stay as they are.
+        assert_eq!(describe(&io::Error::new(io::ErrorKind::NotFound, "our text")), "our text");
+        // So does what has no translation, with its code.
+        let rare = describe(&io::Error::from_raw_os_error(9999));
+        assert!(rare.ends_with("(code 9999)") && !rare.contains("os error"), "{rare}");
+        #[cfg(windows)]
+        {
+            let busy = io::Error::from_raw_os_error(32);
+            assert_eq!(describe(&busy), "The file is used by another program (code 32)");
+            let full = describe_fully(Path::new("x"), &busy);
+            assert!(full.starts_with("The file is used by another program (code 32)\nMessage of the system: "), "{full}");
+        }
+    }
+
+    #[test]
+    fn a_link_to_nothing_is_named() {
+        let t = tempfile::tempdir().unwrap();
+        let (link, target) = (t.path().join("link"), t.path().join("gone.txt"));
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&target, &link);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, &link);
+        // Windows may forbid it.
+        if made.is_err() {
+            return;
+        }
+        let e = fs::metadata(&link).unwrap_err();
+        let text = describe_fully(&link, &e);
+        assert!(text.starts_with("The link leads to something that does not exist\n→ "), "{text}");
+        assert!(text.contains("gone.txt"), "{text}");
+    }
+
     #[test]
     fn contents_instead_of_links() {
         let t = tempfile::tempdir().unwrap();

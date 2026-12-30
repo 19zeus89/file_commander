@@ -717,7 +717,7 @@ impl App {
             let Location::Archive { file, .. } = &target else { return };
             let file = file.clone();
             return Dialog::new(tr("Password required"))
-                .message(fs::show(&file))
+                .message(archive::password_request(&file))
                 .password(&tr("Password"))
                 .buttons(&["OK", "Cancel"])
                 .accept(self, move |app, r| {
@@ -863,7 +863,7 @@ impl App {
     ) {
         let dest = match fsutil::temp_dir() {
             Ok(d) => d,
-            Err(e) => return self.error(e.to_string()),
+            Err(e) => return self.error(commander_core::ops::describe(&e)),
         };
         let pick = inner.to_string_lossy().replace('\\', "/");
         let name = pick.rsplit('/').next().unwrap_or_default().to_string();

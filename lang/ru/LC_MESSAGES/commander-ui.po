@@ -2049,3 +2049,81 @@ msgstr "Пропущено"
 
 msgid "A directory cannot be placed inside itself"
 msgstr "Папку нельзя поместить внутрь неё самой"
+
+msgid "The search was stopped"
+msgstr "Поиск прерван"
+
+msgid "Will be created:"
+msgstr "Будет создан:"
+
+msgid "The file is used by another program"
+msgstr "Файл занят другой программой"
+
+msgid "The device is not ready"
+msgstr "Устройство не готово"
+
+msgid "The disk has a damaged place, or the device fails"
+msgstr "На диске повреждённое место, или устройство неисправно"
+
+msgid "The network folder cannot be found"
+msgstr "Сетевая папка не найдена"
+
+msgid "The user name or the password is wrong"
+msgstr "Неверное имя пользователя или пароль"
+
+msgid "The antivirus does not let this file be opened"
+msgstr "Антивирус не даёт открыть этот файл"
+
+msgid "There is no right to do this"
+msgstr "На это действие нет прав"
+
+msgid "There is not enough space on the disk"
+msgstr "На диске недостаточно места"
+
+msgid "The limit of disk space is used up"
+msgstr "Исчерпан лимит места на диске"
+
+msgid "The disk is protected from writing"
+msgstr "Диск защищён от записи"
+
+msgid "The folder is not empty"
+msgstr "Папка не пуста"
+
+msgid "This is not a folder"
+msgstr "Это не папка"
+
+msgid "This is a folder"
+msgstr "Это папка"
+
+msgid "The file is too large"
+msgstr "Файл слишком большой"
+
+msgid "Such a name is not possible here"
+msgstr "Такое имя здесь недопустимо"
+
+msgid "The files are on different disks"
+msgstr "Файлы на разных дисках"
+
+msgid "There is no answer for too long"
+msgstr "Слишком долго нет ответа"
+
+msgid "The connection is lost"
+msgstr "Соединение потеряно"
+
+msgid "The file ends too early, it is damaged"
+msgstr "Файл обрывается раньше времени, он повреждён"
+
+msgid "This is not supported here"
+msgstr "Здесь это не поддерживается"
+
+msgid "There is not enough memory"
+msgstr "Недостаточно памяти"
+
+msgid "code"
+msgstr "код"
+
+msgid "The link leads to something that does not exist"
+msgstr "Ссылка ведёт на то, чего нет"
+
+msgid "Message of the system"
+msgstr "Сообщение системы"

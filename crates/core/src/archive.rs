@@ -31,6 +31,67 @@ pub enum Format {
 /// Formats offered in the "Pack" dialog.
 pub const PACK_FORMATS: [&str; 6] = ["zip", "7z", "tar", "tar.gz", "tar.xz", "tar.zst"];
 
+/// Other endings that mean one of [`PACK_FORMATS`] or can be made too.
+const SAME: [&str; 6] = ["tgz", "txz", "tzst", "tbz", "tbz2", "tar.bz2"];
+
+/// The ending of the name of an archive: "a.tar.gz" -> "tar.gz".
+fn ending(name: &str) -> Option<&str> {
+    let lower = name.to_lowercase();
+    let known = PACK_FORMATS.iter().chain(&SAME).filter(|f| lower.ends_with(&format!(".{f}")));
+    known.map(|f| &name[name.len() - f.len()..]).max_by_key(|e| e.len())
+}
+
+/// Without the ending: "a.b.tar.gz" -> "a.b".
+pub fn stem(name: &str) -> &str {
+    ending(name).map_or(name, |e| &name[..name.len() - e.len() - 1])
+}
+
+/// Which of [`PACK_FORMATS`] the ending stands for.
+pub fn format_of(name: &str) -> Option<usize> {
+    let e = ending(name)?.to_lowercase();
+    let e = match e.as_str() {
+        "tgz" => "tar.gz",
+        "txz" => "tar.xz",
+        "tzst" => "tar.zst",
+        e => e,
+    };
+    PACK_FORMATS.iter().position(|f| *f == e)
+}
+
+/// The same name for another format.
+pub fn with_format(name: &str, format: usize) -> String {
+    if format_of(name) == Some(format) { name.into() } else { format!("{}.{}", stem(name), PACK_FORMATS[format]) }
+}
+
+/// Keeps the typed name and the chosen format of a dialog the same: the one that
+/// has been changed last counts.
+pub struct Agreement(std::cell::Cell<usize>);
+
+impl Agreement {
+    pub fn new(format: usize) -> Agreement {
+        Agreement(format.into())
+    }
+
+    pub fn settle(&self, name: &str, format: usize) -> (String, usize) {
+        let chosen = self.0.get() != format;
+        let name = if chosen { with_format(name, format) } else { name.to_string() };
+        let format = format_of(&name).unwrap_or(format);
+        self.0.set(format);
+        (name, format)
+    }
+}
+
+/// What will be created: a known ending stays, otherwise that of the format is added.
+pub fn full_name(name: &str, format: usize) -> String {
+    let known = matches!(detect(Path::new(name)), Some(Format::Zip | Format::SevenZ | Format::Tar(_)));
+    if known { name.into() } else { format!("{name}.{}", PACK_FORMATS[format]) }
+}
+
+/// Whether an archive with this name can have a password.
+pub fn can_encrypt(path: &Path) -> bool {
+    matches!(detect(path), Some(Format::Zip | Format::SevenZ))
+}
+
 pub fn detect(path: &Path) -> Option<Format> {
     let name = path.file_name()?.to_string_lossy().to_lowercase();
     let ends = |list: &[&str]| list.iter().any(|e| name.ends_with(e));
@@ -193,6 +254,18 @@ pub fn set_password(file: &Path, password: &str) {
     let mut p = PASSWORDS.lock().unwrap();
     p.retain(|(f, _)| f != file);
     p.push((file.to_path_buf(), password.to_string()));
+}
+
+/// What to say when a password is asked for. One that is known already did not
+/// fit; it is forgotten, so that this is told only once.
+pub fn password_request(file: &Path) -> String {
+    let mut p = PASSWORDS.lock().unwrap();
+    let before = p.len();
+    p.retain(|(f, _)| f != file);
+    match p.len() < before {
+        true => format!("{}\n{}", crate::fs::show(file), tr("It was wrong, try again")),
+        false => crate::fs::show(file),
+    }
 }
 
 fn password(file: &Path) -> Option<String> {
@@ -1274,6 +1347,33 @@ impl From<crate::ops::PumpError> for Fail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_follow_the_format() {
+        let mut name = "my.data v1.2.zip".to_string();
+        for (format, expected) in [
+            (1, "my.data v1.2.7z"),
+            (3, "my.data v1.2.tar.gz"),
+            (2, "my.data v1.2.tar"),
+            (0, "my.data v1.2.zip"),
+        ] {
+            name = with_format(&name, format);
+            assert_eq!((name.as_str(), format_of(&name)), (expected, Some(format)));
+        }
+        assert_eq!(with_format("a.TGZ", 3), "a.TGZ");
+        assert_eq!(with_format("a.tar.bz2", 0), "a.zip");
+        assert_eq!(with_format("notes", 1), "notes.7z");
+        assert_eq!((format_of("a.b"), format_of("zip"), format_of("a.Txz")), (None, None, Some(4)));
+        assert_eq!(full_name("report.2024", 1), "report.2024.7z");
+        assert_eq!(full_name("a.tar.bz2", 0), "a.tar.bz2");
+        assert_eq!(full_name("data.gz", 0), "data.gz.zip");
+        let a = Agreement::new(0);
+        assert_eq!(a.settle("x/a.zip", 1), ("x/a.7z".into(), 1));
+        assert_eq!(a.settle("x/a.tar.gz", 1), ("x/a.tar.gz".into(), 3));
+        assert_eq!(a.settle("x/a", 3), ("x/a".into(), 3));
+        assert_eq!(a.settle("x/a", 0), ("x/a.zip".into(), 0));
+        assert_eq!(stem("архив.tar.zst"), "архив");
+    }
 
     #[test]
     fn paths_cannot_escape() {
