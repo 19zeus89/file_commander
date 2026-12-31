@@ -1121,7 +1121,7 @@ impl App {
             "HorizontalFilePanels" => self.win.set_stacked(!self.win.get_stacked()),
             "FullScreen" => {
                 let w = self.win.window();
-                w.set_fullscreen(!w.is_fullscreen());
+                crate::platform::full_screen(w, !w.is_fullscreen());
                 self.sync_title();
             }
             "About" => self.info(

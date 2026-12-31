@@ -3,7 +3,9 @@
 #[cfg(windows)]
 mod imp {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::cell::Cell;
     use std::sync::OnceLock;
+    use std::time::Duration;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Dwm::{
         DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -11,6 +13,10 @@ mod imp {
     };
     use windows_sys::Win32::UI::Controls::MARGINS;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetFocus};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GetWindowPlacement, SetWindowPlacement, GWL_STYLE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
+        WS_CAPTION,
+    };
 
     /// First build that has DWMWA_SYSTEMBACKDROP_TYPE (Windows 11 22H2).
     const MICA_BUILD: u32 = 22621;
@@ -78,6 +84,39 @@ mod imp {
         let handle = window.window_handle();
         let raw = handle.window_handle().map(|h| h.as_raw());
         if let Ok(RawWindowHandle::Win32(h)) = raw { h.hwnd.get() } else { 0 }
+    }
+
+    thread_local! {
+        static BEFORE: Cell<Option<WINDOWPLACEMENT>> = const { Cell::new(None) };
+    }
+
+    /// The window library loses the usual size of a maximized window when it fills
+    /// the screen: afterwards the window could not be made smaller again.
+    pub fn full_screen(window: &slint::Window, on: bool) {
+        if on {
+            let mut place = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            // SAFETY: the structure is ours and has its size set.
+            let known = unsafe { GetWindowPlacement(handle(window) as HWND, &mut place) } != 0;
+            BEFORE.set(Some(place).filter(|p| known && p.showCmd == SW_SHOWMAXIMIZED as u32));
+        }
+        window.set_fullscreen(on);
+        if let Some(place) = if on { None } else { BEFORE.take() } {
+            put_back(handle(window), place, 100);
+        }
+    }
+
+    /// As soon as the window has its frame again.
+    fn put_back(window: isize, place: WINDOWPLACEMENT, tries: u32) {
+        slint::Timer::single_shot(Duration::from_millis(10), move || {
+            // SAFETY: a window that is gone only makes the functions fail.
+            unsafe {
+                if GetWindowLongPtrW(window as HWND, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION {
+                    SetWindowPlacement(window as HWND, &place);
+                } else if tries > 0 {
+                    put_back(window, place, tries - 1);
+                }
+            }
+        });
     }
 
     /// A window that appears behind another program becomes the active one of ours,
@@ -194,6 +233,10 @@ mod imp {
     }
 
     pub fn take_keys(_: &slint::Window) {}
+
+    pub fn full_screen(window: &slint::Window, on: bool) {
+        window.set_fullscreen(on);
+    }
 
     pub fn return_after(_: std::process::Child, _: &slint::Window) {}
 
