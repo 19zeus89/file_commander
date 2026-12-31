@@ -2577,3 +2577,69 @@ msgstr "Прочитать заново"
 
 msgid "not shown"
 msgstr "не показано"
+
+msgid "of"
+msgstr "из"
+
+msgid "Mistake"
+msgstr "Ошибка"
+
+msgid "Address"
+msgstr "Адрес"
+
+msgid "Text size"
+msgstr "Размер текста"
+
+msgid "Addresses"
+msgstr "Адреса"
+
+msgid "Areas"
+msgstr "Областей"
+
+msgid "Bytes at an address"
+msgstr "Байт на один адрес"
+
+msgid "Mistake in the line"
+msgstr "Ошибка в строке"
+
+msgid "Start of the program"
+msgstr "Начало программы"
+
+msgid "Bytes in the memory"
+msgstr "Байт в памяти"
+
+msgid "Previous"
+msgstr "Предыдущее"
+
+msgid "Next"
+msgstr "Следующее"
+
+msgid "Only in the selected part"
+msgstr "Только в выделенном"
+
+msgid "Keep the case"
+msgstr "Сохранять регистр"
+
+msgid "Replace this one"
+msgstr "Заменить это"
+
+msgid "Bytes one by one"
+msgstr "Байты по одному"
+
+msgid "Groups of {} bytes"
+msgstr "Группы по {} байта"
+
+msgid "Groups of 8 bytes"
+msgstr "Группы по 8 байт"
+
+msgid "Little-endian: the lowest byte of a group is the first in the file"
+msgstr "Little-endian: младший байт группы идёт в файле первым"
+
+msgid "Big-endian: the highest byte of a group is the first in the file"
+msgstr "Big-endian: старший байт группы идёт в файле первым"
+
+msgid "Smaller text"
+msgstr "Текст мельче"
+
+msgid "Larger text"
+msgstr "Текст крупнее"

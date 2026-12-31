@@ -1156,8 +1156,9 @@ impl App {
             self.quick_file = Some((path.clone(), FileView::open(&path).ok()?));
         }
         let f = &self.quick_file.as_ref()?.1;
-        if f.binary {
-            return Some((name, (0..f.hex_count().min(rows)).map(|i| f.hex_row(i)).collect()));
+        if f.binary || f.memory.is_some() {
+            let look = f.hex_look(1, true);
+            return Some((name, (0..f.hex_count().min(rows)).map(|i| f.hex_row(i, &look)).collect()));
         }
         let mut lines = Vec::new();
         for i in 0..f.line_count().min(rows) {

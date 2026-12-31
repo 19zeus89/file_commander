@@ -393,11 +393,11 @@ impl Lines for Json {
     fn may_have(&self, lines: Range<usize>, needle: &Needle) -> bool {
         let start = |n: usize| self.starts.get(n).map_or(self.text.len(), |s| *s as usize);
         // A place may end in the next part of a broken line.
-        let mut to = (start(lines.end) + 4 * needle.text.len()).min(self.text.len());
+        let mut to = (start(lines.end) + needle.reach()).min(self.text.len());
         while !self.text.is_char_boundary(to) {
             to -= 1;
         }
-        needle.text.contains('·') || needle.is_in(&self.text[start(lines.start)..to])
+        !needle.is_plain() || needle.is_in(&self.text[start(lines.start)..to])
     }
 }
 

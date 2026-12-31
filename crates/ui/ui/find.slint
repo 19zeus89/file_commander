@@ -1,0 +1,306 @@
+import { Palette } from "std-widgets.slint";
+import { Keys, Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Icon } from "widgets.slint";
+
+// What is wanted from the search.
+export struct FindRules {
+    match-case: bool,
+    whole-words: bool,
+    regex: bool,
+}
+
+component PanelButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> tip;
+    in property <bool> enabled: true;
+    in property <bool> checked;
+    in property <length> icon-size: 16px;
+    callback clicked <=> touch.clicked;
+
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-action-default => { root.clicked(); }
+    width: 26px;
+    height: 26px;
+    border-radius: 4px;
+    background: touch.pressed ? Theme.pressed : root.checked ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    Icon {
+        size: root.icon-size;
+        source: root.icon;
+        tint: !root.enabled ? Theme.text-disabled : root.checked ? Theme.accent-text : Theme.text-secondary;
+    }
+    touch := TouchArea { enabled: root.enabled; }
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+// A switch inside of a field.
+component FieldSwitch inherits Rectangle {
+    in property <string> text;
+    in property <string> tip;
+    in property <bool> underlined;
+    in property <bool> on;
+    callback clicked <=> touch.clicked;
+
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => { root.clicked(); }
+    width: 22px;
+    height: 20px;
+    border-radius: 3px;
+    border-width: root.on ? 1px : 0px;
+    border-color: Theme.accent;
+    background: root.on ? Theme.mark : touch.has-hover ? Theme.hover : transparent;
+    label := Text {
+        y: root.underlined ? -1px : 0px;
+        height: 100%;
+        text: root.text;
+        font-size: 12px;
+        color: root.on ? Theme.accent-text : Theme.text-secondary;
+        vertical-alignment: center;
+    }
+    // A bracket under the letters: from one edge of the word to the other.
+    if root.underlined: Rectangle {
+        y: 14px;
+        width: label.preferred-width + 3px;
+        height: 3px;
+        Rectangle { y: 2px; height: 1px; background: label.color; }
+        Rectangle { x: 0px; width: 1px; background: label.color; }
+        Rectangle { x: parent.width - 1px; width: 1px; background: label.color; }
+    }
+    touch := TouchArea { mouse-cursor: default; }
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+component PanelField inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> hint;
+    in property <bool> wrong;
+    // The place of the switches.
+    in property <length> taken;
+    out property <bool> has-focus: input.has-focus;
+    callback key-pressed(KeyEvent) -> EventResult;
+    callback edited();
+    public function take(whole: bool) {
+        input.focus();
+        if (whole) { input.select-all(); }
+    }
+
+    accessible-role: text-input;
+    accessible-label: root.hint;
+    accessible-value <=> input.text;
+    height: 26px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.wrong ? Theme.danger : input.has-focus ? Theme.accent : Theme.control-border;
+    background: Theme.field;
+    ContextMenuArea {
+        Menu {
+            MenuItem { title: @tr("Cut"); activated => { input.cut(); } }
+            MenuItem { title: @tr("Copy"); activated => { input.copy(); } }
+            MenuItem { title: @tr("Paste"); activated => { input.paste(); } }
+            MenuItem { title: @tr("Select all"); activated => { input.select-all(); } }
+        }
+        room := Rectangle {
+            x: 7px;
+            width: parent.width - root.taken - 11px;
+            clip: true;
+            Text {
+                width: 100%;
+                height: 100%;
+                text: root.text == "" && input.preedit-text == "" ? root.hint : "";
+                color: Theme.text-tertiary;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+            input := TextInput {
+                property <length> shift;
+                x: min(0px, max(room.width - self.width - self.text-cursor-width, self.shift));
+                width: max(room.width - self.text-cursor-width, self.preferred-width);
+                height: 100%;
+                color: Theme.text;
+                selection-background-color: Palette.selection-background;
+                selection-foreground-color: Palette.selection-foreground;
+                vertical-alignment: center;
+                single-line: true;
+                accessible-role: none;
+                cursor-position-changed(at) => {
+                    if (at.x + self.shift < 0px) { self.shift = -at.x; }
+                    else if (at.x + self.shift > room.width - self.text-cursor-width) { self.shift = room.width - at.x - self.text-cursor-width; }
+                }
+                key-pressed(e) => { root.key-pressed(e) }
+                edited => { root.edited(); }
+            }
+        }
+    }
+    @children
+}
+
+// Lies over the text in the upper right corner of it.
+export component FindPanel inherits Rectangle {
+    // There is a second line with the new text.
+    in property <bool> replaces;
+    in-out property <bool> unfolded;
+    in-out property <string> needle;
+    in-out property <string> with;
+    in-out property <FindRules> rules;
+    in-out property <bool> keep-case;
+    // Only the part that was selected is looked through.
+    in property <bool> limited;
+    in property <bool> can-limit;
+    // "2 of 7"
+    in property <string> tally;
+    // There is nothing, or the expression has a mistake.
+    in property <bool> failed;
+    // Changes when a field has to get the focus: the first one, or the second one
+    // if the number is negative.
+    in property <int> asked;
+    // The width of the text below.
+    in property <length> space: 1000px;
+
+    // Something else is wanted now.
+    callback sought();
+    callback find(bool);
+    callback limit();
+    callback replace();
+    callback replace-all();
+    // The line with the new text is wanted.
+    callback replacing();
+    callback closed();
+
+    private property <length> field-width: root.width - (root.replaces ? 28px : 10px) - 196px;
+
+    function shortcut(e: KeyEvent) -> bool {
+        if (e.text == Key.Escape) { root.closed(); return true; }
+        if (e.text == Key.F3) { root.find(e.modifiers.shift); return true; }
+        // The Latin letter pressed with Alt.
+        let letter = Keys.with-ctrl(e.text, e.modifiers.alt, e.modifiers.control);
+        if (letter == "c") { root.rules.match-case = !root.rules.match-case; root.sought(); return true; }
+        if (letter == "w") { root.rules.whole-words = !root.rules.whole-words; root.sought(); return true; }
+        if (letter == "r") { root.rules.regex = !root.rules.regex; root.sought(); return true; }
+        if (letter == "l" && (root.can-limit || root.limited)) { root.limit(); return true; }
+        if (letter == "p" && root.replaces) { root.keep-case = !root.keep-case; return true; }
+        return false;
+    }
+
+    width: min(root.replaces ? 450px : 430px, root.space - 28px);
+    height: root.unfolded ? 68px : 38px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.flyout-border;
+    background: Theme.flyout;
+    drop-shadow-blur: 12px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-color: Theme.shadow;
+
+    // Nothing reaches the text behind.
+    TouchArea { mouse-cursor: default; scroll-event => { accept } }
+    if root.replaces: Rectangle {
+        x: 4px;
+        y: 5px;
+        width: 20px;
+        height: root.height - 10px;
+        border-radius: 4px;
+        background: fold.pressed ? Theme.pressed : fold.has-hover ? Theme.hover : transparent;
+        accessible-role: button;
+        accessible-label: @tr("Replace");
+        accessible-action-default => { fold.clicked(); }
+        Icon { size: 14px; source: root.unfolded ? Icons.down : Icons.right; tint: Theme.text-secondary; }
+        fold := TouchArea { clicked => { root.unfolded = !root.unfolded; } }
+        Tooltip { text: @markdown("\{@tr("Replace")} (Ctrl+H)"); }
+    }
+    what := PanelField {
+        x: root.width - 196px - self.width;
+        y: 6px;
+        width: root.field-width;
+        hint: @tr("Search");
+        wrong: root.failed && root.needle != "";
+        taken: 70px;
+        text <=> root.needle;
+        property <int> asked: root.asked;
+        changed asked => { if (self.asked > 0) { self.take(true); } }
+        init => { if (self.asked >= 0) { self.take(true); } }
+        edited => { root.sought(); }
+        key-pressed(e) => {
+            if (root.shortcut(e)) { return accept; }
+            if (e.text == Key.Return) { root.find(e.modifiers.shift); return accept; }
+            if (Keys.with-ctrl(e.text, e.modifiers.control, e.modifiers.alt) == "f") { self.take(true); return accept; }
+            if (Keys.with-ctrl(e.text, e.modifiers.control, e.modifiers.alt) == "h" && root.replaces) { root.replacing(); return accept; }
+            return reject;
+        }
+        FieldSwitch {
+            x: parent.width - 71px;
+            text: "Aa";
+            tip: @tr("Match case") + " (Alt+C)";
+            on: root.rules.match-case;
+            clicked => { root.rules.match-case = !root.rules.match-case; root.sought(); }
+        }
+        FieldSwitch {
+            x: parent.width - 48px;
+            text: "ab";
+            underlined: true;
+            tip: @tr("Whole words") + " (Alt+W)";
+            on: root.rules.whole-words;
+            clicked => { root.rules.whole-words = !root.rules.whole-words; root.sought(); }
+        }
+        FieldSwitch {
+            x: parent.width - 25px;
+            text: ".*";
+            tip: @tr("Regular expression") + " (Alt+R)";
+            on: root.rules.regex;
+            clicked => { root.rules.regex = !root.rules.regex; root.sought(); }
+        }
+    }
+    Text {
+        x: root.width - 190px;
+        y: 6px;
+        width: 76px;
+        height: 26px;
+        text: root.tally;
+        font-size: 12px;
+        color: root.failed ? Theme.danger : Theme.text-secondary;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    PanelButton { x: root.width - 112px; y: 6px; icon: Icons.up; tip: @tr("Previous") + " (Shift+F3)"; clicked => { root.find(true); } }
+    PanelButton { x: root.width - 85px; y: 6px; icon: Icons.arrowdown; tip: @tr("Next") + " (F3)"; clicked => { root.find(false); } }
+    PanelButton {
+        x: root.width - 58px;
+        y: 6px;
+        icon: Icons.textlines;
+        enabled: root.can-limit || root.limited;
+        checked: root.limited;
+        tip: @tr("Only in the selected part") + " (Alt+L)";
+        clicked => { root.limit(); }
+    }
+    PanelButton { x: root.width - 31px; y: 6px; icon: Icons.close; icon-size: 12px; tip: @tr("Close") + " (Esc)"; clicked => { root.closed(); } }
+    if root.replaces && root.unfolded: PanelField {
+        x: root.width - 196px - self.width;
+        y: 36px;
+        width: root.field-width;
+        hint: @tr("Replace");
+        taken: 24px;
+        text <=> root.with;
+        property <int> asked: root.asked;
+        changed asked => { if (self.asked < 0) { self.take(true); } }
+        init => { if (self.asked < 0) { self.take(true); } }
+        key-pressed(e) => {
+            if (root.shortcut(e)) { return accept; }
+            if (e.text == Key.Return) { root.replace(); return accept; }
+            if (Keys.with-ctrl(e.text, e.modifiers.control, e.modifiers.alt) == "f") { what.take(true); return accept; }
+            return reject;
+        }
+        FieldSwitch {
+            x: parent.width - 25px;
+            text: "AB";
+            tip: @tr("Keep the case") + " (Alt+P)";
+            on: root.keep-case;
+            clicked => { root.keep-case = !root.keep-case; }
+        }
+    }
+    if root.replaces && root.unfolded: PanelButton { x: root.width - 192px; y: 36px; icon-size: 18px; icon: Icons.replace; tip: @tr("Replace this one") + " (Enter)"; clicked => { root.replace(); } }
+    if root.replaces && root.unfolded: PanelButton { x: root.width - 164px; y: 36px; icon-size: 18px; icon: Icons.replaceall; tip: @tr("Replace all"); clicked => { root.replace-all(); } }
+}

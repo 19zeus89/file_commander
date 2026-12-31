@@ -128,6 +128,12 @@ pub struct Settings {
     /// And for tables that are texts (CSV).
     pub csv: bool,
     pub font_size: f32,
+    /// The size of the text in the viewer and in the editor; 0 means the same as everywhere.
+    pub viewer_font_size: f32,
+    /// How many bytes stand together in hex: 1, 2, 4 or 8, and whether the highest
+    /// of them comes first.
+    pub hex_group: usize,
+    pub hex_big_endian: bool,
     /// How many files are searched, copied, moved or deleted at once; 0 means
     /// as many as possible.
     pub threads: usize,
@@ -166,6 +172,9 @@ impl Default for Settings {
             json: true,
             csv: true,
             font_size: 13.0,
+            viewer_font_size: 0.0,
+            hex_group: 1,
+            hex_big_endian: false,
             threads: 0,
         }
     }

@@ -26,6 +26,27 @@ pub trait Lines {
     }
 }
 
+impl<T: Lines + ?Sized> Lines for std::sync::Arc<T> {
+    fn count(&self) -> usize {
+        (**self).count()
+    }
+    fn line(&self, n: usize) -> String {
+        (**self).line(n)
+    }
+    fn is_continued(&self, n: usize) -> bool {
+        (**self).is_continued(n)
+    }
+    fn number(&self, n: usize) -> usize {
+        (**self).number(n)
+    }
+    fn wait(&self, n: usize, stop: &AtomicBool) {
+        (**self).wait(n, stop)
+    }
+    fn may_have(&self, lines: Range<usize>, needle: &Needle) -> bool {
+        (**self).may_have(lines, needle)
+    }
+}
+
 /// Lines that [`Lines::may_have`] is asked about at once.
 const CHUNK: usize = 8192;
 
@@ -34,60 +55,142 @@ pub(crate) fn number(continuations: &[usize], n: usize) -> usize {
     n + 1 - continuations.partition_point(|c| *c <= n)
 }
 
-/// Text to look for. The case of the letters does not matter.
+/// How a text is looked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rules {
+    /// Small and capital letters are different.
+    pub case: bool,
+    /// Only whole words are found.
+    pub words: bool,
+    /// The text is a regular expression.
+    pub regex: bool,
+}
+
+/// A line and a byte in it.
+pub type Place = (usize, usize);
+
+/// Text to look for.
 #[derive(Clone, Debug)]
 pub struct Needle {
     pub text: String,
+    pub rules: Rules,
+    /// Only what is between these two places counts.
+    pub within: Option<(Place, Place)>,
     pattern: regex::Regex,
 }
 
 impl Needle {
+    /// The case of the letters does not matter.
     pub fn new(text: &str) -> Option<Needle> {
+        Needle::with(text, Rules::default())
+    }
+
+    /// `None` if there is no text or if it is no regular expression.
+    pub fn with(text: &str, rules: Rules) -> Option<Needle> {
         if text.is_empty() {
             return None;
         }
-        let pattern = regex::RegexBuilder::new(&regex::escape(text))
-            .case_insensitive(true)
-            .size_limit(1 << 28)
-            .build()
-            .ok()?;
-        Some(Needle { text: text.to_string(), pattern })
+        let build = |pattern: &str| {
+            regex::RegexBuilder::new(pattern)
+                .case_insensitive(!rules.case)
+                .multi_line(true)
+                .crlf(true)
+                .size_limit(1 << 28)
+                .build()
+                .ok()
+        };
+        let source = if rules.regex { text.to_string() } else { regex::escape(text) };
+        let mut pattern = build(&source)?;
+        if rules.words {
+            // Signs at the ends of the text are words of their own.
+            let (start, end) = (r"(?:\b{start-half}|\b{end})", r"(?:\b{end-half}|\b{start})");
+            pattern = build(&format!("{start}(?:{source}){end}"))?;
+        }
+        Some(Needle { text: text.to_string(), rules, within: None, pattern })
+    }
+
+    pub(crate) fn pattern(&self) -> &regex::Regex {
+        &self.pattern
     }
 
     pub fn is_in(&self, text: &str) -> bool {
         self.pattern.is_match(text)
     }
 
+    /// Whether many lines can be asked at once if the text is in them. Signs
+    /// that stand for others are seen only in ready lines, and some expressions
+    /// ask for the beginning of everything.
+    pub(crate) fn is_plain(&self) -> bool {
+        let begins = |s: &str| self.rules.regex && self.text.contains(s);
+        !self.text.contains(['·', '\u{fffd}']) && !begins("\\A") && !begins("\\z")
+    }
+
+    /// How many bytes a place may take. Letters of the other case may take more
+    /// of them, but not more than four.
+    pub(crate) fn reach(&self) -> usize {
+        if self.rules.regex { MAX_LINE } else { 4 * self.text.chars().count() }
+    }
+
+    /// All the places in a text that begin at a byte of it or after it.
+    pub fn all_from<'a>(&'a self, text: &'a str, from: usize) -> impl Iterator<Item = Range<usize>> + 'a {
+        let mut at = Some(from);
+        std::iter::from_fn(move || {
+            loop {
+                let found = self.pattern.find_at(text, at?)?.range();
+                // An expression may also match nothing at all.
+                let step = || text[found.end..].chars().next().map(|c| found.end + c.len_utf8());
+                at = if found.is_empty() { step() } else { Some(found.end) };
+                if !found.is_empty() {
+                    return Some(found);
+                }
+            }
+        })
+    }
+
     /// All the places in a line one after another.
     pub fn all<'a>(&'a self, line: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
-        self.pattern.find_iter(line).map(|m| m.range())
+        self.all_from(line, 0)
+    }
+
+    /// Whether nothing in these lines counts.
+    fn misses(&self, lines: &Range<usize>) -> bool {
+        self.within.is_some_and(|(a, b)| lines.end <= a.0 || lines.start > b.0)
     }
 }
 
 /// A found place: a line and a byte in it where it begins and where it ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hit {
-    pub from: (usize, usize),
-    pub to: (usize, usize),
+    pub from: Place,
+    pub to: Place,
 }
 
 /// The places that begin in a line. If the line had to be broken, they may end
 /// in its next part.
 pub fn hits(lines: &(impl Lines + ?Sized), n: usize, needle: &Needle) -> Vec<Hit> {
-    let mut text = lines.line(n);
-    let len = text.len();
+    if needle.misses(&(n..n + 1)) {
+        return Vec::new();
+    }
+    let line = lines.line(n);
+    // A word may have begun in the part before.
+    let looks_back = (needle.rules.words || needle.rules.regex) && n > 0 && lines.is_continued(n - 1);
+    let before = if looks_back { lines.line(n - 1).chars().next_back() } else { None };
+    let mut text = before.map(String::from).unwrap_or_default();
+    let start = text.len();
+    text += &line;
     if lines.is_continued(n) {
         let next = lines.line(n + 1);
-        // Letters of the other case may take more bytes, but not more than four.
-        let mut end = next.len().min(4 * needle.text.chars().count());
+        let mut end = next.len().min(needle.reach());
         while !next.is_char_boundary(end) {
             end -= 1;
         }
         text += &next[..end];
     }
+    let len = line.len();
     let place = |at: usize| if at <= len { (n, at) } else { (n + 1, at - len) };
-    let all = needle.all(&text).filter(|r| r.start < len);
-    all.map(|r| Hit { from: (n, r.start), to: place(r.end) }).collect()
+    let all = needle.all_from(&text, start).take_while(|r| r.start < start + len);
+    let hits = all.map(|r| Hit { from: (n, r.start - start), to: place(r.end - start) });
+    hits.filter(|h| needle.within.is_none_or(|(a, b)| h.from >= a && h.to <= b)).collect()
 }
 
 /// The parts of a line that belong to found places.
@@ -104,12 +207,37 @@ pub fn marks(lines: &(impl Lines + ?Sized), n: usize, needle: &Needle) -> Vec<Ra
     out
 }
 
+/// Tells about all the places from the first one to the last, in portions, until
+/// it is told to stop.
+pub fn places(
+    lines: &(impl Lines + ?Sized),
+    needle: &Needle,
+    stop: &AtomicBool,
+    mut tell: impl FnMut(Vec<Hit>) -> bool,
+) {
+    for chunk in 0.. {
+        lines.wait((chunk + 1) * CHUNK, stop);
+        let all = chunk * CHUNK..((chunk + 1) * CHUNK).min(lines.count());
+        let over = needle.within.is_some_and(|w| all.start > w.1.0);
+        if all.is_empty() || over || stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if needle.misses(&all) || !lines.may_have(all.clone(), needle) {
+            continue;
+        }
+        let go = all.take_while(|_| !stop.load(Ordering::Relaxed));
+        if !tell(go.flat_map(|n| hits(lines, n, needle)).collect()) {
+            return;
+        }
+    }
+}
+
 /// The next place after a position, or the previous one before it. After the
 /// last place comes the first one again.
 pub fn search(
     lines: &(impl Lines + ?Sized),
     needle: &Needle,
-    from: (usize, usize),
+    from: Place,
     back: bool,
     stop: &AtomicBool,
 ) -> Option<Hit> {
@@ -118,7 +246,7 @@ pub fn search(
     // The lines of a chunk from the place itself on, or all of them.
     let look = |chunk: usize, near: bool| {
         let all = chunk * CHUNK..((chunk + 1) * CHUNK).min(lines.count());
-        if all.is_empty() || stopped() || !lines.may_have(all.clone(), needle) {
+        if all.is_empty() || stopped() || needle.misses(&all) || !lines.may_have(all.clone(), needle) {
             return None;
         }
         let mut go = all.clone().take_while(|_| !stopped());
@@ -210,6 +338,55 @@ mod tests {
     fn signs_have_no_special_meaning() {
         let n = Needle::new("a.b(").unwrap();
         assert_eq!(n.all("axb( A.B( a.b(").collect::<Vec<_>>(), [5..9, 10..14]);
+    }
+
+    #[test]
+    fn case_words_and_expressions() {
+        let found = |text: &str, case, words, regex, line: &str| {
+            let n = Needle::with(text, Rules { case, words, regex }).unwrap();
+            n.all(line).map(|r| line[r].to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(found("Лис", true, false, false, "лис Лис ЛИСА"), ["Лис"]);
+        assert_eq!(found("Лис", false, true, false, "лис Лиса, (ЛИС)"), ["лис", "ЛИС"]);
+        // The ends of the text need not be letters.
+        assert_eq!(found("-a", false, true, false, "x-a -ab -a"), ["-a", "-a"]);
+        assert_eq!(found(r"\d+", true, false, true, "a1 22, x333"), ["1", "22", "333"]);
+        assert_eq!(found(r"\d+", true, true, true, "a1 22, x333"), ["22"]);
+        assert_eq!(found("^a|b$", true, false, true, "a ab b"), ["a", "b"]);
+        assert_eq!(found("a|b", true, true, true, "a ab b"), ["a", "b"]);
+        assert_eq!(found("x*", true, false, true, "xx жx"), ["xx", "x"]);
+        for wrong in ["(", "a)(b", "["] {
+            for words in [false, true] {
+                assert!(Needle::with(wrong, Rules { words, regex: true, ..Rules::default() }).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_part_of_the_text() {
+        let t = Text(vec!["one one", "one", "one one one", "one"]);
+        let never = AtomicBool::new(false);
+        let mut n = Needle::new("one").unwrap();
+        let all = |n: &Needle| {
+            let mut all = Vec::new();
+            places(&t, n, &never, |p| { all.extend(p.iter().map(|h| h.from)); true });
+            all
+        };
+        assert_eq!(all(&n), [(0, 0), (0, 4), (1, 0), (2, 0), (2, 4), (2, 8), (3, 0)]);
+        n.within = Some(((0, 2), (2, 8)));
+        assert_eq!(all(&n), [(0, 4), (1, 0), (2, 0), (2, 4)]);
+        assert_eq!(search(&t, &n, (2, 5), false, &never), hit((0, 4), (0, 7)));
+        assert_eq!(search(&t, &n, (0, 4), true, &never), hit((2, 4), (2, 7)));
+        assert!(marks(&t, 3, &n).is_empty());
+    }
+
+    #[test]
+    fn words_in_broken_lines() {
+        let t = Text(vec!["a cat\\", "cat\\", " cat"]);
+        let n = Needle::with("cat", Rules { words: true, ..Rules::default() }).unwrap();
+        assert_eq!([0, 1, 2].map(|i| marks(&t, i, &n)), [vec![], vec![], vec![1..4]]);
+        let n = Needle::with("^c", Rules { regex: true, ..Rules::default() }).unwrap();
+        assert!(marks(&t, 1, &n).is_empty());
     }
 
     #[test]

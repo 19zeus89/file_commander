@@ -1,8 +1,9 @@
-import { ComboBox, LineEdit, ScrollView, TextEdit, Button } from "std-widgets.slint";
+import { ComboBox, ScrollView, Button, Palette } from "std-widgets.slint";
 import { Keys, Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Icon, ToolButton, VLine } from "widgets.slint";
 import { Flyout } from "flyout.slint";
+import { FindPanel, FindRules } from "find.slint";
 
 export struct PageRun {
     text: string,
@@ -25,7 +26,8 @@ export struct PageBox {
     height: length,
     // 0: selection, 1: code, 2: quotation, 3: line, 4: header of a table,
     // 5: strikethrough, 6: dot, 7: empty check box, 8: checked one, 9: found;
-    // on white paper 10: selection, 11: found
+    // on white paper 10: selection, 11: found; 12: another area of a memory,
+    // 13: the part that is looked through
     kind: int,
 }
 
@@ -198,7 +200,9 @@ component Page inherits Rectangle {
                     : box.kind == 8 ? Theme.accent
                     : box.kind == 9 ? Theme.found
                     : box.kind == 10 ? #0067c04d
-                    : box.kind == 11 ? #ffb90066 : transparent;
+                    : box.kind == 11 ? #ffb90066
+                    : box.kind == 12 ? Theme.area
+                    : box.kind == 13 ? Theme.code : transparent;
                 if box.kind == 8: Icon { size: 11px; source: Icons.check; tint: Theme.on-accent; }
             }
             for picture in root.pictures: Image {
@@ -285,6 +289,41 @@ component SheetTab inherits Rectangle {
     touch := TouchArea { }
 }
 
+// Buttons of which one is chosen.
+component Segments inherits Rectangle {
+    in property <[string]> texts;
+    in property <[string]> tips;
+    in property <int> current;
+    in property <bool> enabled: true;
+    callback chosen(int);
+    height: 26px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Theme.control-border;
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 1px;
+        for text[i] in root.texts: Rectangle {
+            width: label.preferred-width + 14px;
+            border-radius: 3px;
+            background: !root.enabled ? transparent : root.current == i ? Theme.mark : touch.has-hover ? Theme.hover : transparent;
+            accessible-role: button;
+            accessible-label: root.tips[i];
+            accessible-checkable: true;
+            accessible-checked: root.current == i;
+            accessible-action-default => { touch.clicked(); }
+            label := Text {
+                text: text;
+                font-size: 12px;
+                color: !root.enabled ? Theme.text-disabled : root.current == i ? Theme.accent-text : Theme.text-secondary;
+                vertical-alignment: center;
+            }
+            touch := TouchArea { enabled: root.enabled; clicked => { root.chosen(i); } }
+            Tooltip { text: @markdown("\{root.tips[i]}"); }
+        }
+    }
+}
+
 // What the viewer shows. Every window has its own copy of a global, so the same
 // program code serves the window of the viewer and the quick view of the main one.
 export global View {
@@ -319,9 +358,18 @@ export global View {
     in property <image> picture;
     in property <[string]> encodings;
     in-out property <int> encoding;
+    // Bytes that stand together in hex: 1, 2, 4 or 8.
+    in property <int> hex-group: 1;
+    in property <bool> hex-big;
     in property <string> status;
     in-out property <bool> finding;
     in-out property <string> needle;
+    in-out property <FindRules> rules;
+    // See `FindPanel`.
+    in property <bool> limited;
+    in property <bool> can-limit;
+    in property <string> tally;
+    in property <bool> failed;
     in-out property <float> zoom: 0;
 
     in property <[PageRun]> runs;
@@ -353,15 +401,19 @@ export global View {
     callback toggle-edges();
     callback set-encoding(int);
     callback find(bool);
-    // The text in the search bar has changed, or the bar has been opened or closed.
-    callback sought();
+    // Something else is wanted in the search panel (true), or the panel has been
+    // opened or closed.
+    callback sought(bool);
+    callback limit();
+    callback set-group(int);
+    callback set-big(bool);
     callback copy();
     callback select-all();
     callback edit();
     callback pointer(int, length, length, bool);
     callback wheel(length, length);
     // Pages: 1: larger, -1: smaller, 0: as wide as the window, 2: whole pages;
-    // a model is shown as a whole by 0
+    // a model is shown as a whole by 0, a text gets its usual size
     callback rescale(int);
     callback zoom-at(length, length, length);
     callback slide(bool, float);
@@ -369,7 +421,10 @@ export global View {
 
     // Counts the requests to search, so that the bar gets the focus every time.
     out property <int> asked;
+    // The search panel is about to be opened: something may be selected.
+    callback opening();
     public function open-search() {
+        root.opening();
         root.finding = true;
         root.asked += 1;
     }
@@ -422,20 +477,21 @@ export component Probe inherits Rectangle {
 // The viewer itself, in a window of its own or (compact) over a panel.
 export component ViewPane inherits Rectangle {
     in property <bool> compact;
-    // There is room for the choice of the encoding.
-    in property <bool> roomy: true;
+    // The width of the pane.
+    in property <length> room;
+    private property <bool> short: root.compact || root.room < 800px;
+    private property <bool> hex: root.ready && View.mode == 1;
+    private property <bool> letters: root.ready && View.mode != 2 && !View.paged && !View.solid;
     callback focused();
     out property <length> page-width: page.view-width;
     out property <length> page-height: page.view-height;
     private property <bool> ready: View.empty == "";
 
-    private property <string> needle: View.needle;
-    changed needle => { View.sought(); }
     private property <bool> finding: View.finding;
     changed finding => {
         // The quick view that is being closed leaves the focus to the list.
         if (!View.finding && root.visible) { keys.focus(); }
-        View.sought();
+        View.sought(false);
     }
     private property <int> wanted: View.wanted;
     changed wanted => { keys.focus(); }
@@ -465,9 +521,9 @@ export component ViewPane inherits Rectangle {
                     horizontal-stretch: 1;
                     min-width: 40px;
                 }
-                if root.ready: ToolButton { text: root.compact ? "" : @tr("Text"); icon: Icons.brief; checked: View.mode == 0; tip: @tr("Text") + " (1)"; clicked => { View.set-mode(0); } }
-                if root.ready: ToolButton { text: root.compact ? "" : @tr("Hex"); icon: Icons.hash; checked: View.mode == 1; tip: @tr("Hex") + " (3)"; clicked => { View.set-mode(1); } }
-                if root.ready && View.has-image: ToolButton { text: root.compact ? "" : @tr("Image"); icon: Icons.quickview; checked: View.mode == 2; tip: @tr("Image") + " (6)"; clicked => { View.set-mode(2); } }
+                if root.ready: ToolButton { text: root.short ? "" : @tr("Text"); icon: Icons.brief; checked: View.mode == 0; tip: @tr("Text") + " (1)"; clicked => { View.set-mode(0); } }
+                if root.ready: ToolButton { text: root.short ? "" : @tr("Hex"); icon: Icons.hash; checked: View.mode == 1; tip: @tr("Hex") + " (3)"; clicked => { View.set-mode(1); } }
+                if root.ready && View.has-image: ToolButton { text: root.short ? "" : @tr("Image"); icon: Icons.quickview; checked: View.mode == 2; tip: @tr("Image") + " (6)"; clicked => { View.set-mode(2); } }
                 if root.ready: VerticalLayout { alignment: center; padding-left: 4px; padding-right: 4px; VLine { } }
                 if root.ready && View.preview != 0: ToolButton {
                     icon: Icons.eye;
@@ -491,45 +547,48 @@ export component ViewPane inherits Rectangle {
                     tip: View.fit == 1 ? @tr("Fit the width of the page") + " (0)" : @tr("Fit the whole page") + " (9)";
                     clicked => { View.rescale(View.fit == 1 ? 0 : 2); }
                 }
-                if root.ready && View.mode == 0 && !View.paged && !View.tabular && !View.solid && !(View.preview == 1 && View.formatted): ToolButton { text: root.compact ? "" : @tr("Wrap"); icon: Icons.flat; checked: View.wrap; tip: @tr("Wrap") + " (W)"; clicked => { View.toggle-wrap(); } }
+                if root.ready && View.mode == 0 && !View.paged && !View.tabular && !View.solid && !(View.preview == 1 && View.formatted): ToolButton { text: root.short ? "" : @tr("Wrap"); icon: Icons.flat; checked: View.wrap; tip: @tr("Wrap") + " (W)"; clicked => { View.toggle-wrap(); } }
+                if root.hex && !root.short: Text { text: @tr("Bytes") + ":"; color: Theme.text-secondary; vertical-alignment: center; }
+                if root.hex && root.room > 530px: VerticalLayout {
+                    alignment: center;
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    Segments {
+                        texts: ["1", "2", "4", "8"];
+                        tips: [@tr("Bytes one by one") + " (G)", @tr("Groups of {} bytes", 2) + " (G)", @tr("Groups of {} bytes", 4) + " (G)", @tr("Groups of 8 bytes") + " (G)"];
+                        current: View.hex-group == 8 ? 3 : View.hex-group == 4 ? 2 : View.hex-group == 2 ? 1 : 0;
+                        chosen(i) => { View.set-group(i == 3 ? 8 : i == 2 ? 4 : i + 1); keys.focus(); }
+                    }
+                }
+                if root.hex && root.room > 530px: VerticalLayout {
+                    alignment: center;
+                    padding-right: 4px;
+                    Segments {
+                        texts: ["LE", "BE"];
+                        tips: [@tr("Little-endian: the lowest byte of a group is the first in the file") + " (B)", @tr("Big-endian: the highest byte of a group is the first in the file") + " (B)"];
+                        enabled: View.hex-group > 1;
+                        current: View.hex-big ? 1 : 0;
+                        chosen(i) => { View.set-big(i == 1); keys.focus(); }
+                    }
+                }
                 if root.ready && !View.solid: ToolButton { icon: Icons.search; tip: @tr("Search") + " (Ctrl+F)"; clicked => { View.open-search(); } }
                 if root.ready && View.mode != 2 && !View.solid: ToolButton { icon: Icons.copy; tip: @tr("Copy the selection") + " (Ctrl+C)"; clicked => { View.copy(); } }
                 if root.ready: ToolButton { icon: Icons.edit; tip: @tr("Edit") + " (F4)"; clicked => { View.edit(); } }
                 if !root.compact: Rectangle { horizontal-stretch: 1; }
-                if root.ready && View.solid && !View.flat && root.roomy: ComboBox {
+                if root.ready && View.solid && !View.flat && root.room > 560px: ComboBox {
                     width: root.compact ? 130px : 160px;
                     model: [@tr("Isometric"), @tr("Front view"), @tr("Back view"), @tr("Left view"), @tr("Right view"), @tr("Top view"), @tr("Bottom view"), @tr("Free view")];
                     current-index <=> View.side;
                     selected => { View.look(self.current-index); keys.focus(); }
                 }
-                if root.ready && View.mode != 2 && !View.paged && (!View.tabular || View.plain-table) && !View.solid && root.roomy: ComboBox {
+                if root.letters && (!View.tabular || View.plain-table) && root.room > (root.compact && root.hex ? 664px : 560px): ComboBox {
                     width: root.compact ? 130px : 160px;
                     model: View.encodings;
                     current-index <=> View.encoding;
                     selected => { View.set-encoding(self.current-index); keys.focus(); }
                 }
-            }
-            if View.finding && root.ready && !View.solid: HorizontalLayout {
-                padding: 6px;
-                padding-top: 0px;
-                spacing: 4px;
-                LineEdit {
-                    text <=> View.needle;
-                    placeholder-text: @tr("Search");
-                    init => { self.focus(); self.select-all(); }
-                    property <int> asked: View.asked;
-                    changed asked => { self.focus(); self.select-all(); }
-                    accepted => { View.find(false); }
-                    key-pressed(e) => {
-                        if (e.text == Key.Escape) { View.finding = false; return accept; }
-                        if (e.text == Key.F3) { View.find(e.modifiers.shift); return accept; }
-                        if (Keys.with-ctrl(e.text, e.modifiers.control, e.modifiers.alt) == "f") { View.open-search(); return accept; }
-                        return reject;
-                    }
-                }
-                ToolButton { icon: Icons.up; tip: "Shift+F3"; clicked => { View.find(true); } }
-                ToolButton { icon: Icons.down; tip: "F3"; clicked => { View.find(false); } }
-                ToolButton { icon: Icons.close; icon-size: 12px; clicked => { View.finding = false; } }
+                if root.letters && root.room > 380px: ToolButton { icon: Icons.textsmaller; icon-size: 18px; tip: @tr("Smaller text") + " (-)"; clicked => { View.rescale(-1); keys.focus(); } }
+                if root.letters && root.room > 380px: ToolButton { icon: Icons.textlarger; icon-size: 18px; tip: @tr("Larger text") + " (+)"; clicked => { View.rescale(1); keys.focus(); } }
             }
             Rectangle {
                 vertical-stretch: 1;
@@ -546,7 +605,7 @@ export component ViewPane inherits Rectangle {
                     sheet-images: View.sheet-images;
                     details: View.details;
                     detail-images: View.detail-images;
-                    zooms: View.paged;
+                    zooms: true;
                     solid: View.solid;
                     hand: View.hand;
                     numbers: View.numbers;
@@ -590,6 +649,22 @@ export component ViewPane inherits Rectangle {
                         x: (parent.content-width - self.width) / 2;
                         y: (parent.content-height - self.height) / 2;
                     }
+                }
+                if View.finding && root.ready && !View.solid: FindPanel {
+                    x: parent.width - self.width - 18px;
+                    y: 6px;
+                    space: parent.width;
+                    needle <=> View.needle;
+                    rules <=> View.rules;
+                    limited: View.limited;
+                    can-limit: View.can-limit;
+                    tally: View.tally;
+                    failed: View.failed;
+                    asked: View.asked;
+                    sought => { View.sought(true); }
+                    find(back) => { View.find(back); }
+                    limit => { View.limit(); }
+                    closed => { View.finding = false; }
                 }
             }
             if root.ready && View.tabular && View.tabs.length > 1: Rectangle {
@@ -651,12 +726,17 @@ export component ViewMenu inherits Rectangle {
 
 export component ViewerWindow inherits Window {
     title: View.title;
-    min-width: 580px;
+    min-width: 640px;
     min-height: 260px;
     icon: Icons.app;
     background: Theme.window;
     default-font-size: 13px;
     default-font-family: Theme.font;
+
+    // Not simply the width, on which the layout itself depends.
+    private property <length> room: 920px;
+    private property <length> now-width: root.width;
+    changed now-width => { root.room = root.now-width; }
 
     out property <length> page-width: pane.page-width;
     out property <length> page-height: pane.page-height;
@@ -672,9 +752,129 @@ export component ViewerWindow inherits Window {
     }
 
     VerticalLayout {
-        pane := ViewPane { }
+        pane := ViewPane { room: root.room; }
     }
     ViewMenu { width: root.width; height: root.height; }
+}
+
+// A text field that tells where its cursor is and can mark places in the text.
+component CodeEdit inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <[PageBox]> marks;
+    in property <length> text-size: Theme.font-size;
+    out property <int> anchor: input.anchor-position-byte-offset;
+    out property <int> cursor: input.cursor-position-byte-offset;
+    out property <bool> has-focus: input.has-focus;
+    // The visible part of the text and its height.
+    out property <length> left: -scroll.content-x;
+    out property <length> top: -scroll.content-y;
+    out property <length> seen-width: scroll.visible-width;
+    out property <length> seen-height: scroll.visible-height;
+    out property <length> text-height: input.preferred-height;
+    callback edited();
+    // The wheel together with Ctrl.
+    callback zoom(length);
+    callback key-pressed(KeyEvent) -> EventResult;
+    // The same lines stay visible after the size of the text has been changed.
+    public function keep-place(times: float) {
+        scroll.content-x = min(0px, max(scroll.visible-width - scroll.content-width, scroll.content-x * times));
+        scroll.content-y = min(0px, max(scroll.visible-height - scroll.content-height, scroll.content-y * times));
+    }
+    public function set-selection-offsets(a: int, b: int) {
+        root.kept = a;
+        input.set-selection-offsets(a, b);
+    }
+    // A field that loses the focus forgets what is selected. Here it is needed
+    // for the search, so it is selected again.
+    private property <int> kept;
+    private property <int> now-anchor: input.anchor-position-byte-offset;
+    changed now-anchor => { if (input.has-focus) { root.kept = root.now-anchor; } }
+    private property <bool> now-focus: input.has-focus;
+    changed now-focus => {
+        if (!root.now-focus && root.kept != input.cursor-position-byte-offset) {
+            input.set-selection-offsets(root.kept, input.cursor-position-byte-offset);
+        }
+    }
+    public function undo() { input.undo(); }
+    public function redo() { input.redo(); }
+
+    accessible-role: text-input;
+    accessible-value <=> input.text;
+    forward-focus: input;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Theme.control-border;
+    background: input.has-focus ? Theme.field : Theme.card;
+    ContextMenuArea {
+        Menu {
+            MenuItem { title: @tr("Cut"); activated => { input.cut(); } }
+            MenuItem { title: @tr("Copy"); activated => { input.copy(); } }
+            MenuItem { title: @tr("Paste"); activated => { input.paste(); } }
+            MenuItem { title: @tr("Select all"); activated => { input.select-all(); } }
+        }
+        scroll := ScrollView {
+            x: 12px;
+            y: 12px;
+            width: parent.width - 24px;
+            height: parent.height - 24px;
+            content-width: max(self.visible-width, input.preferred-width);
+            content-height: max(self.visible-height, input.preferred-height);
+            TouchArea {
+                scroll-event(e) => {
+                    if (!e.modifiers.control) { return reject; }
+                    root.zoom(e.delta-y);
+                    return accept;
+                }
+            }
+            for box in root.marks: Rectangle {
+                x: box.x;
+                y: box.y;
+                width: box.width;
+                height: box.height;
+                background: box.kind == 13 ? Theme.code : Theme.found;
+            }
+            input := TextInput {
+                single-line: false;
+                wrap: no-wrap;
+                color: Theme.text;
+                font-family: Theme.mono;
+                font-size: root.text-size;
+                selection-background-color: Palette.selection-background;
+                selection-foreground-color: Palette.selection-foreground;
+                page-height: scroll.visible-height;
+                accessible-role: none;
+                init => { self.focus(); }
+                edited => { root.edited(); }
+                key-pressed(e) => { root.key-pressed(e) }
+                cursor-position-changed(at) => {
+                    let across = scroll.visible-width;
+                    if (at.x + scroll.content-x < 0px) {
+                        scroll.content-x = min(0px, max(across - self.width, -at.x));
+                    } else if (at.x + scroll.content-x > across) {
+                        scroll.content-x = min(0px, max(across - self.width, across - at.x));
+                    }
+                    // A line below the cursor is always seen as well.
+                    let down = scroll.visible-height;
+                    let line = root.text-size * 1.6;
+                    if (at.y + scroll.content-y < 0px) {
+                        scroll.content-y = min(0px, down - at.y - line, max(down - self.height, -at.y));
+                    } else if (at.y + scroll.content-y > down - line) {
+                        scroll.content-y = min(0px, max(down - self.height, down - at.y - line));
+                    }
+                }
+            }
+        }
+    }
+    Rectangle {
+        x: 4px;
+        y: parent.height - 2px;
+        width: parent.width - 8px;
+        height: 2px;
+        border-radius: 1px;
+        background: input.has-focus ? Theme.accent : transparent;
+    }
 }
 
 export component EditorWindow inherits Window {
@@ -697,20 +897,77 @@ export component EditorWindow inherits Window {
     in property <bool> gone;
     in property <[string]> encodings;
     in-out property <int> encoding;
+    // The search panel, see `FindPanel`.
     in-out property <bool> finding;
+    in-out property <bool> unfolded;
+    in-out property <string> needle;
+    in-out property <string> with;
+    in-out property <FindRules> rules;
+    in-out property <bool> keep-case;
+    in property <bool> limited;
+    in property <string> tally;
+    in property <bool> failed;
+    in property <[PageBox]> marks;
+    in property <length> text-size: Theme.font-size;
+    private property <int> asked;
+    out property <int> anchor: edit.anchor;
+    out property <int> cursor: edit.cursor;
+    out property <length> left: edit.left;
+    out property <length> top: edit.top;
+    out property <length> seen-width: edit.seen-width;
+    out property <length> seen-height: edit.seen-height;
+    out property <length> text-height: edit.text-height;
 
     callback edited();
     callback tab();
     callback save();
-    callback find(string);
+    // The cursor or the visible part of the text has moved.
+    callback moved();
+    callback sought(bool);
+    callback find(bool);
+    callback limit();
+    callback replace(bool);
+    // 1: larger, -1: smaller, 0: as everywhere
+    callback rescale(int);
+    callback zoom(length);
     callback set-encoding(int);
     callback leave();
     callback answer(int);
     // 0: compare, 1: save as a copy, 2: read again, 3: overwrite, 4: nothing
     callback resolve(int);
 
-    public function select-range(a: int, b: int) { edit.set-selection-offsets(a, b); edit.focus(); }
+    public function select-range(a: int, b: int) { edit.set-selection-offsets(a, b); }
     public function focus-text() { edit.focus(); }
+    // The focus goes back to the panel: to the line with the new text or to the
+    // one with the old.
+    public function focus-panel(second: bool) { root.asked = second ? -abs(root.asked) - 1 : abs(root.asked) + 1; }
+    public function undo() { edit.undo(); }
+    public function redo() { edit.redo(); }
+    public function keep-place(times: float) { edit.keep-place(times); }
+    // The search panel is about to be opened: something may be selected.
+    callback opening();
+    function open-search(second: bool) {
+        root.opening();
+        if (second) { root.unfolded = true; }
+        root.finding = true;
+        root.focus-panel(second);
+    }
+
+    probe := Probe { }
+    public function measure(text: string, size: length) -> length { return probe.measure(text, size, 400, false, true); }
+
+    private property <int> now-cursor: edit.cursor;
+    changed now-cursor => { root.moved(); }
+    private property <int> now-anchor: edit.anchor;
+    changed now-anchor => { root.moved(); }
+    private property <length> now-top: edit.top;
+    changed now-top => { root.moved(); }
+    private property <length> now-left: edit.left;
+    changed now-left => { root.moved(); }
+    private property <length> now-height: edit.seen-height;
+    changed now-height => { root.moved(); }
+    private property <bool> now-finding: root.finding;
+    changed now-finding => { if (!root.finding) { edit.focus(); } root.sought(false); }
 
     FocusScope {
         capture-key-pressed(e) => {
@@ -718,8 +975,15 @@ export component EditorWindow inherits Window {
         }
         key-pressed(e) => {
             if ((Keys.with-ctrl(e.text, e.modifiers.control, e.modifiers.alt) == "s") || e.text == Key.F2) { root.save(); return accept; }
-            if ((Keys.with-ctrl(e.text, e.modifiers.control, e.modifiers.alt) == "f") || e.text == Key.F7) { root.finding = true; return accept; }
-            if (e.text == Key.F3) { root.find(""); return accept; }
+            if ((Keys.with-ctrl(e.text, e.modifiers.control, e.modifiers.alt) == "f") || e.text == Key.F7) { root.open-search(false); return accept; }
+            if (Keys.with-ctrl(e.text, e.modifiers.control, e.modifiers.alt) == "h") { root.open-search(true); return accept; }
+            if (e.modifiers.control && !e.modifiers.alt) {
+                if (e.text == "+" || e.text == "=") { root.rescale(1); return accept; }
+                if (e.text == "-" || e.text == "_") { root.rescale(-1); return accept; }
+                if (e.text == "0") { root.rescale(0); return accept; }
+            }
+            if (e.text == Key.F3) { root.find(e.modifiers.shift); return accept; }
+            if (e.text == Key.Escape && root.finding) { root.finding = false; return accept; }
             if (e.text == Key.Escape && root.versions != "") { root.resolve(4); return accept; }
             if (e.text == Key.Escape && root.asking) { root.answer(2); return accept; }
             if (e.text == Key.Escape || e.text == Key.F10) { root.leave(); return accept; }
@@ -731,7 +995,8 @@ export component EditorWindow inherits Window {
                 padding: 6px;
                 spacing: 2px;
                 ToolButton { icon: Icons.save; text: @tr("Save"); tip: "Ctrl+S"; clicked => { root.save(); } }
-                ToolButton { icon: Icons.search; tip: @tr("Search") + " (Ctrl+F)"; clicked => { root.finding = true; } }
+                ToolButton { icon: Icons.search; tip: @tr("Search") + " (Ctrl+F)"; clicked => { root.open-search(false); } }
+                ToolButton { icon: Icons.replace; icon-size: 18px; tip: @tr("Replace") + " (Ctrl+H)"; clicked => { root.open-search(true); } }
                 Rectangle { horizontal-stretch: 1; }
                 ComboBox {
                     width: 160px;
@@ -739,6 +1004,8 @@ export component EditorWindow inherits Window {
                     current-index <=> root.encoding;
                     selected => { root.set-encoding(self.current-index); }
                 }
+                ToolButton { icon: Icons.textsmaller; icon-size: 18px; tip: @tr("Smaller text") + " (Ctrl+-)"; clicked => { root.rescale(-1); } }
+                ToolButton { icon: Icons.textlarger; icon-size: 18px; tip: @tr("Larger text") + " (Ctrl++)"; clicked => { root.rescale(1); } }
             }
             if root.asking: HorizontalLayout {
                 padding: 8px;
@@ -778,33 +1045,42 @@ export component EditorWindow inherits Window {
                 VerticalLayout { alignment: center; Icon { source: Icons.warning; tint: Theme.danger; } }
                 Text { text: root.message; color: Theme.text; wrap: word-wrap; vertical-alignment: center; }
             }
-            if root.finding: HorizontalLayout {
-                padding: 6px;
-                padding-top: 0px;
-                spacing: 4px;
-                LineEdit {
-                    placeholder-text: @tr("Search");
-                    init => { self.focus(); }
-                    accepted(t) => { root.find(t); }
-                    key-pressed(e) => {
-                        if (e.text == Key.Escape) { root.finding = false; edit.focus(); return accept; }
-                        return reject;
-                    }
-                }
-                ToolButton { icon: Icons.close; icon-size: 12px; clicked => { root.finding = false; edit.focus(); } }
-            }
             HorizontalLayout {
                 padding-left: 6px;
                 padding-right: 6px;
-                edit := TextEdit {
-                    init => { self.focus(); }
-                    wrap: no-wrap;
-                    font-family: Theme.mono;
-                    font-size: Theme.font-size;
-                    edited => { root.edited(); }
-                    key-pressed(e) => {
-                        if (e.text == Key.Tab && !e.modifiers.control && !e.modifiers.alt) { root.tab(); return accept; }
-                        return reject;
+                Rectangle {
+                    edit := CodeEdit {
+                        marks: root.marks;
+                        text-size: root.text-size;
+                        zoom(delta) => { root.zoom(delta); }
+                        edited => { root.edited(); }
+                        key-pressed(e) => {
+                            if (e.text == Key.Tab && !e.modifiers.control && !e.modifiers.alt) { root.tab(); return accept; }
+                            return reject;
+                        }
+                    }
+                    if root.finding: FindPanel {
+                        x: parent.width - self.width - 20px;
+                        y: 6px;
+                        space: parent.width;
+                        replaces: true;
+                        unfolded <=> root.unfolded;
+                        needle <=> root.needle;
+                        with <=> root.with;
+                        rules <=> root.rules;
+                        keep-case <=> root.keep-case;
+                        limited: root.limited;
+                        can-limit: edit.anchor != edit.cursor;
+                        tally: root.tally;
+                        failed: root.failed;
+                        asked: root.asked;
+                        sought => { root.sought(true); }
+                        find(back) => { root.find(back); }
+                        limit => { root.limit(); }
+                        replace => { root.replace(false); }
+                        replace-all => { root.replace(true); }
+                        replacing => { root.open-search(true); }
+                        closed => { root.finding = false; }
                     }
                 }
             }

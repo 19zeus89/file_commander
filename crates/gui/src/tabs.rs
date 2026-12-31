@@ -2,6 +2,8 @@
 //! edited a tab is shown as an arrow with fillers, and turned back afterwards.
 //! An arrow without its fillers is just an arrow.
 
+use std::ops::Range;
+
 const ARROWS: [char; 3] = ['→', '►', '◊'];
 const FILLER: char = '\u{a0}';
 const FILL: usize = 3;
@@ -39,6 +41,23 @@ impl Tabs {
 
     pub fn hide(&self, text: &str) -> String {
         text.replace(&self.sign(), "\t")
+    }
+
+    /// The same places in the shown text. They follow one another.
+    pub fn shown(&self, text: &str, places: &[Range<usize>]) -> Vec<Range<usize>> {
+        let more = self.sign().len() - 1;
+        let (mut tabs, mut seen) = (0, 0);
+        let mut to = |at: usize| {
+            tabs += text.as_bytes()[seen..at].iter().filter(|b| **b == b'\t').count();
+            seen = at;
+            at + tabs * more
+        };
+        places.iter().map(|p| to(p.start)..to(p.end)).collect()
+    }
+
+    /// The place in the text itself.
+    pub fn hidden(&self, shown: &str, at: usize) -> usize {
+        self.hide(&shown[..at]).len()
     }
 
     /// After a part of a tab has been deleted, removes the rest of it.
@@ -96,6 +115,20 @@ mod tests {
             assert_eq!(t.repair(&shown), None, "{text:?}");
         }
         assert!(!Tabs::new("a\tb").show("a\tb").contains('\t'));
+    }
+
+    #[test]
+    fn places_among_tabs() {
+        let text = "\ta\t\tb\t";
+        for t in [Tabs::new(text), Tabs { arrow: None, own_fillers: false }] {
+            let shown = t.show(text);
+            let places = [0..1, 1..2, 2..5, 5..6];
+            let there = t.shown(text, &places);
+            for (p, s) in places.iter().zip(&there) {
+                assert_eq!(t.hide(&shown[s.clone()]), text[p.clone()]);
+                assert_eq!((t.hidden(&shown, s.start), t.hidden(&shown, s.end)), (p.start, p.end));
+            }
+        }
     }
 
     #[test]

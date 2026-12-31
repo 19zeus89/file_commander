@@ -50,6 +50,8 @@ export global Theme {
     out property <color> control: dark ? #ffffff0f : #ffffffb3;
     out property <color> control-border: dark ? #ffffff18 : #0000001a;
     out property <color> selected: dark ? #ffffff14 : #0000000d;
+    // Small text fields of panels.
+    out property <color> field: dark ? #1f1f1f : #ffffff;
 
     out property <brush> accent: Palette.accent-background;
     out property <brush> on-accent: Palette.accent-foreground;
@@ -63,6 +65,8 @@ export global Theme {
     // Selected text and pieces of code in the viewer.
     out property <brush> selection: Palette.accent-background.with-alpha(dark ? 0.45 : 0.3);
     out property <color> code: dark ? #ffffff14 : #0000000b;
+    // Every other area of a memory in hex.
+    out property <color> area: dark ? #60cdff17 : #0067c012;
 
     // Everything that was found by the search.
     out property <color> found: dark ? #8a6a00 : #ffe07a;

@@ -456,7 +456,7 @@ export component MainWindow inherits Window {
                     property <bool> left: root.quick-side == 0;
                     visible: root.quick-open;
                     compact: true;
-                    roomy: (left ? left-panel.list-width : right-panel.list-width) > 560px;
+                    room: self.width;
                     clip: true;
                     x: left ? left-panel.x + left-panel.list-x : right-panel.x + right-panel.list-x;
                     y: left ? left-panel.y + left-panel.list-y : right-panel.y + right-panel.list-y;

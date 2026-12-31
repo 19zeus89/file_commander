@@ -72,7 +72,8 @@ pub fn fold(line: &str, space: usize) -> Vec<String> {
 impl Viewer {
     pub fn new(file: FileView) -> Viewer {
         Viewer {
-            hex: file.binary,
+            // Intel HEX is a text about the bytes of a memory.
+            hex: file.binary || file.memory.is_some(),
             file,
             wrap: true,
             top: 0,
@@ -291,10 +292,11 @@ impl Viewer {
         let mut y = 1;
         let bottom = a.height - 1;
         let needle = self.needle.to_lowercase();
+        let look = self.file.hex_look(1, true);
         let mut line = self.top;
         while y < bottom && line < count {
             let pieces = if self.hex {
-                vec![self.file.hex_row(line)]
+                vec![self.file.hex_row(line, &look)]
             } else if self.wrap {
                 fold(&self.file.line(line), self.columns)
             } else {

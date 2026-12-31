@@ -2,6 +2,7 @@
 //! Only the lines on the screen are read, so the size of the file does not matter.
 
 use crate::page::{covered, found, kind, tone, Bar, Content, Face, Fonts, Marks, Pos, Scene};
+use commander_core::hex::{Look, Part, Row, ROW};
 use commander_core::highlight::{self, Highlight};
 use commander_core::json::{Json, Tone};
 use commander_core::lines::{marks, Lines};
@@ -41,8 +42,29 @@ pub struct Shaped {
     tones: Vec<(usize, i32)>,
 }
 
+/// A byte in hex and the part of the row where it was pointed at. All the parts
+/// of a byte are before the next one.
+fn spot(line: usize, byte: usize, part: Part) -> Pos {
+    Pos::new(line, byte * PARTS + part as usize)
+}
+
+const PARTS: usize = 4;
+
+fn part_of(at: usize) -> Part {
+    match at % PARTS {
+        1 => Part::Digits,
+        2 => Part::Signs,
+        _ => Part::Address,
+    }
+}
+
+/// The bytes of a selection, counted from the first row.
+fn bytes((a, b): (Pos, Pos)) -> Range<usize> {
+    a.line * ROW + a.at / PARTS..b.line * ROW + b.at / PARTS
+}
+
 /// Characters that every monospaced font has, all of the same width.
-fn is_plain(c: char) -> bool {
+pub fn is_plain(c: char) -> bool {
     matches!(c,
         ' '..='~' | '\u{a0}'..='\u{ac}' | '\u{ae}'..='\u{24f}' | 'Ά'..='ώ' | 'Ѐ'..='ҁ' | 'Ґ' | 'ґ'
         | '–' | '—' | '‘' | '’' | '“' | '”' | '„' | '•' | '…'
@@ -176,6 +198,9 @@ pub enum Source {
 pub struct Grid {
     pub source: Source,
     hex: bool,
+    /// Bytes in a group, and whether the highest of them comes first.
+    order: (usize, bool),
+    look: Look,
     wrap: bool,
     face: Face,
     cell: f32,
@@ -197,9 +222,12 @@ pub struct Grid {
 
 impl Grid {
     pub fn new(source: Source, hex: bool, wrap: bool) -> Grid {
+        let look = look(&source, (1, false));
         Grid {
             source,
             hex,
+            order: (1, false),
+            look,
             wrap,
             face: Face { size: 13.0, bold: false, italic: false, mono: true },
             cell: 7.0,
@@ -238,6 +266,25 @@ impl Grid {
             self.hex = on;
             self.place = ((part * self.count() as f64) as usize, 0, 0.0);
             self.forget();
+        }
+    }
+
+    /// How the bytes stand in hex.
+    pub fn set_order(&mut self, group: usize, big: bool) {
+        self.order = (group, big);
+        self.look = look(&self.source, self.order);
+        if self.hex {
+            self.forget();
+        }
+    }
+
+    /// The address of the first selected byte in hex and the number of them.
+    pub fn chosen(&self, selection: (Pos, Pos)) -> Option<(u64, u64)> {
+        match &self.source {
+            Source::File(f) if self.hex && selection.0 != selection.1 => {
+                Some(f.borrow().hex_range(bytes(selection)))
+            }
+            _ => None,
         }
     }
 
@@ -295,6 +342,10 @@ impl Grid {
         let mut s = Shaped::new(self.line(n), self.columns());
         if let Source::Json(json) = &self.source {
             s.tones = json.tones(n, &s.text).into_iter().map(|(at, t)| (at, colour(t))).collect();
+        }
+        if self.hex {
+            // The address is not a part of the contents.
+            s.tones = vec![(0, tone::FAINT), (self.look.digits(), tone::NORMAL)];
         }
         if let Some(code) = self.code.as_ref().filter(|_| !self.hex) {
             if !code.is_known(n) {
@@ -362,6 +413,96 @@ impl Grid {
     }
 }
 
+/// The columns of the rows in hex.
+fn look(source: &Source, (group, big): (usize, bool)) -> Look {
+    match source {
+        Source::File(f) => f.borrow().hex_look(group, big),
+        Source::Json(_) => Look::new(group, big, 0),
+    }
+}
+
+/// The places in a row that follow one another, as columns.
+fn joined(mut taken: Vec<bool>) -> Vec<Range<usize>> {
+    taken.push(false);
+    let mut out = Vec::new();
+    let mut from = None;
+    for (i, on) in taken.into_iter().enumerate() {
+        match (on, from) {
+            (true, None) => from = Some(i),
+            (false, Some(start)) => {
+                out.push(start..i);
+                from = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+impl Grid {
+    /// The columns that some of the bytes of a row take: the digits and the
+    /// characters. The gaps between neighbours belong to them.
+    fn columns_of(&self, row: &Row, has: impl Fn(usize) -> bool) -> Vec<Range<usize>> {
+        let mut taken = vec![false; self.look.sign(ROW)];
+        for i in (0..ROW).filter(|i| row.bytes[*i].is_some() && has(*i)) {
+            let at = self.look.byte(i);
+            (taken[at], taken[at + 1], taken[self.look.sign(i)]) = (true, true, true);
+        }
+        for i in (1..ROW).filter(|i| self.look.group(*i).start == *i) {
+            let start = |i: usize| self.look.group(i).map(|b| self.look.byte(b)).min().unwrap_or(0);
+            let (end, next) = (start(i - 1) + 2 * self.look.group(0).len(), start(i));
+            if taken[end - 1] && taken[next] {
+                taken[end..next].fill(true);
+            }
+        }
+        joined(taken)
+    }
+
+    /// The backgrounds of a row in hex.
+    fn paint_bytes(&self, line: usize, selection: (Pos, Pos), y: f32, scene: &mut Scene) {
+        let Source::File(f) = &self.source else { return };
+        let row = f.borrow().hex_bytes(line);
+        let mut marks: Vec<(Range<usize>, i32)> = Vec::new();
+        // Areas of a memory with nothing between them differ from one another.
+        let area = |i: usize| row.bytes[i].map(|_| row.areas[i]);
+        let first = (0..ROW).find_map(area);
+        let other = |a: usize| a % 2 == 1;
+        if (0..ROW).filter_map(area).all(|a| Some(a) == first) {
+            if first.is_some_and(other) {
+                scene.rect(0.0, y, self.width, self.row, kind::AREA);
+            }
+        } else {
+            if first.is_some_and(other) {
+                // The address goes with the first area.
+                let edge = self.origin() - self.left + (self.look.digits() + 2) as f32 * self.cell;
+                scene.rect(0.0, y, edge.max(0.0), self.row, kind::AREA);
+            }
+            let columns = self.columns_of(&row, |i| area(i).is_some_and(other));
+            marks.extend(columns.into_iter().map(|c| (c, kind::AREA)));
+        }
+        let (all, here) = (bytes(selection), line * ROW..(line + 1) * ROW);
+        if selection.0 != selection.1 && all.start < here.end && all.end > here.start {
+            if part_of(selection.0.at) == Part::Address {
+                let last = (0..ROW).rfind(|i| row.bytes[*i].is_some()).unwrap_or(0);
+                marks.push((0..self.look.sign(last) + 1, kind::SELECTION));
+            } else {
+                let columns = self.columns_of(&row, |i| all.contains(&(here.start + i)));
+                marks.extend(columns.into_iter().map(|c| (c, kind::SELECTION)));
+            }
+        }
+        for (columns, kind) in marks {
+            let x = self.origin() - self.left + columns.start as f32 * self.cell;
+            scene.rect(x, y, columns.len() as f32 * self.cell, self.row, kind);
+        }
+    }
+
+    /// The row at a height, the nearest one if there is none.
+    fn row_at(&self, y: f32) -> usize {
+        let rows = ((y - PAD_Y + self.place.2) / self.row).floor().max(0.0) as usize;
+        (self.place.0 + rows).min(self.count().saturating_sub(1))
+    }
+}
+
 impl Content for Grid {
     fn resize(&mut self, width: f32, height: f32, size: f32, fonts: &dyn Fonts) {
         self.face.size = size;
@@ -386,6 +527,8 @@ impl Content for Grid {
         }
         // Hex is not what is searched.
         let needle = needle.filter(|_| !self.hex);
+        let part = needle.and_then(|n| n.within);
+        let part = part.map(|(a, b)| (Pos::new(a.0, a.1), Pos::new(b.0, b.1)));
         let mut places = (usize::MAX, Vec::new());
         self.pale.set(false);
         self.visible(|line, s, row, y| {
@@ -393,6 +536,13 @@ impl Content for Grid {
                 self.pale.set(true);
             }
             self.widest.set(self.widest.get().max(s.width()));
+            if self.hex {
+                self.paint_bytes(line, selection, y, scene);
+                s.pieces(row, visible.clone(), |column, tone, text| {
+                    scene.text(text, x + column as f32 * self.cell, y, self.face, tone);
+                });
+                return true;
+            }
             let (start, end) = s.range(row);
             let first = row == 0 && (line == 0 || !self.is_continued(line - 1));
             if self.gutter > 0.0 && first {
@@ -402,6 +552,13 @@ impl Content for Grid {
                 let tone = if here { tone::NORMAL } else { tone::FAINT };
                 let width = digits(n) as f32 * self.cell;
                 scene.number(n, self.gutter - width, y, self.face, tone);
+            }
+            if let Some((a, b, more)) = part.and_then(|p| covered(p, line, start, end)) {
+                let from = x + s.column_of(row, a) as f32 * self.cell;
+                let to = if more { self.width } else { x + s.column_of(row, b) as f32 * self.cell };
+                if to > from {
+                    scene.rect(from, y, to - from, self.row, kind::PART);
+                }
             }
             if let Some(needle) = needle {
                 if places.0 != line {
@@ -429,9 +586,93 @@ impl Content for Grid {
         });
     }
 
+    fn is_bytes(&self) -> bool {
+        self.hex
+    }
+
+    fn reach(&self, from: Pos, x: f32, y: f32, fonts: &dyn Fonts) -> Pos {
+        let part = part_of(from.at);
+        if !self.hex || part == Part::Address {
+            return self.hit(x, y, fonts);
+        }
+        // The bytes stay the same ones over the other half of the row.
+        let column = (x - self.origin() + self.left) / self.cell;
+        let byte = match part {
+            Part::Signs => (column - self.look.sign(0) as f32).max(0.0) as usize,
+            _ => self.look.nearest(column),
+        };
+        spot(self.row_at(y), byte.min(ROW - 1), part)
+    }
+
+    fn last(&self) -> Pos {
+        let line = self.count().saturating_sub(1);
+        if self.hex { spot(line, ROW, Part::Address) } else { Pos::new(line, self.line(line).len()) }
+    }
+
+    /// In hex these are the bytes that belong to a pressed place.
+    fn word(&self, line: &str, at: usize) -> (usize, usize) {
+        if !self.hex {
+            return crate::page::word(line, at);
+        }
+        let (byte, part) = (at / PARTS, part_of(at));
+        let bytes = match part {
+            Part::Address => 0..ROW,
+            Part::Digits => self.look.group(byte.min(ROW - 1)),
+            Part::Signs => byte..byte + 1,
+        };
+        (bytes.start * PARTS + part as usize, bytes.end * PARTS + part as usize)
+    }
+
+    /// The same half of the rows that was selected: groups of digits, characters
+    /// or everything together with the addresses.
+    fn copied(&self, selection: (Pos, Pos), limit: usize) -> Option<String> {
+        let Source::File(f) = &self.source else { return None };
+        if !self.hex {
+            return None;
+        }
+        let (all, part) = (bytes(selection), part_of(selection.0.at));
+        let mut out = String::new();
+        if all.is_empty() {
+            return Some(out);
+        }
+        for n in all.start / ROW..=((all.end - 1) / ROW).min(self.count().saturating_sub(1)) {
+            let text = f.borrow().hex_row(n, &self.look);
+            if !out.is_empty() && part != Part::Signs {
+                out.push('\n');
+            }
+            if part == Part::Address {
+                out += &text;
+            } else {
+                let row = f.borrow().hex_bytes(n);
+                let mut chosen: Vec<usize> =
+                    (0..ROW).filter(|i| row.bytes[*i].is_some() && all.contains(&(n * ROW + i))).collect();
+                let column = |i: usize| if part == Part::Signs { self.look.sign(i) } else { self.look.byte(i) };
+                chosen.sort_by_key(|i| column(*i));
+                let mut before = None;
+                for i in chosen {
+                    let group = Some(self.look.group(i));
+                    if part == Part::Digits && before.is_some() && before != group {
+                        out.push(' ');
+                    }
+                    before = group;
+                    let wide = if part == Part::Signs { 1 } else { 2 };
+                    out.extend(text.chars().skip(column(i)).take(wide));
+                }
+            }
+            if out.len() > limit {
+                break;
+            }
+        }
+        Some(out)
+    }
+
     fn hit(&self, x: f32, y: f32, _: &dyn Fonts) -> Pos {
         let mut hit = None;
         let column = (x - self.origin() + self.left) / self.cell;
+        if self.hex {
+            let (byte, part) = self.look.at(column);
+            return spot(self.row_at(y), byte, part);
+        }
         self.visible(|line, s, row, top| {
             // Below the end of the text.
             let below = y >= top + self.row;
@@ -563,7 +804,7 @@ impl Lines for Grid {
             return s.text.clone();
         }
         match &self.source {
-            Source::File(f) if self.hex => f.borrow().hex_row(n),
+            Source::File(f) if self.hex => f.borrow().hex_row(n, &self.look),
             Source::File(f) => f.borrow().line(n),
             Source::Json(j) => j.line(n),
         }
@@ -745,6 +986,81 @@ mod tests {
         // More digits need more room.
         let (_t, g) = grid(&"\n".repeat(12_345), true);
         assert_eq!(g.gutter, NUMBER_X + 25.0);
+    }
+
+    #[test]
+    fn bytes_and_their_characters() {
+        // Two rows: the letters from A to P and "end".
+        let (_t, mut g) = grid("ABCDEFGHIJKLMNOPend", true);
+        g.set_hex(true);
+        g.resize(2000.0, 200.0, 10.0, &Fake);
+        let at = |g: &Grid, column: f32, row: f32| g.hit(PAD_X + column * 5.0, PAD_Y + row * 14.0 + 7.0, &Fake);
+        let press = |g: &Grid, p: Pos| {
+            let (a, b) = g.word("", p.at);
+            (Pos::new(p.line, a), Pos::new(p.line, b))
+        };
+        let boxes = |g: &Grid, selection| {
+            let mut scene = Scene::default();
+            g.paint(Marks { selection, needle: None }, &Fake, &mut scene);
+            let all = scene.boxes.iter();
+            all.map(|b| (((b.x - PAD_X) / 5.0) as usize, ((b.y - PAD_Y) / 14.0) as usize, (b.width / 5.0) as usize))
+                .collect::<Vec<_>>()
+        };
+        // The digits of C, then its letter.
+        let c = press(&g, at(&g, 16.5, 0.0));
+        assert_eq!(boxes(&g, c), [(16, 0, 2), (62, 0, 1)]);
+        assert_eq!((text(&g, c, 100), g.chosen(c)), ("43".into(), Some((2, 1))));
+        let c = press(&g, at(&g, 62.2, 0.0));
+        assert_eq!(boxes(&g, c), [(16, 0, 2), (62, 0, 1)]);
+        assert_eq!(text(&g, c, 100), "C");
+        // From O to the second row, over the gaps.
+        let o = press(&g, at(&g, 53.0, 0.0));
+        let to = g.reach(o.0, PAD_X + 14.0 * 5.0, PAD_Y + 20.0, &Fake);
+        let several = (o.0, press(&g, to).1);
+        assert_eq!(boxes(&g, several), [(53, 0, 5), (74, 0, 2), (10, 1, 5), (60, 1, 2)]);
+        assert_eq!((text(&g, several, 100), g.chosen(several)), ("4F 50\n65 6E".into(), Some((14, 4))));
+        // The letters are not left when the mouse goes to the digits.
+        let from = press(&g, at(&g, 61.2, 0.0)).0;
+        assert_eq!(part_of(g.reach(from, PAD_X, PAD_Y, &Fake).at), Part::Signs);
+        // The address selects the row.
+        let row = press(&g, at(&g, 3.0, 1.0));
+        assert_eq!(text(&g, row, 100), g.line(1));
+        assert_eq!(text(&g, (Pos::default(), g.last()), 1000), format!("{}\n{}", g.line(0), g.line(1)));
+
+        // Groups of four with the lowest byte first.
+        g.set_order(4, false);
+        let group = press(&g, at(&g, 21.0, 0.0));
+        assert_eq!(boxes(&g, group), [(19, 0, 8), (52, 0, 4)]);
+        assert_eq!((text(&g, group, 100), g.chosen(group)), ("48474645".into(), Some((4, 4))));
+        // One letter of the group, the last group is not full.
+        let one = press(&g, at(&g, 53.0, 0.0));
+        assert_eq!(boxes(&g, one), [(23, 0, 2), (53, 0, 1)]);
+        let last = press(&g, at(&g, 14.0, 1.0));
+        assert_eq!((text(&g, last, 100), g.chosen(last)), ("646E65".into(), Some((16, 3))));
+        // Nothing is selected before a press.
+        assert_eq!((boxes(&g, NONE.selection), g.chosen(NONE.selection)), (vec![], None));
+    }
+
+    #[test]
+    fn areas_of_a_memory() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("f.hex");
+        // 4 bytes at 0, 2 at 8, 1 at 0x20 and 1 at 0x40.
+        std::fs::write(&p, ":0400000001020304F2\n:020008000506EB\n:0100200007D8\n:0100400008B7\n:00000001FF\n").unwrap();
+        let file = FileView::open(&p).unwrap();
+        assert_eq!(file.memory.as_ref().map(|m| (m.areas().len(), m.error)), Some((4, None)));
+        let mut g = Grid::new(Source::File(Rc::new(RefCell::new(file))), true, true);
+        g.resize(1000.0, 200.0, 10.0, &Fake);
+        let mut scene = Scene::default();
+        g.paint(NONE, &Fake, &mut scene);
+        let found: Vec<_> = scene.boxes.iter().map(|b| (b.kind, b.x, b.y, b.width)).collect();
+        let (a, x) = (kind::AREA, |column: usize| PAD_X + column as f32 * 5.0);
+        assert_eq!(found, [(a, x(35), 6.0, 25.0), (a, x(68), 6.0, 10.0), (a, 0.0, 34.0, 1000.0)]);
+        let addresses: Vec<_> = scene.runs.iter().filter(|r| r.tone == tone::FAINT).map(|r| r.text.trim().to_string()).collect();
+        assert_eq!(addresses, ["00000000", "00000020", "00000040"]);
+        assert_eq!(g.chosen((Pos::default(), g.last())), Some((0, 8)));
+        let second = (spot(1, 0, Part::Digits), spot(1, 1, Part::Digits));
+        assert_eq!(g.chosen(second), Some((0x20, 1)));
     }
 
     #[test]

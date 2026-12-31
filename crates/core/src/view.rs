@@ -1,6 +1,7 @@
 //! Reading files for the built-in viewer and editor.
 
 use crate::detect::{self, Found};
+use crate::hex::{self, Look, Memory};
 use crate::lines::{Lines, Needle, MAX_LINE};
 use crate::tr;
 use encoding_rs::Encoding;
@@ -115,6 +116,9 @@ struct Block {
     rows: Vec<Row>,
 }
 
+/// Larger Intel HEX files are only texts.
+const HEX_LIMIT: u64 = 128 << 20;
+
 /// Random access to the lines and hex rows of a file of any size. The first
 /// lines are ready at once, the rest is counted in the background.
 pub struct FileView {
@@ -123,6 +127,8 @@ pub struct FileView {
     pub found: Option<Found>,
     pub size: u64,
     pub binary: bool,
+    /// The bytes that an Intel HEX file is about.
+    pub memory: Option<Arc<Memory>>,
     encoding: &'static Encoding,
     file: Mutex<File>,
     index: Arc<Mutex<Index>>,
@@ -147,12 +153,16 @@ impl FileView {
             found: detect::of_file(path, &mut file, &head),
             size,
             binary: is_unreadable(&head),
+            memory: None,
             encoding: guess_encoding(&head, head.len() as u64 == size),
             file: Mutex::new(file),
             index: Arc::default(),
             blocks: Mutex::default(),
             cancel: Arc::default(),
         };
+        if size <= HEX_LIMIT && hex::is_intel(&head) {
+            v.memory = Memory::parse(&v.read(0, size as usize)).map(Arc::new);
+        }
         v.build_index();
         Ok(v)
     }
@@ -164,6 +174,7 @@ impl FileView {
             found: self.found.clone(),
             size: self.size,
             binary: self.binary,
+            memory: self.memory.clone(),
             encoding: self.encoding,
             file: Mutex::new(File::open(&self.path)?),
             index: self.index.clone(),
@@ -305,35 +316,58 @@ impl FileView {
     }
 
     pub fn hex_count(&self) -> usize {
-        self.size.div_ceil(16) as usize
+        match &self.memory {
+            Some(m) => m.rows(),
+            None => self.size.div_ceil(hex::ROW as u64) as usize,
+        }
     }
 
-    pub fn hex_row(&self, n: usize) -> String {
-        let at = n as u64 * 16;
-        let bytes = self.read(at, 16);
-        let mut s = format!("{at:08X}  ");
-        for i in 0..16 {
-            match bytes.get(i) {
-                Some(b) => s += &format!("{b:02X} "),
-                None => s += "   ",
-            }
-            if i == 7 {
-                s.push(' ');
+    /// The bytes of a row: of the file itself or of the memory it is about.
+    pub fn hex_bytes(&self, n: usize) -> hex::Row {
+        if let Some(m) = &self.memory {
+            return m.row(n);
+        }
+        let address = (n * hex::ROW) as u64;
+        let data = self.read(address, hex::ROW);
+        let bytes = std::array::from_fn(|i| data.get(i).copied());
+        hex::Row { address, bytes, areas: [0; hex::ROW] }
+    }
+
+    /// The address of the first byte in a part of the rows and the number of the
+    /// bytes in it.
+    pub fn hex_range(&self, part: Range<usize>) -> (u64, u64) {
+        match &self.memory {
+            Some(m) => m.range(part),
+            None => {
+                let from = (part.start as u64).min(self.size);
+                (from, (part.end as u64).min(self.size).saturating_sub(from))
             }
         }
-        s.push(' ');
+    }
+
+    /// The columns of the rows with groups of so many bytes.
+    pub fn hex_look(&self, group: usize, big: bool) -> Look {
+        let last = self.hex_count().saturating_sub(1);
+        let last = self.memory.as_ref().map_or((last * hex::ROW) as u64, |m| m.row(last).address);
+        Look::new(group, big, last)
+    }
+
+    pub fn hex_row(&self, n: usize, look: &Look) -> String {
         // Multi-byte encodings cannot be shown byte by byte.
         let single = self.encoding.is_single_byte();
         let enc = if single { self.encoding } else { encoding_rs::WINDOWS_1252 };
-        for b in &bytes {
-            let one = [*b];
-            let c = enc.decode_without_bom_handling(&one).0.chars().next().unwrap_or('.');
-            let plain = if single { !c.is_control() } else { (0x20..0x7f).contains(b) };
-            s.push(if plain { c } else { '.' });
-        }
-        s
+        self.hex_bytes(n).text(look, |b| {
+            let c = enc.decode_without_bom_handling(&[b]).0.chars().next().unwrap_or('.');
+            let plain = if single { !c.is_control() && !is_joined(c) } else { (0x20..0x7f).contains(&b) };
+            if plain { c } else { '.' }
+        })
     }
+}
 
+/// Marks that some alphabets put above or below the letter before.
+fn is_joined(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{591}'..='\u{5c7}' | '\u{610}'..='\u{61a}' | '\u{64b}'..='\u{65f}'
+        | '\u{e31}' | '\u{e34}'..='\u{e3a}' | '\u{e47}'..='\u{e4e}' | '\u{200b}'..='\u{200f}')
 }
 
 impl Lines for FileView {
@@ -367,8 +401,7 @@ impl Lines for FileView {
 
     /// Many lines are read and decoded at once, which is much faster.
     fn may_have(&self, lines: Range<usize>, needle: &Needle) -> bool {
-        // Signs that stand for others are seen only in ready lines.
-        if needle.text.contains(['·', '\u{fffd}']) {
+        if !needle.is_plain() {
             return true;
         }
         let (from, to) = {
@@ -377,7 +410,7 @@ impl Lines for FileView {
             (from.at, i.marks.get(lines.end.div_ceil(STEP)).map_or(i.seen, |m| m.at))
         };
         // A place may end in the next part of a broken line.
-        let to = (to + 4 * needle.text.len() as u64).min(self.size);
+        let to = (to + needle.reach() as u64).min(self.size);
         let bytes = self.read(from, (to - from) as usize);
         needle.is_in(&self.encoding.decode_without_bom_handling(&bytes).0)
     }
@@ -725,8 +758,9 @@ mod tests {
         let all: Vec<String> = (0..v.line_count()).map(|i| v.line(i)).collect();
         assert_eq!(all, ["one", "два", "", "end"]);
         assert_eq!(v.encoding(), "UTF-8");
-        assert!(v.hex_row(0).starts_with("00000000  6F 6E 65 0D 0A "));
-        assert!(v.hex_row(0).contains(" one.."));
+        let row = v.hex_row(0, &v.hex_look(1, true));
+        assert!(row.starts_with("00000000  6F 6E 65 0D 0A "));
+        assert!(row.contains(" one.."));
         assert!(!v.is_continued(0) && !v.is_continued(3));
         assert_eq!((v.line(4), v.is_continued(4)), (String::new(), false));
         for (data, count) in [("", 1), ("a", 1), ("a\n", 2), ("\n\n", 3)] {

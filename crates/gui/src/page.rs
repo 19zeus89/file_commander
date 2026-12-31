@@ -99,6 +99,10 @@ pub mod kind {
     pub const FOUND: i32 = 9;
     pub const SELECTED_ON_PAPER: i32 = 10;
     pub const FOUND_ON_PAPER: i32 = 11;
+    /// Every other area of a memory.
+    pub const AREA: i32 = 12;
+    /// The part of the text that is looked through.
+    pub const PART: i32 = 13;
 }
 
 fn run(text: &str, x: f32, y: f32, face: Face, tone: i32) -> PageRun {
@@ -157,6 +161,19 @@ pub trait Content: Lines {
     fn show(&mut self, place: Pos, fonts: &dyn Fonts);
     /// The first visible place.
     fn top(&self) -> Pos;
+    /// Whether a press selects a whole piece at once: bytes are no letters.
+    fn is_bytes(&self) -> bool {
+        false
+    }
+    /// The place that a selection reaches when the mouse is moved to a point.
+    fn reach(&self, _from: Pos, x: f32, y: f32, fonts: &dyn Fonts) -> Pos {
+        self.hit(x, y, fonts)
+    }
+    /// The end of everything.
+    fn last(&self) -> Pos {
+        let line = self.count().saturating_sub(1);
+        Pos::new(line, self.line(line).len())
+    }
     /// The part of a line that a double click selects.
     fn word(&self, line: &str, at: usize) -> (usize, usize) {
         word(line, at)

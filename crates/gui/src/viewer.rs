@@ -3,30 +3,35 @@
 use crate::app::{background, later, App, Child};
 use crate::article::Article;
 use crate::commands::key_name;
-use crate::grid::{Grid, Source};
+use crate::grid::{is_plain, Grid, Source};
 use crate::office::{document, has_tabs, office, Office};
-use crate::page::{self, Content, Face, Fonts, Marks, Pos, Scene, Sheets};
+use crate::page::{self, kind, Content, Face, Fonts, Marks, Pos, Scene, Sheets};
 use crate::pages::{self, Fit, Pages};
 use crate::solid::{Grip, Solid};
 use crate::table::Table;
 use crate::tabs::Tabs;
+use commander_core::config::Settings;
+use commander_core::hex::Memory;
 use commander_core::highlight::Highlight;
 use commander_core::json::{self, is_json, Json};
-use commander_core::lines::{search, Hit, Lines, Needle};
+use commander_core::lines::{places, search, Hit, Lines, Needle, Place, Rules};
 use commander_core::markdown::{is_markdown, Doc, Target};
+use commander_core::replace::Change;
 use commander_core::view::{changed, FileView, TextDoc, ENCODINGS};
 use commander_core::{clip, compare, format, fs, fsutil, ops, programs, tr};
 use commander_pdf::{is_pdf, Document, Trouble};
-use commander_ui::{EditorWindow, MainWindow, PageBox, PagePicture, PageRun, View, ViewerWindow};
+use commander_ui::{EditorWindow, FindRules, MainWindow, PageBox, PagePicture, PageRun, View, ViewerWindow};
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Pictures larger than this are not decoded for the quick view.
@@ -283,6 +288,66 @@ enum Preview {
 /// pressed and where the pointer is now.
 type Held = (Grip, (f32, f32), (f32, f32));
 
+/// More places are not counted.
+const COUNT_LIMIT: usize = 100_000;
+
+/// The places of a text, counted in the background.
+#[derive(Default)]
+struct Counted {
+    places: Mutex<Vec<Place>>,
+    done: AtomicBool,
+    stop: AtomicBool,
+}
+
+impl Counted {
+    fn run(&self, lines: &dyn Lines, needle: &Needle) {
+        places(lines, needle, &self.stop, |found| {
+            let mut places = self.places.lock().unwrap();
+            places.extend(found.iter().map(|h| h.from));
+            places.len() < COUNT_LIMIT
+        });
+        self.done.store(true, Ordering::Relaxed);
+    }
+
+    /// "2 of 7" if one of the places is chosen.
+    fn describe(&self, chosen: Option<Place>) -> String {
+        let done = self.done.load(Ordering::Relaxed);
+        let places = self.places.lock().unwrap();
+        let more = match done {
+            true if places.len() >= COUNT_LIMIT => "+",
+            true => "",
+            false => "…",
+        };
+        tally(chosen.and_then(|p| places.binary_search(&p).ok()), places.len(), more, done)
+    }
+}
+
+/// The text beside the search field.
+fn tally(current: Option<usize>, count: usize, more: &str, done: bool) -> String {
+    let all = format!("{}{more}", format::grouped(count.min(COUNT_LIMIT) as u64));
+    match current {
+        _ if count == 0 && done => tr("Not found"),
+        _ if count == 0 => more.into(),
+        Some(i) => format!("{} {} {all}", format::grouped(i as u64 + 1), tr("of")),
+        None => format!("{}: {all}", tr("Found")),
+    }
+}
+
+fn rules(r: FindRules) -> Rules {
+    Rules { case: r.match_case, words: r.whole_words, regex: r.regex }
+}
+
+/// What is searched for when the search is opened while `chosen` is selected, if
+/// it is something else than now.
+fn wanted(needle: &str, rules: FindRules, chosen: &str) -> Option<String> {
+    let odd = chosen.trim().is_empty() || chosen.contains(['\n', '\r']) || chosen.len() > 200;
+    if odd || rules.regex {
+        return None;
+    }
+    let found = Needle::with(needle, self::rules(rules)).and_then(|n| n.all(chosen).next());
+    (found != Some(0..chosen.len())).then(|| chosen.to_string())
+}
+
 pub struct Viewer {
     host: Host,
     path: PathBuf,
@@ -303,9 +368,17 @@ pub struct Viewer {
     sheets: Sheets,
     details: Sheets,
     needle: RefCell<Option<Arc<Needle>>>,
-    /// The text of the last search.
-    sought: RefCell<String>,
+    /// What was looked for the last time.
+    sought: RefCell<Option<Arc<Needle>>>,
     searching: RefCell<Arc<AtomicBool>>,
+    /// The part of the text that the search does not leave.
+    part: Cell<Option<(Pos, Pos)>>,
+    /// The places that have been found, for "2 of 7".
+    counted: RefCell<Arc<Counted>>,
+    counting: Timer,
+    typing: Timer,
+    /// The way of the wheel that has not changed the size of the text yet.
+    turned: Cell<f32>,
     font_size: Cell<f32>,
     /// Shown instead of the usual status until something is selected.
     message: RefCell<String>,
@@ -324,6 +397,9 @@ pub struct Viewer {
 impl Child for Viewer {
     fn close(&self) {
         self.searching.borrow().store(true, Ordering::Relaxed);
+        self.counted.borrow().stop.store(true, Ordering::Relaxed);
+        self.counting.stop();
+        self.typing.stop();
         self.timer.stop();
         self.drag.stop();
         self.colours.stop();
@@ -342,7 +418,7 @@ impl Child for Viewer {
         if let Host::Window(w) = &self.host {
             crate::dress!(app, *w);
         }
-        self.font_size.set(app.cfg.borrow().settings.font_size);
+        self.font_size.set(text_size(&app.cfg.borrow().settings));
         self.fonts.forget();
         self.resize();
     }
@@ -368,6 +444,8 @@ impl Viewer {
     pub fn open_pane(app: &Rc<App>, file: FileView, name: &str) -> Rc<Viewer> {
         let v = Viewer::new(app, file, Host::Pane(app.win.clone_strong()), name);
         v.resize();
+        // The search panel stays open while files are walked through.
+        v.count();
         v
     }
 
@@ -400,6 +478,8 @@ impl Viewer {
         let heavy = matches!(preview, PAGES | TABLE | MODEL);
         let mode = match (&picture, file.binary && !heavy) {
             (Some(_), _) => 2,
+            // Intel HEX is a text about the bytes of a memory.
+            _ if file.memory.is_some() => 1,
             (None, true) => 1,
             _ => 0,
         };
@@ -421,6 +501,11 @@ impl Viewer {
         ui.set_zoom(0.0);
         ui.set_over_link(false);
         ui.set_mode(mode);
+        ui.set_hex_group(settings.hex_group as i32);
+        ui.set_hex_big(settings.hex_big_endian);
+        ui.set_limited(false);
+        ui.set_tally(SharedString::new());
+        ui.set_failed(false);
         let wrap = ui.get_wrap();
         let file = Rc::new(RefCell::new(file));
         let fonts = WindowFonts {
@@ -428,10 +513,12 @@ impl Viewer {
             widths: Default::default(),
             heights: Default::default(),
         };
+        let mut grid = Grid::new(Source::File(file.clone()), mode == 1, wrap);
+        grid.set_order(settings.hex_group, settings.hex_big_endian);
         let v = Rc::new(Viewer {
             path,
             typed,
-            grid: RefCell::new(Grid::new(Source::File(file.clone()), mode == 1, wrap)),
+            grid: RefCell::new(grid),
             file,
             preview: Default::default(),
             fonts,
@@ -453,7 +540,12 @@ impl Viewer {
             needle: Default::default(),
             sought: Default::default(),
             searching: Default::default(),
-            font_size: Cell::new(settings.font_size),
+            part: Cell::new(None),
+            counted: Default::default(),
+            counting: Timer::default(),
+            typing: Timer::default(),
+            turned: Cell::new(0.0),
+            font_size: Cell::new(text_size(&settings)),
             message: Default::default(),
             to_end: Cell::new(false),
             pan: Cell::new(None),
@@ -675,14 +767,121 @@ impl Viewer {
         Some(Preview::Markdown(article))
     }
 
-    /// What is being looked for: the text in the search bar.
+    /// What is being looked for: the text in the search panel.
     fn needle(&self) -> Option<Arc<Needle>> {
-        let text = self.ui().get_needle();
+        let (text, rules) = (self.ui().get_needle(), rules(self.ui().get_rules()));
+        let within = self.part.get().map(|(a, b)| ((a.line, a.at), (b.line, b.at)));
         let mut known = self.needle.borrow_mut();
-        if known.as_ref().is_none_or(|n| n.text != text.as_str()) {
-            *known = Needle::new(&text).map(Arc::new);
+        let same = |n: &Arc<Needle>| n.text == text.as_str() && n.rules == rules && n.within == within;
+        if !known.as_ref().is_some_and(same) {
+            let mut new = Needle::with(&text, rules);
+            new.iter_mut().for_each(|n| n.within = within);
+            *known = new.map(Arc::new);
         }
         known.clone()
+    }
+
+    /// The text that is searched, for another thread. `None` if it cannot leave
+    /// this one or if there is no text at all.
+    fn lines(&self) -> std::io::Result<Option<Box<dyn Lines + Send>>> {
+        if let Some(json) = self.json() {
+            return Ok(Some(Box::new(json)));
+        }
+        if let Some(text) = self.pages(|p| p.text().clone()) {
+            return Ok(Some(Box::new(text)));
+        }
+        if let Some(rows) = self.table(|t| t.rows().clone()) {
+            return Ok(Some(Box::new(rows)));
+        }
+        if self.is_formatted() {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(self.file.borrow().share()?)))
+    }
+
+    /// Something else is wanted in the search panel, or it was opened or closed.
+    fn sought(self: &Rc<Self>, typed: bool) {
+        if !self.ui().get_finding() {
+            self.limit(false);
+        }
+        self.paint();
+        let v = Rc::downgrade(self);
+        // Not for every letter.
+        self.typing.start(TimerMode::SingleShot, Duration::from_millis(150), move || {
+            let Some(v) = v.upgrade() else { return };
+            v.count();
+            let new = !same(&v.needle(), &v.sought.borrow());
+            // Hex would turn into a text, so there it has to be asked for.
+            if typed && new && v.ui().get_mode() == 0 && v.needle().is_some() {
+                v.find(false);
+            }
+        });
+    }
+
+    /// The search panel is about to be opened: a selected word is what is
+    /// searched for, several lines are where it is searched.
+    fn opening(self: &Rc<Self>) {
+        let (a, b) = self.selected();
+        if self.ui().get_mode() != 0 || a == b {
+            return;
+        }
+        if a.line != b.line {
+            self.limit(true);
+        } else {
+            let text = self.with(|c| page::text(c, (a, b), COPY_LIMIT));
+            let Some(new) = wanted(&self.ui().get_needle(), self.ui().get_rules(), &text) else { return };
+            self.ui().set_needle(new.into());
+        }
+        if self.ui().get_finding() {
+            self.sought(false);
+        }
+    }
+
+    /// Only what is selected now is looked through, or everything.
+    fn limit(&self, on: bool) {
+        let (a, b) = self.selected();
+        self.part.set((on && a != b).then_some((a, b)));
+        self.ui().set_limited(self.part.get().is_some());
+    }
+
+    /// Counts the places in the background.
+    fn count(self: &Rc<Self>) {
+        let new = Arc::new(Counted::default());
+        self.counted.replace(new.clone()).stop.store(true, Ordering::Relaxed);
+        self.counting.stop();
+        let needle = self.needle().filter(|_| self.ui().get_finding() && self.solid(|_| ()).is_none());
+        let Some(needle) = needle else { return self.tell_count() };
+        match (self.lines(), &*self.preview.borrow()) {
+            (Ok(Some(lines)), _) => {
+                std::thread::spawn(move || new.run(&*lines, &needle));
+            }
+            (Ok(None), Some(Preview::Markdown(article))) => new.run(article, &needle),
+            _ => new.done.store(true, Ordering::Relaxed),
+        }
+        let v = Rc::downgrade(self);
+        self.counting.start(TimerMode::Repeated, Duration::from_millis(40), move || {
+            let Some(v) = v.upgrade() else { return };
+            if v.counted.borrow().done.load(Ordering::Relaxed) {
+                v.counting.stop();
+            }
+            v.tell_count();
+        });
+    }
+
+    fn tell_count(&self) {
+        let ui = self.ui();
+        let (text, failed) = match self.needle() {
+            _ if ui.get_needle().is_empty() => (String::new(), false),
+            None => (tr("Mistake"), true),
+            Some(_) => {
+                let (a, b) = self.selected();
+                let counted = self.counted.borrow();
+                let none = counted.done.load(Ordering::Relaxed) && counted.places.lock().unwrap().is_empty();
+                (counted.describe((a != b).then_some((a.line, a.at))), none)
+            }
+        };
+        ui.set_tally(text.into());
+        ui.set_failed(failed);
     }
 
     fn resize(&self) {
@@ -819,8 +1018,13 @@ impl Viewer {
             if !f.is_indexed() {
                 lines += &format!("… ({} %)", (f.progress() * 100.0) as u32);
             }
-            parts.push(lines);
-            parts.push(f.encoding().to_string());
+            match &f.memory {
+                Some(m) if self.ui().get_mode() == 1 => parts.extend(about(m)),
+                _ => {
+                    parts.push(lines);
+                    parts.push(f.encoding().to_string());
+                }
+            }
         }
         drop(f);
         if let Some(line) = json.as_ref().and_then(|j| j.error) {
@@ -828,8 +1032,15 @@ impl Viewer {
         }
         let (a, b) = self.selected();
         self.ui().set_has_selection(a != b);
+        // Lines are what a part is made of.
+        let lines = self.ui().get_mode() == 0 && (!self.is_formatted() || json.is_some());
+        self.ui().set_can_limit(lines && a != b);
+        let bytes = self.grid.borrow().chosen((a, b)).filter(|_| self.ui().get_mode() == 1);
         if let Some(address) = self.table(|t| t.address((a, b))).filter(|a| !a.is_empty()) {
             parts.push(format!("{}: {address}", tr("Selected")));
+        } else if let Some((address, count)) = bytes {
+            parts.push(format!("{}: {address:08X}", tr("Address")));
+            parts.push(format!("{}: {}", tr("Selected"), format::grouped(count)));
         } else if a != b && self.ui().get_mode() != 2 {
             // A long selection is not read only to be counted.
             let (what, count) = if b.line - a.line < 300 {
@@ -867,10 +1078,25 @@ impl Viewer {
     /// Something else is on the screen now.
     fn changed(&self) {
         self.select(Pos::default(), Pos::default());
+        self.limit(false);
         self.message.borrow_mut().clear();
         self.ui().set_over_link(false);
         self.resize();
         self.status();
+        // The places are others now.
+        if self.ui().get_finding() {
+            self.ui().invoke_sought(false);
+        }
+    }
+
+    /// How the bytes stand in hex.
+    fn set_order(&self, app: &App, group: usize, big: bool) {
+        let settings = &mut app.cfg.borrow_mut().settings;
+        (settings.hex_group, settings.hex_big_endian) = (group, big);
+        self.ui().set_hex_group(group as i32);
+        self.ui().set_hex_big(big);
+        self.grid.borrow_mut().set_order(group, big);
+        self.paint();
     }
 
     fn toggle_formatted(&self, app: &App) {
@@ -919,10 +1145,7 @@ impl Viewer {
     }
 
     fn select_all(&self) {
-        let end = self.with(|c| {
-            let last = c.count().saturating_sub(1);
-            Pos::new(last, c.line(last).len())
-        });
+        let end = self.with(|c| c.last());
         self.select(Pos::default(), end);
         self.message.borrow_mut().clear();
         self.paint();
@@ -931,7 +1154,25 @@ impl Viewer {
         }
     }
 
-    fn rescale(&self, kind: i32) {
+    /// Whether there is a text whose size can be changed: not a picture, not
+    /// pages of a document and not a model.
+    fn is_text(&self) -> bool {
+        self.ui().get_mode() != 2 && self.pages(|_| ()).is_none() && self.solid(|_| ()).is_none()
+    }
+
+    /// Changes the size of the text for this and all the next files; 0 gives it
+    /// the size that everything has.
+    fn resize_text(&self, app: &App, by: i32) {
+        let size = change_size(app, by);
+        self.font_size.set(size);
+        self.resize();
+        self.say(format!("{}: {size}", tr("Text size")));
+    }
+
+    fn rescale(&self, app: &App, kind: i32) {
+        if self.is_text() {
+            return self.resize_text(app, kind);
+        }
         self.pages(|p| match kind {
             1 => p.zoom_by(1.25, None),
             -1 => p.zoom_by(0.8, None),
@@ -947,7 +1188,13 @@ impl Viewer {
     }
 
     /// Zooms with the wheel; the place under the pointer stays there.
-    fn zoom_at(&self, delta: f32, x: f32, y: f32) {
+    fn zoom_at(&self, app: &App, delta: f32, x: f32, y: f32) {
+        if self.is_text() {
+            if let Some(by) = turned(&self.turned, delta) {
+                self.resize_text(app, by);
+            }
+            return;
+        }
         let (times, at) = (1.2f64.powf(delta as f64 / 60.0), Some((x, y)));
         self.pages(|p| p.zoom_by(times, at));
         self.solid(|s| s.enlarge(times, at));
@@ -973,6 +1220,13 @@ impl Viewer {
         let is_image = self.ui().get_mode() == 2;
         let is_paged = self.pages(|_| ()).is_some();
         let is_solid = self.solid(|_| ()).is_some();
+        let is_hex = self.ui().get_mode() == 1;
+        let (group, big) = (self.ui().get_hex_group() as usize, self.ui().get_hex_big());
+        // These mean the same with Ctrl.
+        let name = match name.strip_prefix("Ctrl+") {
+            Some(sign @ ("+" | "=" | "-" | "0")) => sign,
+            _ => name,
+        };
         match name {
             // There is no text in a model.
             "Ctrl+F" | "F7" | "/" if is_solid => {}
@@ -992,10 +1246,12 @@ impl Viewer {
                 self.ui().set_zoom(if zoom == 0.0 { 0.8 } else { (zoom * 0.8).max(0.05) });
             }
             "0" if is_image => self.ui().set_zoom(0.0),
-            "+" | "=" if is_paged || is_solid => self.rescale(1),
-            "-" if is_paged || is_solid => self.rescale(-1),
-            "0" if is_paged || is_solid => self.rescale(0),
-            "9" if is_paged => self.rescale(2),
+            "+" | "=" => self.rescale(app, 1),
+            "-" => self.rescale(app, -1),
+            "0" => self.rescale(app, 0),
+            "9" if is_paged => self.rescale(app, 2),
+            "G" if is_hex => self.set_order(app, if group == 8 { 1 } else { group * 2 }, big),
+            "B" if is_hex && group > 1 => self.set_order(app, group, !big),
             "Ctrl+PgDn" | "Ctrl+PgUp" => {
                 let next = |t: &mut Table| (t.current() as i64 + if name == "Ctrl+PgDn" { 1 } else { -1 }) as usize;
                 if let Some(n) = self.table(next) {
@@ -1090,12 +1346,15 @@ impl Viewer {
         match kind {
             // Pressed.
             0 => {
-                let here = hit();
+                let anchor = self.selection.borrow().anchor.0;
+                let here = if shift { self.with(|c| c.reach(anchor, x, y, &self.fonts)) } else { hit() };
+                let bytes = self.with(|c| c.is_bytes());
                 let mut s = self.selection.borrow_mut();
                 let again = s.press.is_some_and(|(t, px, py)| {
                     t.elapsed() < Duration::from_millis(500) && (x - px).abs() + (y - py).abs() < 5.0
                 });
                 s.unit = match s.unit {
+                    _ if bytes => Unit::Word,
                     Unit::Letter if again => Unit::Word,
                     Unit::Word if again => Unit::Line,
                     _ => Unit::Letter,
@@ -1168,7 +1427,8 @@ impl Viewer {
         let (x, y) = self.selection.borrow().at;
         // Outside of the page the first and the last visible line count.
         let y = y.clamp(0.0, self.host.page_height() - 1.0);
-        let head = self.with(|c| c.hit(x, y, &self.fonts));
+        let anchor = self.selection.borrow().anchor.0;
+        let head = self.with(|c| c.reach(anchor, x, y, &self.fonts));
         self.selection.borrow_mut().head = head;
         self.paint();
     }
@@ -1231,14 +1491,21 @@ impl Viewer {
             }
         });
         on!(on_find, |v, app, back| v.find(back));
-        on!(on_sought, |v, app| v.paint());
+        on!(on_opening, |v, app| v.opening());
+        on!(on_sought, |v, app, typed| v.sought(typed));
+        on!(on_limit, |v, app| {
+            v.limit(!v.ui().get_limited());
+            v.sought(false);
+        });
+        on!(on_set_group, |v, app, group| v.set_order(&app, group as usize, v.ui().get_hex_big()));
+        on!(on_set_big, |v, app, big| v.set_order(&app, v.ui().get_hex_group() as usize, big));
         on!(on_copy, |v, app| v.copy());
         on!(on_select_all, |v, app| v.select_all());
         on!(on_edit, |v, app| edit(&app, &v.path));
         on!(on_resized, |v, app, _w, _h| v.resize());
         on!(on_wheel, |v, app, x, y| v.scroll(x, y));
-        on!(on_rescale, |v, app, kind| v.rescale(kind));
-        on!(on_zoom_at, |v, app, delta, x, y| v.zoom_at(delta, x, y));
+        on!(on_rescale, |v, app, kind| v.rescale(&app, kind));
+        on!(on_zoom_at, |v, app, delta, x, y| v.zoom_at(&app, delta, x, y));
         on!(on_slide, |v, app, vertical, at| v.slide(vertical, at));
         on!(on_pointer, |v, app, kind, x, y, shift| v.pointer(&app, kind, x, y, shift));
         if self.host.is_pane() {
@@ -1292,6 +1559,7 @@ impl Viewer {
         let place = |(line, at)| Pos::new(line, at);
         self.to_end.set(false);
         self.select(place(hit.from), place(hit.to));
+        self.tell_count();
         let number = self.with(|c| {
             c.show(place(hit.from), &self.fonts);
             c.number(hit.from.0)
@@ -1320,7 +1588,7 @@ impl Viewer {
         }
         // Next to what is selected, otherwise from the top of the window. The
         // selected place itself may have the new text, too.
-        let new = self.sought.replace(needle.text.clone()) != needle.text;
+        let new = !same(&self.sought.replace(Some(needle.clone())), &Some(needle.clone()));
         let (a, b) = self.selected();
         let from = match a == b {
             true => self.with(|c| c.top()),
@@ -1331,30 +1599,22 @@ impl Viewer {
         // A large file is searched in the background; a new search stops the old.
         let stop = Arc::new(AtomicBool::new(false));
         self.searching.replace(stop.clone()).store(true, Ordering::Relaxed);
-        let json = self.json();
-        let pages = self.pages(|p| p.text().clone());
-        let rows = self.table(|t| t.rows().clone());
-        if self.is_formatted() && json.is_none() && pages.is_none() && rows.is_none() {
-            let hit = match &*self.preview.borrow() {
-                Some(Preview::Markdown(article)) => search(article, &needle, from, back, &stop),
-                _ => None,
-            };
-            return self.found(&needle.text, hit);
-        }
-        let file = match self.file.borrow().share() {
-            Ok(f) => f,
+        let lines = match self.lines() {
+            Ok(Some(lines)) => lines,
+            Ok(None) => {
+                let hit = match &*self.preview.borrow() {
+                    Some(Preview::Markdown(article)) => search(article, &needle, from, back, &stop),
+                    _ => None,
+                };
+                return self.found(&needle.text, hit);
+            }
             Err(e) => return self.say(commander_core::ops::describe(&e)),
         };
         self.say(tr("Searching…"));
         let (send, answer) = std::sync::mpsc::channel();
         let text = needle.text.clone();
         std::thread::spawn(move || {
-            let hit = match (json, pages, rows) {
-                (Some(json), ..) => search(&*json, &needle, from, back, &stop),
-                (_, Some(text), _) => search(&*text, &needle, from, back, &stop),
-                (.., Some(rows)) => search(&rows, &needle, from, back, &stop),
-                _ => search(&file, &needle, from, back, &stop),
-            };
+            let hit = search(&*lines, &needle, from, back, &stop);
             if !stop.load(Ordering::Relaxed) {
                 let _ = send.send(hit);
             }
@@ -1376,9 +1636,104 @@ impl Viewer {
     }
 }
 
+/// The smallest and the largest text of the viewer.
+const SMALLEST: f32 = 7.0;
+const LARGEST: f32 = 40.0;
+
+/// The size of the text in the viewer and in the editor.
+fn text_size(s: &Settings) -> f32 {
+    if s.viewer_font_size > 0.0 { s.viewer_font_size.clamp(SMALLEST, LARGEST) } else { s.font_size }
+}
+
+/// Remembers a larger or a smaller size and returns it.
+fn change_size(app: &App, by: i32) -> f32 {
+    let settings = &mut app.cfg.borrow_mut().settings;
+    settings.viewer_font_size = match by {
+        0 => 0.0,
+        _ => (text_size(settings).round() + by as f32).clamp(SMALLEST, LARGEST),
+    };
+    text_size(settings)
+}
+
+/// Adds up how far the wheel has been turned, because a touchpad sends many
+/// small steps. Returns the direction once it is far enough.
+fn turned(sum: &Cell<f32>, delta: f32) -> Option<i32> {
+    let way = sum.get() + delta;
+    let far = way.abs() >= 30.0;
+    sum.set(if far { 0.0 } else { way });
+    far.then_some(way.signum() as i32)
+}
+
+/// Whether the same is looked for.
+fn same(a: &Option<Arc<Needle>>, b: &Option<Arc<Needle>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.text == b.text && a.rules == b.rules && a.within == b.within,
+        _ => false,
+    }
+}
+
+/// What the status says about an Intel HEX file.
+fn about(m: &Memory) -> Vec<String> {
+    let areas = m.areas();
+    let count = areas.len();
+    let (first, last) = areas.fold((u64::MAX, 0), |(a, b), (from, to)| (a.min(from), b.max(to)));
+    let mut parts = vec![
+        "Intel HEX".to_string(),
+        format!("{}: {first:08X}–{last:08X}", tr("Addresses")),
+        format!("{}: {}", tr("Bytes in the memory"), format::grouped(m.size())),
+    ];
+    if count > 1 {
+        parts.push(format!("{}: {}", tr("Areas"), format::grouped(count as u64)));
+    }
+    if m.unit > 1 {
+        parts.push(format!("{}: {}", tr("Bytes at an address"), m.unit));
+    }
+    if let Some(at) = m.start {
+        parts.push(format!("{}: {at:08X}", tr("Start of the program")));
+    }
+    if let Some(line) = m.error {
+        parts.push(format!("{}: {line}", tr("Mistake in the line")));
+    }
+    parts
+}
+
 // ---------------------------------------------------------------- Editor
 
 type Then = Box<dyn FnOnce()>;
+
+/// What is looked for in the editor and where it is.
+#[derive(Default)]
+struct Hunt {
+    needle: Option<Needle>,
+    /// The text with its real tabs, the places in it and in the shown text.
+    text: String,
+    places: Vec<Range<usize>>,
+    shown: Vec<Range<usize>>,
+    /// Where the lines of the shown text begin.
+    lines: Vec<usize>,
+    /// The part of the shown text that the search does not leave, and what is
+    /// searched in the text itself.
+    part: Option<Range<usize>>,
+    whole: Range<usize>,
+    /// The text has been changed since then.
+    old: bool,
+}
+
+/// A replacement is two steps for the text field: one text is taken out, another
+/// one is put in. These are the texts before, between and after them.
+struct Swap {
+    before: u64,
+    between: u64,
+    after: u64,
+    /// Where the cursor belongs after it, if a lot has been replaced.
+    at: Option<usize>,
+}
+
+fn print(text: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
 
 struct Editor {
     win: EditorWindow,
@@ -1386,8 +1741,12 @@ struct Editor {
     doc: RefCell<TextDoc>,
     tabs: Cell<Tabs>,
     dirty: Cell<bool>,
-    needle: RefCell<String>,
-    at: Cell<usize>,
+    hunt: RefCell<Hunt>,
+    marks: Rc<VecModel<PageBox>>,
+    swaps: RefCell<Vec<Swap>>,
+    /// The text after the last change: its print (while there are swaps) and length.
+    now: Cell<(u64, usize)>,
+    turned: Cell<f32>,
     /// What follows when the user has decided about another version of the file.
     after: RefCell<Option<Then>>,
 }
@@ -1403,6 +1762,7 @@ impl Child for Editor {
 
     fn restyle(&self, app: &App) {
         crate::dress!(app, self.win);
+        self.set_size(text_size(&app.cfg.borrow().settings));
     }
 }
 
@@ -1414,6 +1774,7 @@ impl Editor {
         };
         win.set_encodings(encodings());
         win.set_encoding(encoding_index(doc.encoding));
+        win.set_text_size(text_size(&app.cfg.borrow().settings));
         let tabs = Tabs::new(&doc.text);
         win.set_text(tabs.show(&doc.text).into());
         if doc.lossy {
@@ -1427,10 +1788,15 @@ impl Editor {
             doc: RefCell::new(doc),
             tabs: Cell::new(tabs),
             dirty: Cell::new(false),
-            needle: Default::default(),
-            at: Cell::new(0),
+            hunt: Default::default(),
+            marks: Default::default(),
+            swaps: Default::default(),
+            now: Default::default(),
+            turned: Default::default(),
             after: Default::default(),
         });
+        e.now.set((0, e.win.get_text().len()));
+        e.win.set_marks(e.marks.clone().into());
         e.connect(app);
         e.title();
         crate::dress!(app, e.win);
@@ -1462,6 +1828,10 @@ impl Editor {
                 self.win.set_encoding(encoding_index(d.encoding));
                 *self.doc.borrow_mut() = d;
                 self.title();
+                self.swaps.borrow_mut().clear();
+                self.now.set((0, self.win.get_text().len()));
+                self.limit(false);
+                self.look();
             }
             Err(e) => self.win.set_message(commander_core::ops::describe(&e).into()),
         }
@@ -1558,6 +1928,289 @@ impl Editor {
         self.win.invoke_focus_text();
     }
 
+    /// The text has been changed.
+    fn changed(self: &Rc<Self>, app: &Weak<App>) {
+        let text = self.win.get_text();
+        let (before, length) = self.now.get();
+        let print = if self.swaps.borrow().is_empty() { 0 } else { print(&text) };
+        self.now.set((print, text.len()));
+        // One more step after a half of a replacement has been undone or done again.
+        let half = |s: &Swap| s.between == print && (before == s.before || before == s.after);
+        let undone = self.swaps.borrow().iter().rev().find(|s| half(s)).map(|s| before == s.after);
+        if let (Some(undone), Some(app)) = (undone, app.upgrade()) {
+            let e = Rc::downgrade(self);
+            later(&app, move |_| match e.upgrade() {
+                Some(e) if undone => e.win.invoke_undo(),
+                Some(e) => e.win.invoke_redo(),
+                None => {}
+            });
+        }
+        let whole = |s: &&Swap| before == s.between && (print == s.before || print == s.after);
+        let at = self.swaps.borrow().iter().rev().find(whole).and_then(|s| s.at);
+        if let (Some(at), Some(app)) = (at, app.upgrade()) {
+            let e = Rc::downgrade(self);
+            later(&app, move |_| {
+                if let Some(e) = e.upgrade() {
+                    e.win.invoke_select_range(at as i32, at as i32);
+                }
+            });
+        }
+        // The part that is looked through grows or moves with the text.
+        if let Some(part) = &mut self.hunt.borrow_mut().part {
+            let moved = |at: usize| {
+                let mut at = (at + text.len()).saturating_sub(length).min(text.len());
+                while !text.is_char_boundary(at) {
+                    at -= 1;
+                }
+                at
+            };
+            let cursor = self.chosen().end;
+            let end = moved(part.end);
+            if cursor <= part.start {
+                *part = moved(part.start)..end;
+            } else if cursor <= end.max(part.end) {
+                part.end = end.max(part.start);
+            }
+        }
+        if self.win.get_finding() {
+            self.look();
+        } else {
+            self.hunt.borrow_mut().old = true;
+        }
+    }
+
+    /// The selected part of the shown text.
+    fn chosen(&self) -> Range<usize> {
+        let (a, b) = (self.win.get_anchor().max(0) as usize, self.win.get_cursor().max(0) as usize);
+        a.min(b)..a.max(b)
+    }
+
+    /// The same as for the viewer.
+    fn opening(&self) {
+        let part = self.chosen();
+        let shown = self.win.get_text();
+        let Some(chosen) = shown.get(part).filter(|c| !c.is_empty()) else { return };
+        if chosen.contains('\n') {
+            self.limit(true);
+        } else {
+            let chosen = self.tabs.get().hide(chosen);
+            let Some(new) = wanted(&self.win.get_needle(), self.win.get_rules(), &chosen) else { return };
+            self.win.set_needle(new.into());
+        }
+        self.look();
+    }
+
+    /// Only what is selected now is looked through, or everything.
+    fn limit(&self, on: bool) {
+        let part = Some(self.chosen()).filter(|p| on && !p.is_empty());
+        self.win.set_limited(part.is_some());
+        self.hunt.borrow_mut().part = part;
+    }
+
+    /// Finds all the places again: something else is wanted, or the text is new.
+    fn look(&self) {
+        let shown = self.win.get_text();
+        let tabs = self.tabs.get();
+        let needle = Needle::with(&self.win.get_needle(), rules(self.win.get_rules()));
+        let mut hunt = self.hunt.borrow_mut();
+        let mut new = Hunt { part: hunt.part.take(), ..Hunt::default() };
+        if let Some(needle) = &needle {
+            new.text = tabs.hide(&shown);
+            new.whole = match &new.part {
+                Some(p) => tabs.hidden(&shown, p.start)..tabs.hidden(&shown, p.end),
+                None => 0..new.text.len(),
+            };
+            let all = needle.all_from(&new.text, new.whole.start).take_while(|p| p.end <= new.whole.end);
+            new.places = all.take(COUNT_LIMIT).collect();
+            new.shown = tabs.shown(&new.text, &new.places);
+        }
+        let ends = shown.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i + 1);
+        new.lines = std::iter::once(0).chain(ends).collect();
+        new.needle = needle;
+        *hunt = new;
+        drop(hunt);
+        self.mark();
+    }
+
+    /// Marks the places on the screen and tells how many there are.
+    fn mark(&self) {
+        let hunt = self.hunt.borrow();
+        if !self.win.get_finding() {
+            return page::update(&self.marks, Vec::new());
+        }
+        let current = hunt.shown.binary_search_by_key(&self.chosen().start, |p| p.start).ok();
+        let current = current.filter(|i| hunt.shown[*i] == self.chosen());
+        let count = hunt.shown.len();
+        let (text, failed) = match &hunt.needle {
+            _ if self.win.get_needle().is_empty() => (String::new(), false),
+            None => (tr("Mistake"), true),
+            Some(_) => (tally(current, count, if count == COUNT_LIMIT { "+" } else { "" }, true), count == 0),
+        };
+        self.win.set_tally(text.into());
+        self.win.set_failed(failed);
+        page::update(&self.marks, self.boxes(&hunt));
+    }
+
+    fn set_size(&self, size: f32) {
+        let before = self.win.get_text_size();
+        if size != before {
+            self.win.set_text_size(size);
+            self.win.invoke_keep_place(size / before);
+            self.mark();
+        }
+    }
+
+    /// Changes the size of the text for this and all the next files.
+    fn rescale(&self, app: &App, by: i32) {
+        let size = change_size(app, by);
+        self.set_size(size);
+        self.win.set_status(format!("{}: {size}", tr("Text size")).into());
+    }
+
+    /// The visible places and the part that is looked through.
+    fn boxes(&self, hunt: &Hunt) -> Vec<PageBox> {
+        let (shown, size) = (self.win.get_text(), self.win.get_text_size());
+        let height = self.win.get_text_height() / hunt.lines.len().max(1) as f32;
+        if height < 1.0 {
+            return Vec::new();
+        }
+        let measure = |text: &str| self.win.invoke_measure(text.into(), size * WindowFonts::SCALE) / WindowFonts::SCALE;
+        let cell = measure(&"0".repeat(64)) / 64.0;
+        // Letters that every font has are as wide as all the others.
+        let width = |text: &str| match text.chars().all(is_plain) {
+            true => text.chars().count() as f32 * cell,
+            false => measure(text),
+        };
+        let (left, top) = (self.win.get_left(), self.win.get_top());
+        let right = left + self.win.get_seen_width();
+        let first = (top / height).max(0.0) as usize;
+        let last = ((top + self.win.get_seen_height()) / height) as usize + 1;
+        let mut out = Vec::new();
+        for n in first..last.min(hunt.lines.len()) {
+            let end = hunt.lines.get(n + 1).map_or(shown.len(), |e| e - 1);
+            let line = hunt.lines[n]..end;
+            let part = hunt.part.iter();
+            let from = hunt.shown.partition_point(|p| p.end <= line.start);
+            let places = hunt.shown[from..].iter().take_while(|p| p.start < line.end);
+            // From the beginning of the line for the part, and then on and on.
+            for (all, kind) in [(part.collect::<Vec<_>>(), kind::PART), (places.collect(), kind::FOUND)] {
+                let (mut at, mut x) = (line.start, 0.0);
+                for p in all {
+                    let (a, b) = (p.start.clamp(line.start, line.end), p.end.clamp(line.start, line.end));
+                    if a >= b || x > right {
+                        continue;
+                    }
+                    let from = x + width(&shown[at..a]);
+                    let to = from + width(&shown[a..b]);
+                    (at, x) = (b, to);
+                    if to > left && from < right {
+                        out.push(PageBox { x: from, y: n as f32 * height, width: to - from, height, kind });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Goes to the next place or to the previous one; after the last one comes
+    /// the first. What is `new` may be in the selected place itself.
+    fn find(&self, back: bool, new: bool) {
+        if self.hunt.borrow().old || self.hunt.borrow().needle.is_none() {
+            self.look();
+        }
+        let here = self.chosen();
+        let hunt = self.hunt.borrow();
+        let (shown, last) = (&hunt.shown, hunt.shown.len().wrapping_sub(1));
+        let i = match back {
+            false => shown.partition_point(|p| p.start < if new { here.start } else { here.end }),
+            true => shown.partition_point(|p| p.end <= here.start).wrapping_sub(1),
+        };
+        let place = shown.get(if i > last { if back { last } else { 0 } } else { i }).cloned();
+        drop(hunt);
+        match place {
+            Some(p) => {
+                self.win.invoke_select_range(p.start as i32, p.end as i32);
+                self.mark();
+            }
+            None if self.win.get_needle().is_empty() => {
+                self.win.set_finding(true);
+                self.win.invoke_focus_panel(false);
+            }
+            None => {
+                let text = format!("{}: {}", tr("Not found"), self.win.get_needle());
+                self.win.set_status(text.into());
+            }
+        }
+    }
+
+    /// Changes the selected place and goes to the next one. If none is selected,
+    /// only goes there.
+    fn replace(&self) {
+        if self.hunt.borrow().old {
+            self.look();
+        }
+        let here = self.chosen();
+        let new = {
+            let hunt = self.hunt.borrow();
+            let i = hunt.shown.iter().position(|p| *p == here);
+            let with = self.win.get_with();
+            let change = Change { with: &with, keep_case: self.win.get_keep_case() };
+            i.zip(hunt.needle.as_ref()).and_then(|(i, n)| change.at(n, &hunt.text, &hunt.places[i]))
+        };
+        if let Some(new) = new {
+            self.put(here, &self.tabs.get().show(&new), None);
+        }
+        self.find(false, false);
+    }
+
+    fn replace_all(&self) {
+        if self.hunt.borrow().old {
+            self.look();
+        }
+        let here = self.chosen().start;
+        let (part, new, count) = {
+            let hunt = self.hunt.borrow();
+            let (Some(first), Some(needle)) = (hunt.places.first(), &hunt.needle) else { return };
+            let with = self.win.get_with();
+            let change = Change { with: &with, keep_case: self.win.get_keep_case() };
+            // There may be more places than have been counted.
+            let part = first.start..hunt.whole.end;
+            let (new, count) = change.all(needle, &hunt.text, part.clone());
+            (self.tabs.get().shown(&hunt.text, &[part]).remove(0), new, count)
+        };
+        self.put(part, &self.tabs.get().show(&new), Some(here));
+        self.win.invoke_select_range(here as i32, here as i32);
+        self.mark();
+        self.win.set_status(format!("{}: {}", tr("Replaced"), format::grouped(count as u64)).into());
+    }
+
+    /// Types a text in the place of another one, so that this can be undone. The
+    /// cursor may belong to another place then.
+    fn put(&self, part: Range<usize>, new: &str, at: Option<usize>) {
+        let before = self.win.get_text();
+        let (left, right) = (&before[..part.start], &before[part.end..]);
+        let after = [left, new, right].concat();
+        if after == before.as_str() {
+            return;
+        }
+        let swap = Swap { before: print(&before), between: print(&[left, right].concat()), after: print(&after), at };
+        self.win.invoke_select_range(part.start as i32, part.end as i32);
+        self.win.invoke_focus_text();
+        // Nothing instead of something is only one step.
+        let text = SharedString::from(if new.is_empty() { "\u{7f}" } else { new });
+        let window = self.win.window();
+        window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window.dispatch_event(WindowEvent::KeyReleased { text });
+        if self.win.get_text() != after.as_str() {
+            // There are signs in the text that cannot be typed.
+            self.win.set_text(after.into());
+            self.win.invoke_edited();
+        } else if !new.is_empty() {
+            self.now.set((swap.after, after.len()));
+            self.swaps.borrow_mut().push(swap);
+        }
+    }
+
     /// The bar with the choice stays under the window with the differences.
     fn compare(&self) {
         let path = self.path.borrow().clone();
@@ -1576,16 +2229,16 @@ impl Editor {
     }
 
     fn connect(self: &Rc<Self>, app: &Rc<App>) {
-        let e = Rc::downgrade(self);
+        let (e, a) = (Rc::downgrade(self), Rc::downgrade(app));
         self.win.on_edited(move || {
             let e = e.upgrade().unwrap();
             if let Some((text, at)) = e.tabs.get().repair(&e.win.get_text()) {
                 e.win.set_text(text.into());
                 e.win.invoke_select_range(at as i32, at as i32);
             }
-            if !e.dirty.replace(true) {
-                e.title();
-            }
+            e.dirty.set(true);
+            e.title();
+            e.changed(&a);
         });
         let e = Rc::downgrade(self);
         self.win.on_tab(move || {
@@ -1625,27 +2278,50 @@ impl Editor {
             e.reread(doc);
         });
         let e = Rc::downgrade(self);
-        self.win.on_find(move |text| {
+        self.win.on_find(move |back| e.upgrade().unwrap().find(back, false));
+        let e = Rc::downgrade(self);
+        self.win.on_moved(move || {
+            if let Some(e) = e.upgrade() {
+                e.mark();
+            }
+        });
+        let e = Rc::downgrade(self);
+        self.win.on_opening(move || e.upgrade().unwrap().opening());
+        let (e, a) = (Rc::downgrade(self), Rc::downgrade(app));
+        self.win.on_rescale(move |by| e.upgrade().unwrap().rescale(&a.upgrade().unwrap(), by));
+        let (e, a) = (Rc::downgrade(self), Rc::downgrade(app));
+        self.win.on_zoom(move |delta| {
+            let (Some(e), Some(app)) = (e.upgrade(), a.upgrade()) else { return };
+            if let Some(by) = turned(&e.turned, delta) {
+                e.rescale(&app, by);
+            }
+        });
+        let e = Rc::downgrade(self);
+        self.win.on_sought(move |typed| {
             let e = e.upgrade().unwrap();
-            if !text.is_empty() {
-                *e.needle.borrow_mut() = text.to_string();
+            if !e.win.get_finding() {
+                e.limit(false);
             }
-            let needle = e.needle.borrow().to_lowercase();
-            if needle.is_empty() {
-                e.win.set_finding(true);
-                return;
+            e.look();
+            if typed && !e.hunt.borrow().places.is_empty() {
+                e.find(false, true);
             }
-            let text = e.win.get_text();
-            match find_ignoring_case(&text, &needle, e.at.get()) {
-                Some((a, b)) => {
-                    e.at.set(b);
-                    e.win.invoke_select_range(a as i32, b as i32);
-                }
-                None => {
-                    e.at.set(0);
-                    e.win.set_status(format!("{}: {needle}", tr("Not found")).into());
-                }
-            }
+        });
+        let e = Rc::downgrade(self);
+        self.win.on_limit(move || {
+            let e = e.upgrade().unwrap();
+            e.limit(!e.win.get_limited());
+            e.look();
+        });
+        let (e, a) = (Rc::downgrade(self), Rc::downgrade(app));
+        self.win.on_replace(move |all| {
+            // The new text is typed, which cannot be done inside of another event.
+            let e = e.clone();
+            later(&a.upgrade().unwrap(), move |_| {
+                let Some(e) = e.upgrade() else { return };
+                if all { e.replace_all() } else { e.replace() }
+                e.win.invoke_focus_panel(true);
+            });
         });
         let (e, a) = (Rc::downgrade(self), Rc::downgrade(app));
         let leave = Rc::new(move || {
@@ -1692,16 +2368,29 @@ impl Editor {
     }
 }
 
-/// Byte range of the first match at or after `from`; wraps around.
-fn find_ignoring_case(text: &str, needle: &str, from: usize) -> Option<(usize, usize)> {
-    let re = pattern(needle);
-    let from = if text.is_char_boundary(from) { from } else { 0 };
-    re.find_at(text, from).or_else(|| re.find(text)).map(|m| (m.start(), m.end()))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn pattern(needle: &str) -> regex::Regex {
-    regex::RegexBuilder::new(&regex::escape(needle))
-        .case_insensitive(true)
-        .build()
-        .expect("escaped text is a valid pattern")
+    #[test]
+    fn selected_text_is_searched_for() {
+        let plain = FindRules::default();
+        assert_eq!(wanted("", plain.clone(), "word"), Some("word".into()));
+        assert_eq!(wanted("other", plain.clone(), "word"), Some("word".into()));
+        // This has just been found, perhaps with other letters.
+        assert_eq!(wanted("word", plain.clone(), "WORD"), None);
+        assert_eq!(wanted("word", FindRules { match_case: true, ..plain.clone() }, "WORD"), Some("WORD".into()));
+        for odd in ["", "  ", "a\nb", &"x".repeat(201)] {
+            assert_eq!(wanted("word", plain.clone(), odd), None);
+        }
+        assert_eq!(wanted("w+", FindRules { regex: true, ..plain }, "word"), None);
+    }
+
+    #[test]
+    fn small_steps_of_the_wheel_add_up() {
+        let sum = Cell::new(0.0);
+        assert_eq!([12.0, 12.0, 12.0].map(|d| turned(&sum, d)), [None, None, Some(1)]);
+        assert_eq!([-20.0, -20.0, 5.0].map(|d| turned(&sum, d)), [None, Some(-1), None]);
+        assert_eq!(turned(&sum, 60.0), Some(1));
+    }
 }
