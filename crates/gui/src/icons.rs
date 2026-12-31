@@ -13,8 +13,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-/// The side of an icon of the system; its own size, so that it stays sharp.
-const SIDE: f32 = 16.0;
+/// The pictures of the library have a margin, so they get more room.
+const MARGIN: f32 = 1.125;
 /// Files with icons of their own are not remembered forever.
 const LIMIT: usize = 4000;
 /// The same for what was found in files; that is only a line of text.
@@ -138,18 +138,18 @@ pub struct Icons {
 }
 
 impl Icons {
-    pub fn get(&self, key: &str, scale: f32) -> FileIcon {
+    pub fn get(&self, key: &str, scale: f32, side: f32) -> FileIcon {
         if let Some((id, name)) = key.strip_prefix('\n').and_then(|k| k.rsplit_once('\n')) {
             let real = self.look(id);
-            return self.get(real.as_deref().unwrap_or(name), scale);
+            return self.get(real.as_deref().unwrap_or(name), scale, side);
         }
         let (system, picture) = key.rsplit_once('|').unwrap_or(("", key));
         if !system.is_empty() {
-            if let Some(image) = self.system(system, (SIDE * scale).round() as usize) {
-                return FileIcon { image, side: SIDE };
+            if let Some(image) = self.system(system, (side * scale).round() as usize) {
+                return FileIcon { image, side };
             }
         }
-        FileIcon { image: self.own(picture), side: 18.0 }
+        FileIcon { image: self.own(picture), side: side * MARGIN }
     }
 
     fn look(&self, id: &str) -> Option<String> {
@@ -342,7 +342,7 @@ mod tests {
     fn library_or_blank_page() {
         let icons = Icons::default();
         for (name, _) in commander_icons::PICTURES {
-            let icon = icons.get(&format!("|{name}"), 1.0);
+            let icon = icons.get(&format!("|{name}"), 1.0, 16.0);
             assert_eq!((icon.image.size().width, icon.side), (32, 18.0), "{name}");
         }
     }

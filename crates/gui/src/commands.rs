@@ -1122,6 +1122,7 @@ impl App {
             "FullScreen" => {
                 let w = self.win.window();
                 w.set_fullscreen(!w.is_fullscreen());
+                self.sync_title();
             }
             "About" => self.info(
                 "Commander",

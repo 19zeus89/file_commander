@@ -576,6 +576,9 @@ pub struct SettingsTool {
 
 window!(SettingsTool, SettingsWindow, (900, 710), |_this| {});
 
+/// Choices for the side of the icons in the panels.
+const ICON_SIZES: [u32; 7] = [16, 20, 24, 32, 40, 48, 64];
+
 /// The settings as the window shows them.
 fn form(s: &Settings) -> SettingsForm {
     SettingsForm {
@@ -615,6 +618,9 @@ fn form(s: &Settings) -> SettingsForm {
         editor: if s.editor.trim() == programs::SYSTEM { "".into() } else { s.editor.as_str().into() },
         viewer: s.viewer.as_str().into(),
         font_size: s.font_size.round() as i32,
+        // The nearest one, as above.
+        icon_size: (0..ICON_SIZES.len()).min_by_key(|&i| ICON_SIZES[i].abs_diff(s.icon_size)).unwrap() as i32,
+        title_commands: s.title_commands,
         threads_kind: match s.threads {
             0 => 2,
             1 => 0,
@@ -751,6 +757,13 @@ impl SettingsTool {
             n => tr("Up to {} characters").replace("{}", &n.to_string()).into(),
         });
         self.win.set_name_lengths(model(lengths.collect::<Vec<SharedString>>()));
+        let sizes = ICON_SIZES.map(|n| SharedString::from(match n {
+            16 => format!("16 × 16 ({})", tr("usual")),
+            n => format!("{n} × {n}"),
+        }));
+        self.win.set_icon_sizes(model(sizes.to_vec()));
+        self.win.set_has_title(crate::title::POSSIBLE);
+        self.win.set_title_key(app.key_of("Palette").into());
         let most = format!("{} ({})", tr("As many as possible"), threads::available());
         let kinds = [tr("Only one thread"), tr("A given number"), most];
         self.win.set_thread_kinds(model(kinds.map(SharedString::from).to_vec()));
@@ -807,6 +820,11 @@ impl SettingsTool {
             };
             s.viewer = f.viewer.trim().into();
             s.font_size = f.font_size.clamp(9, 24) as f32;
+            // A size written into the file by hand stays until another one is chosen.
+            if f.icon_size != form(s).icon_size {
+                s.icon_size = ICON_SIZES.get(f.icon_size as usize).copied().unwrap_or(16);
+            }
+            s.title_commands = f.title_commands;
             s.threads = match f.threads_kind {
                 0 => 1,
                 1 => f.threads.max(1) as usize,

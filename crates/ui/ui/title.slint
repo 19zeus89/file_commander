@@ -1,0 +1,108 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Icon } from "widgets.slint";
+
+component WindowButton inherits Rectangle {
+    in property <string> symbol;
+    in property <string> label;
+    in property <string> symbols;
+    in property <bool> active;
+    in property <bool> over;
+    in property <bool> down;
+    // Closing is red.
+    in property <bool> closes;
+    callback clicked;
+    width: 46px;
+    background: root.closes && (root.over || root.down) ? (root.down ? #c42b1ce6 : #c42b1c)
+        : root.down ? Theme.pressed : root.over ? Theme.selected : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    Text {
+        text: root.symbol;
+        font-family: root.symbols;
+        font-size: 10px;
+        color: root.closes && (root.over || root.down) ? white : root.active ? Theme.text : Theme.text-disabled;
+    }
+}
+
+// The title bar that the program draws itself, because the search for commands is
+// in it. Windows is told what is where (see title.rs), and so the bar moves the
+// window and its buttons know the layouts of Windows 11. That is why the mouse
+// does not reach the buttons here and `over` and `down` come from outside.
+export component TitleBar inherits Rectangle {
+    in property <string> caption;
+    in property <string> hint;
+    in property <bool> active: true;
+    in property <bool> maximized;
+    // The font with the signs of the buttons.
+    in property <string> symbols;
+    // 1: minimize, 2: maximize, 3: close
+    in property <int> over;
+    in property <int> down;
+    out property <length> field-x: field.x;
+    out property <length> field-width: field.width;
+    callback search();
+    callback press(int);
+
+    Image { x: 12px; width: 16px; height: 16px; source: Icons.app; }
+    Text {
+        x: 36px;
+        width: max(0px, field.x - self.x - 8px);
+        height: parent.height;
+        text: root.caption;
+        font-size: 12px;
+        color: root.active ? Theme.text : Theme.text-disabled;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    field := Rectangle {
+        // The buttons take 138px, and the field stays in the middle.
+        width: min(root.width - 296px, max(300px, min(600px, root.width * 0.4)));
+        height: 24px;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.control-border;
+        background: touch.has-hover ? Theme.hover : Theme.control;
+        accessible-role: button;
+        accessible-label: root.hint;
+        accessible-action-default => { root.search(); }
+        HorizontalLayout {
+            padding-left: 9px;
+            padding-right: 9px;
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                Icon { size: 13px; source: Icons.search; tint: Theme.text-secondary; }
+            }
+            Text {
+                text: root.hint;
+                font-size: 12px;
+                color: root.active ? Theme.text-secondary : Theme.text-disabled;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+        }
+        touch := TouchArea { clicked => { root.search(); } }
+    }
+    HorizontalLayout {
+        x: parent.width - self.width;
+        width: 138px;
+        WindowButton {
+            symbol: "\u{E921}"; label: @tr("Minimize"); symbols: root.symbols;
+            active: root.active; over: root.over == 1; down: root.down == 1;
+            clicked => { root.press(1); }
+        }
+        WindowButton {
+            symbol: root.maximized ? "\u{E923}" : "\u{E922}"; label: root.maximized ? @tr("Restore") : @tr("Maximize"); symbols: root.symbols;
+            active: root.active; over: root.over == 2; down: root.down == 2;
+            clicked => { root.press(2); }
+        }
+        WindowButton {
+            symbol: "\u{E8BB}"; label: @tr("Close"); symbols: root.symbols;
+            active: root.active; over: root.over == 3; down: root.down == 3; closes: true;
+            clicked => { root.press(3); }
+        }
+    }
+}

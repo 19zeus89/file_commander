@@ -2643,3 +2643,48 @@ msgstr "Текст мельче"
 
 msgid "Larger text"
 msgstr "Текст крупнее"
+
+msgid "Link to a folder"
+msgstr "Ссылка на папку"
+
+msgid "Link to a file"
+msgstr "Ссылка на файл"
+
+msgid "Broken link"
+msgstr "Ссылка никуда не ведёт"
+
+msgid "Special file"
+msgstr "Особый файл"
+
+msgid "Only in the cloud"
+msgstr "Только в облаке"
+
+msgid "Opened"
+msgstr "Открыт"
+
+msgid "Leads to"
+msgstr "Ведёт к"
+
+msgid "Minimize"
+msgstr "Свернуть"
+
+msgid "Maximize"
+msgstr "Развернуть"
+
+msgid "Restore"
+msgstr "Свернуть в окно"
+
+msgid "usual"
+msgstr "обычный"
+
+msgid "Search for commands"
+msgstr "Поиск команд"
+
+msgid "Size of the icons in the panels"
+msgstr "Размер значков в панелях"
+
+msgid "Search for commands in the title bar"
+msgstr "Поиск команд в заголовке окна"
+
+msgid "Otherwise it appears over the window when it is called"
+msgstr "Иначе он появляется над окном, когда его вызывают"

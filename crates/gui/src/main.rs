@@ -9,6 +9,7 @@ mod computers;
 mod desktop;
 mod dialogs;
 mod exchange;
+mod facts;
 mod files;
 mod grid;
 mod icons;
@@ -29,6 +30,7 @@ mod shell;
 mod solid;
 mod table;
 mod tabs;
+mod title;
 mod tools;
 mod viewer;
 

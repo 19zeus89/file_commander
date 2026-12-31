@@ -8,8 +8,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::UI::Controls::{ImageList_GetIcon, HIMAGELIST, ILD_TRANSPARENT};
 use windows_sys::Win32::UI::Shell::{
-    SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_LINKOVERLAY, SHGFI_SMALLICON,
+    SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_LINKOVERLAY, SHGFI_SMALLICON,
     SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
@@ -83,8 +84,44 @@ impl Shell {
             let large = self.ask(whose, flags | SHGFI_LARGEICON).and_then(|i| i.0.picture());
             picture = large.unwrap_or(picture);
         }
+        // There are no larger ones with the arrow of a link.
+        if picture.side < side && !link {
+            let sizes = [EXTRA_LARGE, JUMBO].iter().filter_map(|list| from_list(*list, index));
+            for larger in sizes.take_while(|p| !is_small(p)) {
+                if picture.side < side {
+                    picture = larger;
+                }
+            }
+        }
         Some(shrink(picture, side))
     }
+}
+
+/// 48 and 256 pixels.
+const EXTRA_LARGE: i32 = 2;
+const JUMBO: i32 = 4;
+
+/// An icon out of the lists with larger ones that the system has.
+fn from_list(list: i32, index: i32) -> Option<Picture> {
+    const IMAGE_LIST: windows_sys::core::GUID =
+        windows_sys::core::GUID::from_u128(0x46eb5926_582e_4017_9fdf_e8998daa0950);
+    let mut found = null_mut();
+    // SAFETY: the list belongs to the system and is never released; it can be used
+    // as a handle of the older functions as well.
+    let icon = unsafe {
+        if SHGetImageList(list, &IMAGE_LIST, &mut found) < 0 || found.is_null() {
+            return None;
+        }
+        ImageList_GetIcon(found as HIMAGELIST, index, ILD_TRANSPARENT)
+    };
+    if icon.is_null() { None } else { Icon(icon).picture() }
+}
+
+/// An icon that has no large picture lies in the corner of an empty one.
+fn is_small(p: &Picture) -> bool {
+    let corner = 48;
+    let seen = |(i, a): (usize, &[u8])| a[3] != 0 && (i % p.side >= corner || i / p.side >= corner);
+    p.side > corner && !p.rgba.chunks_exact(4).enumerate().any(seen)
 }
 
 struct Icon(HICON);
@@ -234,6 +271,14 @@ mod tests {
             assert!(folder.rgba.iter().skip(3).step_by(4).any(|a| *a == 255));
             assert_ne!(shell.icon(Whose::Folder, true, side).unwrap(), folder);
         }
+        for side in [48, 64, 96] {
+            assert_eq!(shell.icon(Whose::Folder, false, side).unwrap().side, side);
+        }
+        let mut corner = Picture { side: 256, rgba: vec![0; 256 * 256 * 4] };
+        corner.rgba[3] = 255;
+        assert!(is_small(&corner));
+        corner.rgba[4 * 100 + 3] = 255;
+        assert!(!is_small(&corner));
         let explorer = format!("{}\\explorer.exe", std::env::var("windir").unwrap());
         let own = shell.icon(Whose::Path(&explorer), false, 16).unwrap();
         assert_ne!(Some(own), shell.icon(Whose::Type("exe"), false, 16));

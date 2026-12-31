@@ -454,6 +454,8 @@ export struct SettingsForm {
     editor: string,
     viewer: string,
     font-size: int,
+    icon-size: int,
+    title-commands: bool,
     // 0: only one, 1: the number in `threads`, 2: as many as possible.
     threads-kind: int,
     threads: int,
@@ -557,6 +559,10 @@ export component SettingsWindow inherits Window {
     // The name of the program of the system for texts.
     in property <string> system-editor;
     // The installed programs that match the filter.
+    in property <[string]> icon-sizes;
+    // The program can have its own title bar here.
+    in property <bool> has-title;
+    in property <string> title-key;
     in property <[ProgramInfo]> programs;
     in property <bool> programs-ready;
     in property <[QuickChoice]> quick;
@@ -622,6 +628,16 @@ export component SettingsWindow inherits Window {
                             SettingRow {
                                 title: @tr("Font size in the panels");
                                 SpinBox { minimum: 9; maximum: 24; value <=> root.form.font-size; edited => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Size of the icons in the panels");
+                                ComboBox { width: 200px; model: root.icon-sizes; current-index <=> root.form.icon-size; selected => { root.changed(); } }
+                            }
+                            if root.has-title: SettingRow {
+                                title: @tr("Search for commands in the title bar");
+                                description: root.title-key == "" ? @tr("Otherwise it appears over the window when it is called")
+                                    : @tr("Otherwise it appears over the window when it is called") + " (" + root.title-key + ")";
+                                Switch { checked <=> root.form.title-commands; toggled => { root.changed(); } }
                             }
                             SettingRow {
                                 title: @tr("Drive bar");

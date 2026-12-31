@@ -56,6 +56,8 @@ component DialogButton inherits Rectangle {
 export component ContentDialog inherits Rectangle {
     in property <DialogState> state;
     in property <[Field]> fields;
+    // The own title bar of the window, see `Flyout`.
+    in property <length> above;
     callback edited(int, string);
     callback toggled(int, bool);
     callback chosen(int, int);
@@ -116,7 +118,8 @@ export component ContentDialog inherits Rectangle {
 
         box := Rectangle {
             width: min(root.width - 32px, max(root.state.width, 360px));
-            height: min(root.height - 32px, content.preferred-height);
+            y: root.above + (root.height - root.above - self.height) / 2;
+            height: min(root.height - root.above - 32px, content.preferred-height);
             border-radius: 8px;
             background: Theme.flyout;
             border-width: 1px;

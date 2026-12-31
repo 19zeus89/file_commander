@@ -7,6 +7,7 @@ import { ContentDialog, DialogState, Field } from "dialog.slint";
 import { Probe, ViewMenu, ViewPane } from "viewer.slint";
 import { Flyout, FlyoutState, MenuItemInfo, QuickAction, QuickIcons } from "flyout.slint";
 import { Palette, PaletteRow } from "palette.slint";
+import { TitleBar } from "title.slint";
 
 export struct SystemMenuItem {
     // "\u{E001}⸺" is a separator.
@@ -237,6 +238,24 @@ export component MainWindow inherits Window {
     in property <int> left-cursor;
     in property <int> right-cursor;
 
+    // The own title bar with the search for commands, see `TitleBar`.
+    in property <bool> own-title;
+    out property <length> title-height: root.own-title ? 36px : 0px;
+    in property <string> title-hint;
+    in property <string> title-symbols;
+    in property <bool> title-active: true;
+    in property <bool> title-maximized;
+    in property <int> title-over;
+    in property <int> title-down;
+    out property <length> title-field-x: title-bar.field-x;
+    out property <length> title-field-width: title-bar.field-width;
+    callback title-button(int);
+    // The field in it has another place now, or it is covered.
+    callback title-changed();
+    changed title-field-x => { root.title-changed(); }
+    changed title-field-width => { root.title-changed(); }
+    changed palette-open => { root.title-changed(); }
+
     // The menu is not in the window but where the system has it.
     out property <bool> system-menu: false;
     // MENU BAR: here build.rs puts the menu of macOS.
@@ -347,6 +366,20 @@ export component MainWindow inherits Window {
         }
 
         VerticalLayout {
+            title-bar := TitleBar {
+                visible: root.own-title;
+                height: root.title-height;
+                caption: root.caption;
+                hint: root.title-hint;
+                symbols: root.title-symbols;
+                active: root.title-active;
+                maximized: root.title-maximized;
+                over: root.title-over;
+                down: root.title-down;
+                search => { root.command("Palette"); }
+                press(i) => { root.title-button(i); }
+            }
+
             // Menu bar and command bar
             menu-row := HorizontalLayout {
                 // The menu of the system has the settings too.
@@ -572,7 +605,8 @@ export component MainWindow inherits Window {
 
     if root.flyout.open: Flyout {
         // The menu bar stays alive while its menu is open.
-        top: root.open-menu >= 0 ? 40px : 0px;
+        top: root.open-menu >= 0 ? root.title-height + 40px : 0px;
+        above: root.title-height;
         state: root.flyout;
         items: root.flyout-items;
         quick: root.flyout-quick;
@@ -587,6 +621,7 @@ export component MainWindow inherits Window {
     }
 
     if root.palette-open: Palette {
+        title: root.title-height;
         rows: root.palette-rows;
         current <=> root.palette-current;
         edited(t) => { root.palette-edited(t); }
@@ -600,6 +635,7 @@ export component MainWindow inherits Window {
     for g in root.dialog.open ? [root.dialog.generation] : []: ContentDialog {
         width: root.width;
         height: root.height;
+        above: root.title-height;
         state: root.dialog;
         fields: root.dialog-fields;
         edited(i, t) => { root.dialog-edited(i, t); }

@@ -10,6 +10,10 @@ export struct PaletteRow { name: string, title: string, place: string, detail: s
 export component Palette inherits Rectangle {
     in property <[PaletteRow]> rows;
     in-out property <int> current;
+    // The height of the title bar if the search belongs to it.
+    in property <length> title;
+    // It opens in the place of the field there if the buttons leave enough room.
+    property <bool> inside: root.title > 0px && root.width >= 780px;
     callback edited(string);
     callback picked(PaletteRow);
     callback closed;
@@ -25,8 +29,8 @@ export component Palette inherits Rectangle {
 
     TouchArea { clicked => { root.closed(); } }
     Rectangle {
-        y: 48px;
-        width: min(620px, root.width - 32px);
+        y: root.inside ? 1px : root.title + (root.title > 0px ? 4px : 48px);
+        width: min(620px, root.width - (root.inside ? 296px : 32px));
         height: min(root.height - 96px, 460px);
         border-radius: 8px;
         background: Theme.flyout;
@@ -50,8 +54,9 @@ export component Palette inherits Rectangle {
                 return reject;
             }
             VerticalLayout {
-                padding: 10px;
-                spacing: 8px;
+                padding: root.inside ? 6px : 10px;
+                padding-top: root.inside ? 1px : 10px;
+                spacing: root.inside ? 6px : 8px;
                 LineEdit {
                     init => { self.focus(); }
                     placeholder-text: @tr("Name of a command or its key");

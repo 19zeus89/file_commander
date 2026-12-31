@@ -117,6 +117,7 @@ impl App {
     }
 
     pub fn connect_palette(self: &Rc<Self>) {
+        crate::title::connect(self);
         let app = Rc::downgrade(self);
         self.win.on_palette_edited(move |text| app.upgrade().unwrap().palette_find(&text));
         let app = Rc::downgrade(self);
@@ -234,6 +235,10 @@ impl App {
             title: self.title(name).unwrap_or_default().into(),
         });
         self.win.set_functions(ModelRc::new(VecModel::from(functions.to_vec())));
+        self.win.set_title_hint(match self.key_of("Palette") {
+            key if key.is_empty() => tr("Search for commands"),
+            key => format!("{} ({key})", tr("Search for commands")),
+        }.into());
         self.win.global::<Panels>().set_tips(KeyTips {
             back: self.tip("ViewHistoryPrev").into(),
             forward: self.tip("ViewHistoryNext").into(),

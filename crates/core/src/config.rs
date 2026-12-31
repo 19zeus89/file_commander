@@ -128,6 +128,11 @@ pub struct Settings {
     /// And for tables that are texts (CSV).
     pub csv: bool,
     pub font_size: f32,
+    /// The side of the icons in the panels.
+    pub icon_size: u32,
+    /// The search for commands has a field in the title bar (Windows); otherwise
+    /// it only appears over the window when it is called.
+    pub title_commands: bool,
     /// The size of the text in the viewer and in the editor; 0 means the same as everywhere.
     pub viewer_font_size: f32,
     /// How many bytes stand together in hex: 1, 2, 4 or 8, and whether the highest
@@ -172,6 +177,8 @@ impl Default for Settings {
             json: true,
             csv: true,
             font_size: 13.0,
+            icon_size: 16,
+            title_commands: true,
             viewer_font_size: 0.0,
             hex_group: 1,
             hex_big_endian: false,

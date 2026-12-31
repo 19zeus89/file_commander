@@ -61,6 +61,11 @@ mod imp {
         "Consolas"
     }
 
+    /// Has the signs of the buttons in a title bar.
+    pub fn symbol_font() -> &'static str {
+        if build() >= 22000 { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" }
+    }
+
     fn set(hwnd: HWND, attribute: i32, value: u32) -> bool {
         // SAFETY: the handle is alive, the value is a 32-bit number as documented.
         unsafe {

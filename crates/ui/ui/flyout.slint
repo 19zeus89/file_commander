@@ -77,6 +77,8 @@ export struct FlyoutState {
 export component Flyout inherits Rectangle {
     in property <FlyoutState> state;
     in property <length> top;
+    // The own title bar of the window: what lies over it gets no clicks.
+    in property <length> above;
     in property <[MenuItemInfo]> items;
     in property <[QuickAction]> quick;
     // How many of them are only lines.
@@ -155,9 +157,9 @@ export component Flyout inherits Rectangle {
 
         Rectangle {
             x: max(8px, min(root.state.x, root.width - self.width - 8px));
-            y: max(8px, min(root.state.y, root.height - self.height - 8px));
+            y: max(root.above + 8px, min(root.state.y, root.height - self.height - 8px));
             width: max(root.state.width, min(root.width - 16px, body.preferred-width));
-            height: min(root.height - 16px, body.preferred-height + 2px);
+            height: min(root.height - root.above - 16px, body.preferred-height + 2px);
             border-radius: 8px;
             background: Theme.flyout;
             border-width: 1px;

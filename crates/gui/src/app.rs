@@ -24,6 +24,10 @@ use std::time::{Duration, Instant};
 
 type After = Box<dyn FnOnce(&Rc<App>, &Progress)>;
 
+/// The limits for the side of the icons in the panels.
+const SMALLEST_ICON: u32 = 12;
+const LARGEST_ICON: u32 = 96;
+
 /// An operation shown in the corner of the window.
 struct Running {
     op: Op,
@@ -308,6 +312,7 @@ impl App {
             }
             app.rows.borrow_mut()[side] = Some(rows);
         }
+        app.win.set_caption(concat!("Commander ", env!("CARGO_PKG_VERSION")).into());
         app.win.set_operations(ModelRc::from(app.cards.clone()));
         app.win.set_searches(ModelRc::from(app.search_cards.clone()));
         app
@@ -342,8 +347,11 @@ impl App {
         cfg.gui.split = Some(self.win.get_split());
         let window = self.win.window();
         cfg.gui.maximized = window.is_maximized();
-        if !cfg.gui.maximized && !window.is_minimized() {
-            let size = window.size().to_logical(window.scale_factor());
+        if !cfg.gui.maximized && !window.is_minimized() && !window.is_fullscreen() {
+            // The height without a title bar, whoever draws it.
+            let mut size = window.size();
+            size.height = size.height.saturating_sub(crate::title::extra());
+            let size = size.to_logical(window.scale_factor());
             if size.width > 100.0 {
                 cfg.gui.window = Some((size.width as u32, size.height as u32));
             }
@@ -351,6 +359,12 @@ impl App {
         if let Err(e) = cfg.save() {
             eprintln!("{}: {e}", Config::dir().display());
         }
+    }
+
+    /// Whether the window has its own title bar. In full screen there is none.
+    pub fn sync_title(self: &Rc<Self>) {
+        let on = crate::title::POSSIBLE && self.cfg.borrow().settings.title_commands;
+        crate::title::apply(self, on);
     }
 
     pub fn apply_settings(self: &Rc<Self>) {
@@ -366,9 +380,16 @@ impl App {
             self.win.set_show_function_keys(set.show_function_keys);
             self.win.set_show_drives(set.show_drive_bar);
             self.win.set_show_attributes(set.show_attributes);
+            let panels = self.win.global::<Panels>();
+            let side = set.icon_size.clamp(SMALLEST_ICON, LARGEST_ICON) as f32;
+            if panels.get_icon_size() != side {
+                panels.set_icon_size(side);
+                panels.set_icons(panels.get_icons() + 1);
+            }
             self.win.set_show_hidden(set.show_hidden);
         }
         dress!(self, self.win);
+        self.sync_title();
         let menus = crate::commands::MENUS.iter().map(|m| tr(m.0).into()).collect::<Vec<SharedString>>();
         self.win.set_menus(ModelRc::new(VecModel::from(menus)));
         self.sync_names();
@@ -511,22 +532,9 @@ impl App {
                     set.size(t.size)
                 )
             } else {
-                let size = set.size(t.size);
-                let mut s = format!("{files}: {}, {dirs}: {}, {size}{unseen}", t.files, t.dirs);
-                // The other computer is not asked for every step of the cursor.
-                if let Some(e) = tab.current().filter(|e| e.is_link() && !fs::is_remote(&e.path)) {
-                    if let Ok(to) = std::fs::read_link(&e.path) {
-                        s = format!("{} → {}", tab.location.short_label(e), to.display());
-                        if e.kind == commander_core::entry::Kind::LinkBroken {
-                            s += &format!("  ({})", tr("no target"));
-                        }
-                    }
-                } else if let (Location::Results { .. }, Some(e)) = (&tab.location, tab.current().filter(|e| !e.is_parent())) {
-                    // In a narrow panel there is no place for it in the row.
-                    s = tab.location.short_label(e);
-                }
-                s
+                format!("{files}: {}, {dirs}: {}, {}{unseen}", t.files, t.dirs, set.size(t.size))
             };
+            let facts = tab.current().map(|e| crate::facts::of(e, &tab.location, |n| set.size(n)));
             let far = fs::computer(&tab.location.work_dir());
             let empty = if tab.is_loading() && !tab.is_loaded() {
                 String::new()
@@ -567,6 +575,7 @@ impl App {
                 loading: tab.is_loading() && self.show_loading.get(),
                 empty: empty.into(),
                 status: status.into(),
+                facts: facts.unwrap_or_default(),
                 free: free.into(),
                 filter: tab.filter.as_str().into(),
                 filter_open: self.filter_open[side].get(),
@@ -582,7 +591,6 @@ impl App {
             self.win.set_flat(self.with_tab(side, |t| t.flat));
             self.win.set_brief_view(state.brief);
             self.win.set_prompt(format!("{}>", fs::show(&self.work_dir())).into());
-            self.win.set_caption(format!("{} — Commander", state.path).into());
         }
         if side == 0 { self.win.set_left(state) } else { self.win.set_right(state) }
         self.sync_system_menu();
@@ -1159,7 +1167,8 @@ impl App {
         let panels = win.global::<Panels>();
         on!(panels, on_activate, |app, side| app.activate(side as usize));
         on!(panels, on_icon, |app, key, _turn| {
-            app.icons.get(&key, app.win.window().scale_factor())
+            let side = app.cfg.borrow().settings.icon_size.clamp(SMALLEST_ICON, LARGEST_ICON);
+            app.icons.get(&key, app.win.window().scale_factor(), side as f32)
         });
         on!(panels, on_focus_list, |app| app.win.invoke_focus_list());
         on!(panels, on_click, |app, side, row, ctrl, shift| {
@@ -1203,6 +1212,8 @@ impl App {
                 // somewhere else.
                 if beside {
                     app.mark(|t| t.select_all(false));
+                } else {
+                    app.sync_state(side as usize);
                 }
             }
             app.context_menu(row >= 0, x, y, other);

@@ -40,6 +40,14 @@ pub fn date(t: Option<SystemTime>) -> String {
     }
 }
 
+/// The same with seconds.
+pub fn date_full(t: Option<SystemTime>) -> String {
+    match t {
+        Some(t) => DateTime::<Local>::from(t).format("%d.%m.%Y %H:%M:%S").to_string(),
+        None => String::new(),
+    }
+}
+
 pub fn date_seconds(t: Option<SystemTime>) -> String {
     match t {
         Some(t) => DateTime::<Local>::from(t).format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -110,6 +118,7 @@ mod tests {
     fn dates_round_trip() {
         let t = parse_date_seconds("2024-05-06 07:08:09").unwrap();
         assert_eq!(date_seconds(Some(t)), "2024-05-06 07:08:09");
+        assert_eq!(date_full(Some(t)), "06.05.2024 07:08:09");
         assert!(parse_date_seconds("2024-05-06").is_some());
         assert!(parse_date_seconds("nonsense").is_none());
     }
