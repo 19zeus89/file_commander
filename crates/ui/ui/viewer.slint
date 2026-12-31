@@ -39,7 +39,7 @@ export struct PagePicture {
     height: length,
 }
 
-component PageBar inherits Rectangle {
+export component PageBar inherits Rectangle {
     in property <bool> vertical;
     // The visible part, from 0 to 1.
     in property <float> at;
@@ -290,7 +290,7 @@ component SheetTab inherits Rectangle {
 }
 
 // Buttons of which one is chosen.
-component Segments inherits Rectangle {
+export component Segments inherits Rectangle {
     in property <[string]> texts;
     in property <[string]> tips;
     in property <int> current;

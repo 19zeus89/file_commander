@@ -140,6 +140,8 @@ struct Shared {
     several: AtomicBool,
     options: OnceLock<CopyOptions>,
     filter: OnceLock<Filter>,
+    /// What the user lets go before the operation starts, if it is still the same.
+    agreed: Mutex<HashMap<PathBuf, Stamp>>,
     /// For the history, and whether it is written at all.
     items: Mutex<Vec<Item>>,
     remember: bool,
@@ -217,8 +219,14 @@ pub enum DeleteMode {
 #[derive(Clone, Debug)]
 pub enum SyncStep {
     /// `root` is the folder that has been compared; nothing outside of it changes.
-    Copy { from: PathBuf, to: PathBuf, root: PathBuf },
-    Delete { path: PathBuf, root: PathBuf },
+    /// The other two are what the user has seen: a changed file is not copied, and one
+    /// that has changed or has come is not replaced without a question.
+    Copy { from: PathBuf, to: PathBuf, root: PathBuf, from_seen: Option<Stamp>, to_seen: Option<Stamp> },
+    /// Only the folder itself.
+    Folder { from: PathBuf, to: PathBuf, root: PathBuf },
+    /// A folder has to be empty. `other`: the folder that it has been compared with, and
+    /// the place there where nothing may be.
+    Delete { path: PathBuf, root: PathBuf, seen: Option<Stamp>, other: Option<(PathBuf, PathBuf)> },
 }
 
 /// Changes of attributes; `None` leaves the value alone.
@@ -281,7 +289,8 @@ pub enum Job {
     VerifyChecksum(PathBuf),
     Split { file: PathBuf, dest: PathBuf, part: u64 },
     Combine { first: PathBuf, target: PathBuf },
-    Sync(Vec<SyncStep>),
+    /// `trash`: what is deleted goes to the recycle bin, where there is one.
+    Sync { steps: Vec<SyncStep>, trash: bool },
     Attributes { paths: Vec<PathBuf>, change: AttrChange },
     /// Old and new names. Either all are renamed or none.
     Rename(Vec<(PathBuf, PathBuf)>),
@@ -315,7 +324,7 @@ impl Job {
             Job::VerifyChecksum(_) => "Verifying checksums",
             Job::Split { .. } => "Splitting",
             Job::Combine { .. } => "Combining",
-            Job::Sync(_) => "Synchronizing",
+            Job::Sync { .. } => "Synchronizing",
             Job::Attributes { .. } => "Changing attributes",
             Job::Rename(_) => "Renaming",
         })
@@ -386,6 +395,7 @@ impl Op {
             several: AtomicBool::new(true),
             options: OnceLock::new(),
             filter: OnceLock::new(),
+            agreed: Default::default(),
             items: Mutex::default(),
             remember: record.is_some(),
             cut: AtomicBool::new(false),
@@ -856,6 +866,10 @@ impl Ctx {
                 return Ok(ExistsChoice::Skip);
             }
             let mut policy = lock(&self.shared.rules).exists[class];
+            let agreed = lock(&self.shared.agreed).remove(&target).is_some_and(|s| s == seen);
+            if agreed {
+                policy = Exists::Overwrite;
+            }
             if policy == Exists::Ask {
                 let q = self.taken_name(source, old.clone(), verdict)?;
                 let Some(answer) = self.ask_unless(q, |r| r.exists[class] != Exists::Ask)? else { continue };
@@ -885,7 +899,7 @@ impl Ctx {
                     _ => return Ok(ExistsChoice::Skip),
                 }
             }
-            let unasked = lock(&self.shared.rules).exists[class] != Exists::Ask;
+            let unasked = agreed || lock(&self.shared.rules).exists[class] != Exists::Ask;
             let mut seen = Some(seen);
             let write = match policy {
                 Exists::Overwrite => true,
@@ -1275,7 +1289,7 @@ fn run(ctx: &mut Ctx, job: Job) -> Result<(), Cancelled> {
         Job::VerifyChecksum(file) => checksum::verify(ctx, &file),
         Job::Split { file, dest, part } => split(ctx, &file, &dest, part),
         Job::Combine { first, target } => combine(ctx, &first, &target),
-        Job::Sync(steps) => sync(ctx, steps),
+        Job::Sync { steps, trash } => sync(ctx, steps, trash),
         Job::Attributes { paths, change } => {
             for p in paths {
                 change_attrs(ctx, &p, &change)?;
@@ -2742,14 +2756,19 @@ fn combine(ctx: &mut Ctx, first: &Path, target: &Path) -> Result<(), Cancelled> 
     }
 }
 
-fn sync(ctx: &mut Ctx, steps: Vec<SyncStep>) -> Result<(), Cancelled> {
-    // The user has already confirmed each pair.
-    ctx.set_exists(Exists::Overwrite);
+fn sync(ctx: &mut Ctx, steps: Vec<SyncStep>, trash: bool) -> Result<(), Cancelled> {
     let mut found = Found::default();
     // The compared folders, for links that lead from one place in them to another.
     let mut roots: Vec<links::Root> = Vec::new();
     for s in &steps {
-        let SyncStep::Copy { from, to, root } = s else { continue };
+        let SyncStep::Copy { from, to, root, to_seen, .. } = s else {
+            found.files += 1;
+            continue;
+        };
+        // The user has already confirmed each pair.
+        if let Some(seen) = to_seen {
+            lock(&ctx.shared.agreed).insert(to.clone(), seen.clone());
+        }
         scan(ctx, from, &mut found)?;
         let depth = links::under(to, root).map(|rest| rest.components().count());
         if let Some(top) = depth.and_then(|n| from.ancestors().nth(n)) {
@@ -2758,49 +2777,130 @@ fn sync(ctx: &mut Ctx, steps: Vec<SyncStep>) -> Result<(), Cancelled> {
             }
         }
     }
+    ctx.shared.many.store(true, Ordering::Relaxed);
     let mut plan = Plan::new(std::mem::take(&mut found.links), roots);
     plan.mirror = true;
     let keep = ask_links(ctx, &plan, Path::new(""), false, true)?;
     let _ = ctx.shared.links.set(plan);
     ctx.set_totals(found.files, found.bytes);
-    let res = sync_steps(ctx, &steps);
+    let res = sync_steps(ctx, &steps, trash);
     put_back(ctx);
     mend_links(ctx, false, keep, res.is_err());
     res
 }
 
-fn sync_steps(ctx: &mut Ctx, steps: &[SyncStep]) -> Result<(), Cancelled> {
-    // A folder may have to go before a file with its name comes.
+fn sync_steps(ctx: &mut Ctx, steps: &[SyncStep], trash: bool) -> Result<(), Cancelled> {
     let is_copy = |s: &SyncStep| matches!(s, SyncStep::Copy { .. });
     for part in steps.chunk_by(|a, b| is_copy(a) == is_copy(b)) {
+        if !is_copy(&part[0]) {
+            // One after the other: each is looked at again right before.
+            for s in part {
+                ctx.check()?;
+                match s {
+                    SyncStep::Folder { from, to, root } => sync_folder(ctx, from, to, root)?,
+                    SyncStep::Delete { path, root, seen, other } => sync_delete(ctx, path, root, seen.as_ref(), other.as_ref(), trash)?,
+                    SyncStep::Copy { .. } => {}
+                }
+            }
+            continue;
+        }
         let places = part.iter().flat_map(|s| match s {
             SyncStep::Copy { from, to, .. } => vec![&**from, &**to],
-            SyncStep::Delete { path, .. } => vec![&**path],
+            _ => vec![],
         });
         with_crew(ctx, threads_for(places), |ctx, crew| {
             for s in part {
-                match s {
-                    SyncStep::Copy { from, to, root } => {
-                        if leaves(ctx, root, to) {
-                            continue;
-                        }
-                        if let Some(dir) = to.parent() {
-                            if ctx.attempt_io(dir, || fs::create_dir_all(dir))?.is_none() {
-                                continue;
-                            }
-                        }
-                        copy_item(ctx, crew, from, to, false, None)?;
-                    }
-                    SyncStep::Delete { path, root } => {
-                        if !leaves(ctx, root, path) {
-                            delete_item(ctx, crew, path, false, None)?;
-                        }
+                let SyncStep::Copy { from, to, root, from_seen, .. } = s else { continue };
+                ctx.doing = (from.clone(), to.clone());
+                if leaves(ctx, root, to) {
+                    continue;
+                }
+                if from_seen.is_some() && Stamp::of(from) != *from_seen {
+                    ctx.fail(from, &changed_since());
+                    continue;
+                }
+                if let Some(dir) = fs::parent(to) {
+                    if ctx.attempt_io(dir, || fs::create_dir_all(dir))?.is_none() {
+                        continue;
                     }
                 }
+                copy_item(ctx, crew, from, to, false, None)?;
             }
             Ok(())
         })?;
     }
+    Ok(())
+}
+
+fn changed_since() -> io::Error {
+    io::Error::other(tr("It has changed since the comparison; compare the folders again"))
+}
+
+fn sync_folder(ctx: &mut Ctx, from: &Path, to: &Path, root: &Path) -> Result<(), Cancelled> {
+    ctx.start_file(from, to, 0);
+    ctx.doing = (from.to_path_buf(), to.to_path_buf());
+    if !leaves(ctx, root, to) {
+        let made = ctx.attempt_io(to, || match fs::create_dir_all(to) {
+            Err(_) if fs::is_dir(to) => Ok(()),
+            r => r,
+        })?;
+        if made.is_some() {
+            if let Ok(meta) = fs::symlink_metadata(from) {
+                let _ = fsutil::copy_attributes(from, to, &meta);
+            }
+            ctx.remember(Item::new(Did::Folder, from, to));
+        }
+    }
+    ctx.finish_file();
+    Ok(())
+}
+
+/// What is only on one side goes, if that is still so.
+fn sync_delete(
+    ctx: &mut Ctx,
+    path: &Path,
+    root: &Path,
+    seen: Option<&Stamp>,
+    other: Option<&(PathBuf, PathBuf)>,
+    trash: bool,
+) -> Result<(), Cancelled> {
+    ctx.start_file(path, Path::new(""), 0);
+    ctx.doing = (path.to_path_buf(), PathBuf::new());
+    if leaves(ctx, root, path) {
+        return Ok(());
+    }
+    if let Some((folder, there)) = other {
+        // On a disk that has gone nothing is found either.
+        let missing = |p: &Path| fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+        if !missing(there) || fs::read_dir(folder).is_err() {
+            ctx.fail(path, &changed_since());
+            return Ok(());
+        }
+    }
+    let Some(now) = Stamp::of(path) else {
+        ctx.finish_file();
+        return Ok(());
+    };
+    if seen.is_some_and(|s| *s != now) {
+        ctx.fail(path, &changed_since());
+        return Ok(());
+    }
+    let done = if now.is_dir() {
+        // Something has come or has stayed.
+        if fs::read_dir(path).is_ok_and(|mut d| d.next().is_some()) {
+            ctx.omit("The folder is not empty, so it stays", path);
+            return Ok(());
+        }
+        ctx.attempt_io(path, || fsutil::remove_dir(path))?
+    } else if trash && !fs::is_remote(path) {
+        ctx.attempt_io(path, || trash::delete(path).map_err(|e| io::Error::other(e.to_string())))?
+    } else {
+        ctx.attempt_io(path, || fsutil::remove_file(path))?
+    };
+    if done.is_some() {
+        ctx.remember(Item::new(Did::Deleted, path, Path::new("")));
+    }
+    ctx.finish_file();
     Ok(())
 }
 

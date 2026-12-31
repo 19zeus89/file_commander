@@ -539,9 +539,10 @@ impl App {
                 0 => String::new(),
                 n => format!(", {}: {n}", tr("not shown")),
             };
+            let only = if tab.only_marked { format!("{}  ·  ", tr("Only the selected files are shown")) } else { String::new() };
             let status = if tab.has_selection() {
                 format!(
-                    "{}: {files} {} / {}, {dirs} {} / {}, {} / {}{unseen}",
+                    "{only}{}: {files} {} / {}, {dirs} {} / {}, {} / {}{unseen}",
                     tr("Selected"),
                     t.sel_files,
                     t.files,
@@ -551,7 +552,7 @@ impl App {
                     set.size(t.size)
                 )
             } else {
-                format!("{files}: {}, {dirs}: {}, {}{unseen}", t.files, t.dirs, set.size(t.size))
+                format!("{only}{files}: {}, {dirs}: {}, {}{unseen}", t.files, t.dirs, set.size(t.size))
             };
             let facts = tab.current().map(|e| crate::facts::of(e, &tab.location, |n| set.size(n)));
             let far = fs::computer(&tab.location.work_dir());

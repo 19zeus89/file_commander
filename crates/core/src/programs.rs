@@ -125,10 +125,14 @@ mod os {
                 let kind = if save { &FileSaveDialog } else { &FileOpenDialog };
                 let dialog: IFileDialog = CoCreateInstance(kind, None, CLSCTX_ALL)?;
                 dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)?;
-                let (name, mask) = (HSTRING::from(extension), HSTRING::from(format!("*.{extension}")));
+                // Without an extension all files are shown.
+                let any = if extension.is_empty() { "*" } else { extension };
+                let (name, mask) = (HSTRING::from(extension), HSTRING::from(format!("*.{any}")));
                 let kinds = [Common::COMDLG_FILTERSPEC { pszName: PCWSTR(mask.as_ptr()), pszSpec: PCWSTR(mask.as_ptr()) }];
                 dialog.SetFileTypes(&kinds)?;
-                dialog.SetDefaultExtension(&name)?;
+                if !extension.is_empty() {
+                    dialog.SetDefaultExtension(&name)?;
+                }
                 if let Some(file) = start.file_name() {
                     dialog.SetFileName(&HSTRING::from(file))?;
                 }

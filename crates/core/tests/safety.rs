@@ -398,10 +398,10 @@ fn synchronizing_stays_in_the_folder() {
     d.link("r/x", "outside");
     let (root, x) = (d.p("r"), d.p("r/x"));
     let steps = vec![
-        SyncStep::Copy { from: d.p("l/x/a"), to: x.join("a"), root: root.clone() },
-        SyncStep::Delete { path: x.join("b"), root },
+        SyncStep::Copy { from: d.p("l/x/a"), to: x.join("a"), root: root.clone(), from_seen: None, to_seen: None },
+        SyncStep::Delete { path: x.join("b"), root, seen: None, other: None },
     ];
-    let p = talk(Job::Sync(steps), |q| panic!("{q:?}"));
+    let p = talk(Job::Sync { steps, trash: false }, |q| panic!("{q:?}"));
     assert_eq!(p.errors.len(), 2, "{p:?}");
     assert_eq!((d.get("outside/a"), d.get("outside/b")), ("guard".into(), "guard".into()));
 }

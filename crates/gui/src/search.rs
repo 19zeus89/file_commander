@@ -5,9 +5,9 @@ use crate::tools::{new_window, window};
 use crate::viewer::forget;
 use commander_core::config::Template;
 use commander_core::drives::DriveKind;
-use commander_core::search::{self, Found, Query, Search};
+use commander_core::search::{self, Found, Query, Search, Sieve};
 use commander_core::{format, fs, tr, vfs, Entry, Location};
-use commander_ui::{SearchAttribute, SearchCard, SearchForm, SearchPlace, SearchRow, SearchWindow};
+use commander_ui::{SearchAttribute, SearchCard, SearchForm, SearchPlace, SearchRow, SearchSkip, SearchWindow};
 use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -16,35 +16,86 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The rows are made only for the part of the list that is seen.
-#[derive(Default)]
 struct Rows {
     found: RefCell<Vec<Found>>,
+    /// Those that the filter lets through, as indices.
+    shown: RefCell<Vec<usize>>,
+    sieve: RefCell<Sieve>,
     /// The folder that is searched; the rows show the folders below it.
     root: RefCell<PathBuf>,
     notify: ModelNotify,
 }
 
 impl Rows {
+    fn new() -> Rows {
+        Rows {
+            found: Default::default(),
+            shown: Default::default(),
+            sieve: RefCell::new(Sieve::new("", 0)),
+            root: Default::default(),
+            notify: Default::default(),
+        }
+    }
+
     fn clear(&self) {
         self.found.borrow_mut().clear();
+        self.shown.borrow_mut().clear();
         self.notify.reset();
+    }
+
+    fn total(&self) -> usize {
+        self.found.borrow().len()
+    }
+
+    fn get(&self, row: usize) -> Option<Found> {
+        self.found.borrow().get(*self.shown.borrow().get(row)?).cloned()
+    }
+
+    /// Those that are shown.
+    fn all(&self) -> Vec<Found> {
+        let found = self.found.borrow();
+        self.shown.borrow().iter().map(|i| found[*i].clone()).collect()
+    }
+
+    /// The numbers of all from `from` on that the filter lets through.
+    fn sifted(&self, from: usize) -> Vec<usize> {
+        let (found, sieve) = (self.found.borrow(), self.sieve.borrow());
+        (from..found.len()).filter(|i| sieve.is_open() || sieve.lets(&found[*i])).collect()
     }
 
     /// All of them in the final order. Tells where the row `at` is now.
     fn replace(&self, all: Vec<Found>, at: usize) -> usize {
-        let key = |f: &Found| (f.path.clone(), f.inner.clone());
-        let old = self.found.borrow().get(at).map(key);
-        let new = old.and_then(|k| all.iter().position(|f| key(f) == k)).unwrap_or(0);
+        let old = self.get(at);
         *self.found.borrow_mut() = all;
+        self.follow(old)
+    }
+
+    /// Another filter; nobody asks the disk.
+    fn sift(&self, sieve: Sieve, at: usize) -> usize {
+        let old = self.get(at);
+        *self.sieve.borrow_mut() = sieve;
+        self.follow(old)
+    }
+
+    fn follow(&self, old: Option<Found>) -> usize {
+        let shown = self.sifted(0);
+        let new = {
+            let found = self.found.borrow();
+            let same = |o: &Found, i: usize| found[i].path == o.path && found[i].inner == o.inner;
+            old.and_then(|o| shown.iter().position(|i| same(&o, *i))).unwrap_or(0)
+        };
+        *self.shown.borrow_mut() = shown;
         self.notify.reset();
         new
     }
 
     fn extend(&self, more: Vec<Found>) {
-        let at = self.found.borrow().len();
-        let count = more.len();
+        let from = self.total();
+        self.found.borrow_mut().extend(more);
+        let new = self.sifted(from);
+        let (at, count) = (self.row_count(), new.len());
         if count > 0 {
-            self.found.borrow_mut().extend(more);
+            self.shown.borrow_mut().extend(new);
             self.notify.row_added(at, count);
         }
     }
@@ -68,16 +119,20 @@ impl Model for Rows {
     type Data = SearchRow;
 
     fn row_count(&self) -> usize {
-        self.found.borrow().len()
+        self.shown.borrow().len()
     }
 
     fn row_data(&self, row: usize) -> Option<SearchRow> {
         let found = self.found.borrow();
-        let f = found.get(row)?;
+        let f = found.get(*self.shown.borrow().get(row)?)?;
+        let mut path = f.show();
+        if let Some(n) = f.depth() {
+            path += &format!("   ·   {}: {n}", tr("Level inside of the archive"));
+        }
         Some(SearchRow {
             name: f.name().into(),
             folder: self.folder_of(f).into(),
-            path: f.show().into(),
+            path: path.into(),
             size: if f.is_dir { tr("Folder") } else { format::human(f.size) }.into(),
             date: format::date(f.modified).into(),
             group: f.group as i32,
@@ -110,7 +165,9 @@ pub struct SearchTool {
     selected: Vec<PathBuf>,
     folder: String,
     /// The conditions of what is shown.
-    last: RefCell<(Query, bool)>,
+    last: RefCell<Last>,
+    /// What the search has said at its end.
+    result: RefCell<String>,
     timer: Timer,
 }
 
@@ -118,6 +175,15 @@ window!(SearchTool, SearchWindow, (880, 760), |this| {
     this.timer.stop();
     this.search.take();
 });
+
+/// A search that can be repeated.
+#[derive(Clone, Default)]
+struct Last {
+    query: Query,
+    only_selected: bool,
+    /// Only these were searched.
+    among: Option<Arc<Vec<Found>>>,
+}
 
 fn list<S: Into<SharedString>>(items: impl IntoIterator<Item = S>) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from_iter(items.into_iter().map(Into::into)))
@@ -130,6 +196,9 @@ fn form(q: &Query) -> SearchForm {
     SearchForm {
         masks: q.masks.as_str().into(),
         name_regex: q.name_regex,
+        stem: q.stem,
+        kind: q.kind.min(2) as i32,
+        links: q.links.min(2) as i32,
         folder: q.folder.as_str().into(),
         only_selected: false,
         archives: q.archives,
@@ -174,6 +243,9 @@ fn query(f: &SearchForm) -> Query {
         folder: f.folder.to_string(),
         masks: f.masks.to_string(),
         name_regex: f.name_regex,
+        stem: f.stem,
+        kind: index(f.kind),
+        links: index(f.links),
         archives: f.archives,
         hidden: f.hidden,
         depth: index(f.depth).checked_sub(1),
@@ -237,7 +309,7 @@ pub fn open(app: &Rc<App>) {
     win.set_time_units(list(search::TIME_UNITS.map(tr)));
     win.set_size_units(list(search::SIZE_UNITS.map(tr)));
     crate::calendar::connect(&win);
-    let rows = Rc::new(Rows::default());
+    let rows = Rc::new(Rows::new());
     win.set_results(ModelRc::from(rows.clone()));
     let t = Rc::new(SearchTool {
         id: next_id(),
@@ -249,6 +321,7 @@ pub fn open(app: &Rc<App>) {
         selected,
         folder,
         last: Default::default(),
+        result: Default::default(),
         timer: Timer::default(),
     });
     t.show_query(&Query { folder: t.folder.clone(), archives: in_archive, ..Default::default() });
@@ -265,7 +338,20 @@ pub fn open(app: &Rc<App>) {
             });
         }};
     }
-    on!(on_run, |me| me.start());
+    on!(on_run, |me| me.start(None));
+    on!(on_run_among, |me| {
+        let these = Arc::new(me.rows.all());
+        me.start(Some(these));
+    });
+    on!(on_repeat, |me| {
+        let last = me.last.borrow().clone();
+        me.show_query(&last.query);
+        let mut form = me.win.get_form();
+        form.only_selected = last.only_selected;
+        me.win.set_form(form);
+        me.start(last.among);
+    });
+    on!(on_sift, |me| me.sift());
     on!(on_enter, |me| me.enter());
     on!(on_stop, |me| if let Some(s) = me.search.borrow().as_ref() { s.stop() });
     on!(on_reset, |me| {
@@ -463,8 +549,8 @@ impl SearchTool {
     fn show_card(&self, scanned: u64, current: &str) {
         let Some(app) = self.app.upgrade() else { return };
         let running = self.win.get_running();
-        let found = self.rows.row_count();
-        let q = &self.last.borrow().0;
+        let found = self.rows.total();
+        let q = &self.last.borrow().query;
         let what = if q.with_text { format!("{}, \"{}\"", q.masks, q.text) } else { q.masks.clone() };
         let stopped = self.search.borrow().as_ref().is_some_and(|s| s.is_stopped());
         let state = match (running, stopped) {
@@ -518,7 +604,8 @@ impl SearchTool {
         self.win.set_status(text.into());
     }
 
-    fn start(self: &Rc<Self>) {
+    /// `among`: only these are searched, not the folders.
+    fn start(self: &Rc<Self>, among: Option<Arc<Vec<Found>>>) {
         if self.win.get_running() {
             return;
         }
@@ -528,31 +615,47 @@ impl SearchTool {
         } else {
             split_folders(&q.folder).iter().map(|s| vfs::resolve_input(Path::new(""), s)).collect()
         };
-        if roots.is_empty() {
-            return self.fail(tr("Choose where to search"));
+        if among.is_none() {
+            if roots.is_empty() {
+                return self.fail(tr("Choose where to search"));
+            }
+            if let Some(bad) = roots.iter().find(|r| !fs::is_remote(r) && !r.exists()) {
+                return self.fail(format!("{}: {}", tr("The path does not exist"), fs::show(bad)));
+            }
         }
-        if let Some(bad) = roots.iter().find(|r| !fs::is_remote(r) && !r.exists()) {
-            return self.fail(format!("{}: {}", tr("The path does not exist"), fs::show(bad)));
-        }
-        let first = roots[0].clone();
-        let is_file = !fs::is_remote(&first) && first.is_file();
+        let first = roots.first().cloned().unwrap_or_default();
         let params = match q.params(roots) {
             Ok(p) => p,
             Err(e) => return self.fail(e),
         };
-        // ".." of the results leads there.
-        *self.rows.root.borrow_mut() = match first.parent() {
-            Some(p) if is_file || self.win.get_form().only_selected => p.to_path_buf(),
-            _ => first,
+        let params = match &among {
+            Some(found) => params.among(found.clone()),
+            None => {
+                let is_file = !fs::is_remote(&first) && first.is_file();
+                // ".." of the results leads there.
+                *self.rows.root.borrow_mut() = match first.parent() {
+                    Some(p) if is_file || self.win.get_form().only_selected => p.to_path_buf(),
+                    _ => first,
+                };
+                params
+            }
         };
         if let Some(app) = self.app.upgrade() {
             app.cfg.borrow_mut().remember_search(&q);
         }
         self.show_history();
-        *self.last.borrow_mut() = (q, self.win.get_form().only_selected);
+        *self.last.borrow_mut() = Last { query: q, only_selected: self.win.get_form().only_selected, among };
         *self.search.borrow_mut() = Some(Search::start(params));
         self.rows.clear();
+        // The new results are not hidden by the filter of the old ones.
+        self.win.set_sieve(SharedString::new());
+        self.win.set_sieve_kind(0);
+        *self.rows.sieve.borrow_mut() = Sieve::new("", 0);
         self.win.set_found(0);
+        self.win.set_total(0);
+        self.win.set_skipped(0);
+        self.win.set_showing_skips(false);
+        self.win.set_can_repeat(true);
         self.win.set_current(0);
         self.win.set_moved(false);
         self.win.set_running(true);
@@ -566,15 +669,19 @@ impl SearchTool {
     }
 
     fn enter(self: &Rc<Self>) {
-        if self.rows.row_count() == 0 || (self.query(), self.win.get_form().only_selected) != *self.last.borrow() {
-            self.start();
+        let same = {
+            let last = self.last.borrow();
+            last.query == self.query() && last.only_selected == self.win.get_form().only_selected
+        };
+        if self.rows.total() == 0 || !same {
+            self.start(None);
         } else {
             self.go(self.win.get_current());
         }
     }
 
     fn poll(&self) {
-        let known = self.rows.row_count();
+        let known = self.rows.total();
         let Some(s) = self.search.borrow().as_ref().map(|s| s.poll(known)) else { return };
         if s.finished {
             let new = self.rows.replace(s.found, self.win.get_current().max(0) as usize);
@@ -587,14 +694,31 @@ impl SearchTool {
         } else {
             self.rows.extend(s.found);
         }
-        let count = self.rows.row_count();
-        self.win.set_found(count as i32);
-        let total = format!("{}: {count}", tr("Found"));
+        self.win.set_found(self.rows.row_count() as i32);
+        self.win.set_total(self.rows.total() as i32);
+        self.win.set_skipped(s.skipped as i32);
+        let total = format!("{}: {}", tr("Found"), self.rows.total());
         if s.finished {
             self.timer.stop();
             self.win.set_running(false);
-            let total = format!("{total}, {}: {}", tr("checked"), s.scanned);
-            self.say(if s.stopped { format!("{}. {total}", tr("The search was stopped")) } else { total });
+            let skips = self.search.borrow().as_ref().map(|s| s.skipped()).unwrap_or_default();
+            let root = fs::show(&self.rows.root.borrow());
+            let skips = skips.into_iter().map(|s| {
+                let below = s.path.strip_prefix(&*root).map(|p| p.trim_start_matches(['/', '\\'])).filter(|p| !p.is_empty());
+                SearchSkip { path: below.unwrap_or(&s.path).into(), why: s.why.lines().collect::<Vec<_>>().join(" ").into() }
+            });
+            self.win.set_skips(ModelRc::new(VecModel::from_iter(skips)));
+            let mut text = format!("{total}, {}: {}", tr("checked"), s.scanned);
+            if s.stopped {
+                text = format!("{}. {text}", tr("The search was stopped"));
+            }
+            if self.last.borrow().among.is_some() {
+                text += &format!("  ·  {}", tr("only among the earlier results"));
+            }
+            // From now on it is only a list, the files may change.
+            text += &format!("  ·  {}: {}", tr("The list is as of"), format::date(Some(std::time::SystemTime::now())));
+            *self.result.borrow_mut() = text;
+            self.tell();
         } else {
             self.say(format!("{total}   {}", s.current));
         }
@@ -603,8 +727,28 @@ impl SearchTool {
         }
     }
 
+    /// The line with the result of the search.
+    fn tell(&self) {
+        let (shown, total) = (self.rows.row_count(), self.rows.total());
+        let mut text = self.result.borrow().clone();
+        if shown < total {
+            text = format!("{}: {shown}  ·  {text}", tr("Shown by the filter"));
+        }
+        self.say(text);
+    }
+
+    fn sift(&self) {
+        let sieve = Sieve::new(&self.win.get_sieve(), self.win.get_sieve_kind().max(0) as usize);
+        let new = self.rows.sift(sieve, self.win.get_current().max(0) as usize);
+        self.win.set_found(self.rows.row_count() as i32);
+        self.win.invoke_follow(new as i32);
+        if !self.win.get_running() {
+            self.tell();
+        }
+    }
+
     fn at(&self, i: i32) -> Option<Found> {
-        self.rows.found.borrow().get(usize::try_from(i).ok()?).cloned()
+        self.rows.get(usize::try_from(i).ok()?)
     }
 
     fn go(self: &Rc<Self>, i: i32) {
@@ -640,7 +784,7 @@ impl SearchTool {
         let Some(app) = self.app.upgrade() else { return };
         let location = Location::Results {
             title: format!("{}: {}", tr("Search results"), self.win.get_form().masks),
-            items: Arc::new(Found::paths(&self.rows.found.borrow())),
+            items: Arc::new(Found::paths(&self.rows.all())),
             origin: self.rows.root.borrow().clone(),
         };
         app.go(app.active.get(), location, None);
@@ -661,6 +805,9 @@ mod tests {
             folder: "a;b".into(),
             masks: "x".into(),
             name_regex: true,
+            stem: true,
+            kind: 2,
+            links: 1,
             archives: true,
             hidden: false,
             depth: Some(0),
@@ -682,6 +829,22 @@ mod tests {
         };
         assert_eq!(query(&form(&q)), q);
         assert_eq!(query(&form(&Query::default())), Query::default());
+    }
+
+    /// The filter hides rows, and the cursor stays on its file.
+    #[test]
+    fn results_are_sifted() {
+        let file = |p: &str| Found { path: p.into(), inner: None, size: 0, modified: None, is_dir: false, group: 0 };
+        let rows = Rows::new();
+        rows.extend(vec![file("/x/one.txt"), file("/y/one.txt")]);
+        assert_eq!(rows.sift(Sieve::new("y", 0), 1), 0);
+        rows.extend(vec![file("/x/two.txt"), file("/y/two.txt")]);
+        let names = |r: &Rows| r.all().iter().map(|f| f.path.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!((names(&rows), rows.total()), (vec!["/y/one.txt".into(), "/y/two.txt".into()], 4));
+        assert_eq!(rows.get(1).unwrap().path, PathBuf::from("/y/two.txt"));
+        assert_eq!(rows.sift(Sieve::new("", 0), 1), 3);
+        assert_eq!(rows.sift(Sieve::new("nothing", 0), 3), 0);
+        assert!(rows.get(0).is_none());
     }
 
     #[test]

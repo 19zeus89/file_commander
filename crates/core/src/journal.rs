@@ -223,7 +223,7 @@ impl Record {
             Job::DeleteInArchive { file, picks } => (Kind::Other, "Deleting", file.clone(), picks.len(), none()),
             Job::Split { file, dest, .. } => (Kind::Other, "Splitting", file.clone(), 1, dest.clone()),
             Job::Combine { first, target } => (Kind::Other, "Combining", first.clone(), 1, target.clone()),
-            Job::Sync(steps) => (Kind::Other, "Synchronizing", none(), steps.len(), none()),
+            Job::Sync { steps, .. } => (Kind::Other, "Synchronizing", none(), steps.len(), none()),
             Job::Attributes { paths, .. } => (Kind::Other, "Changing attributes", first(paths), paths.len(), none()),
             Job::Undo(undo) => {
                 let first = undo.renames.iter().chain(&undo.moves).chain(&undo.aside).map(|p| &p.0).chain(&undo.copies).next();

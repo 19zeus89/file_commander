@@ -631,13 +631,27 @@ impl TextDoc {
         self.write(path, false).inspect_err(|_| self.seen = seen)
     }
 
-    fn write(&mut self, path: &Path, over: bool) -> io::Result<()> {
-        let mut text = self.text.replace("\r\n", "\n");
+    /// The text with the ends of its lines, as they would be written.
+    pub fn raw(&self) -> String {
+        let text = self.text.replace("\r\n", "\n");
         match &self.mixed {
-            Some(old) => text = with_ends(old, &text, self.crlf),
-            None if self.crlf => text = text.replace('\n', "\r\n"),
-            None => {}
+            Some(old) => with_ends(old, &text, self.crlf),
+            None if self.crlf => text.replace('\n', "\r\n"),
+            None => text,
         }
+    }
+
+    /// Writes this text with the ends that its lines have, instead of the own one.
+    /// `over`: whatever is there now goes.
+    pub fn save_raw(&mut self, path: &Path, raw: String, over: bool) -> io::Result<()> {
+        self.put(path, raw, over)
+    }
+
+    fn write(&mut self, path: &Path, over: bool) -> io::Result<()> {
+        self.put(path, self.raw(), over)
+    }
+
+    fn put(&mut self, path: &Path, text: String, over: bool) -> io::Result<()> {
         let mut out = Vec::new();
         match self.encoding {
             "UTF-16LE" => {
@@ -687,7 +701,7 @@ impl TextDoc {
 
 /// Every line that was there keeps its end. A changed one has that of the line before
 /// the change, and an additional one that of its neighbour.
-fn with_ends(old: &str, new: &str, crlf: bool) -> String {
+pub(crate) fn with_ends(old: &str, new: &str, crlf: bool) -> String {
     let split = |text: &str| text.split('\n').count();
     let mut before: Vec<(&str, Option<bool>)> = Vec::with_capacity(split(old));
     for line in old.split('\n') {

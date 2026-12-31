@@ -32,7 +32,13 @@ pub struct Query {
     pub folder: String,
     pub masks: String,
     pub name_regex: bool,
+    /// The masks are for the name without its extension.
+    pub stem: bool,
+    /// Files and folders, only files, only folders.
+    pub kind: usize,
     pub archives: bool,
+    /// Links to folders: not followed, only inside of the searched folders, everywhere.
+    pub links: usize,
     pub hidden: bool,
     /// How many levels below the folder are looked at.
     pub depth: Option<usize>,
@@ -85,7 +91,10 @@ impl Default for Query {
             folder: String::new(),
             masks: "*".into(),
             name_regex: false,
+            stem: false,
+            kind: 0,
             archives: false,
+            links: 0,
             hidden: true,
             depth: None,
             with_text: false,
@@ -129,7 +138,11 @@ impl Query {
         let mut p = Params {
             roots,
             names: Names::new(&self.masks, self.name_regex)?,
+            stem: self.stem,
+            kind: self.kind,
             archives: self.archives && !self.duplicates,
+            links: self.links,
+            among: None,
             hidden: self.hidden,
             depth: self.depth,
             content: None,
@@ -302,7 +315,12 @@ struct Same {
 pub struct Params {
     roots: Vec<PathBuf>,
     names: Names,
+    stem: bool,
+    kind: usize,
     archives: bool,
+    links: usize,
+    /// Only these are looked at, as they are now.
+    among: Option<Arc<Vec<Found>>>,
     hidden: bool,
     depth: Option<usize>,
     content: Option<Arc<Content>>,
@@ -313,6 +331,60 @@ pub struct Params {
     max_size: Option<u64>,
     attributes: [Option<bool>; 7],
     same: Option<Same>,
+}
+
+impl Params {
+    /// Searches only what has been found before.
+    pub fn among(mut self, found: Arc<Vec<Found>>) -> Params {
+        // What is in an archive that was found has not been found.
+        self.archives = false;
+        self.among = Some(found);
+        self
+    }
+}
+
+/// What has not been looked at, and why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Skipped {
+    pub path: String,
+    pub why: String,
+}
+
+/// More of them are only counted.
+const SKIPPED: usize = 10_000;
+
+/// Chooses among the results without looking at the disk.
+#[derive(Clone, Debug)]
+pub struct Sieve {
+    /// Files and folders, only files, only folders.
+    kind: usize,
+    text: String,
+    masks: Option<MaskList>,
+}
+
+impl Sieve {
+    /// `*` and `?` make it a mask for names, anything else is a part of the path.
+    pub fn new(text: &str, kind: usize) -> Sieve {
+        let text = text.trim();
+        let masks = text.contains(['*', '?']).then(|| MaskList::new(text, false));
+        Sieve { kind, text: text.to_lowercase(), masks }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.kind == 0 && self.text.is_empty()
+    }
+
+    pub fn lets(&self, f: &Found) -> bool {
+        let kind = match self.kind {
+            1 => !f.is_dir,
+            2 => f.is_dir,
+            _ => true,
+        };
+        kind && match &self.masks {
+            Some(m) => m.matches(&f.name()),
+            None => self.text.is_empty() || f.show().to_lowercase().contains(&self.text),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -353,6 +425,11 @@ impl Found {
         }
     }
 
+    /// How deep it lies inside of its archive; 1 is the top.
+    pub fn depth(&self) -> Option<usize> {
+        self.inner.as_ref().map(|i| i.trim_matches('/').split('/').count())
+    }
+
     /// What a panel can show.
     pub fn paths(all: &[Found]) -> Vec<PathBuf> {
         let mut seen = HashSet::new();
@@ -368,6 +445,8 @@ pub struct Status {
     pub finished: bool,
     /// The user has ended it, so there may be more.
     pub stopped: bool,
+    /// How many places were not looked at, see [`Search::skipped`].
+    pub skipped: usize,
 }
 
 /// The threads find the files in any order; this one is always the same: by
@@ -384,6 +463,7 @@ fn in_order(found: &mut [Found]) {
 /// A search running in the background.
 pub struct Search {
     status: Arc<Mutex<Status>>,
+    skipped: Arc<Mutex<Vec<Skipped>>>,
     cancel: Arc<AtomicBool>,
     /// Equal files stand together.
     grouped: bool,
@@ -400,8 +480,12 @@ impl Search {
         let status = Arc::new(Mutex::new(Status::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let grouped = p.same.is_some();
+        let skipped = Arc::new(Mutex::new(Vec::new()));
         let w = Worker {
             params: p,
+            skipped: skipped.clone(),
+            visited: Mutex::default(),
+            links: Mutex::default(),
             all: Mutex::default(),
             status: status.clone(),
             cancel: cancel.clone(),
@@ -419,7 +503,12 @@ impl Search {
             s.finished = true;
             s.current.clear();
         });
-        Search { status, cancel, grouped }
+        Search { status, skipped, cancel, grouped }
+    }
+
+    /// What has not been looked at so far.
+    pub fn skipped(&self) -> Vec<Skipped> {
+        self.skipped.lock().unwrap().clone()
     }
 
     /// The user has ended it before it was ready.
@@ -448,6 +537,7 @@ impl Search {
                 current: s.current.clone(),
                 finished,
                 stopped,
+                skipped: s.skipped,
             };
             (status, s.finished || self.grouped)
         };
@@ -469,6 +559,12 @@ struct Worker {
     /// Those that may be equal, kept until the end.
     all: Mutex<Vec<Found>>,
     status: Arc<Mutex<Status>>,
+    skipped: Arc<Mutex<Vec<Skipped>>>,
+    /// Where the walk has been, if it follows links.
+    visited: Mutex<HashSet<PathBuf>>,
+    /// Links to folders and how deep they are. They wait until everything else has
+    /// been looked at, so that a file is found where it really is.
+    links: Mutex<Vec<(PathBuf, usize)>>,
     cancel: Arc<AtomicBool>,
     /// Belongs to the thread that reads a large file.
     large: Mutex<()>,
@@ -479,35 +575,106 @@ impl Worker {
         self.cancel.load(Ordering::Relaxed)
     }
 
+    fn skip(&self, path: String, why: String) {
+        if self.stopped() {
+            return;
+        }
+        self.status.lock().unwrap().skipped += 1;
+        let mut all = self.skipped.lock().unwrap();
+        if all.len() < SKIPPED {
+            all.push(Skipped { path, why });
+        }
+    }
+
     fn walk(&self) {
+        if let Some(found) = self.params.among.clone() {
+            return self.among(&found);
+        }
         for root in &self.params.roots {
-            let count = match self.params.content.is_some() || self.params.archives {
-                true => threads::reading(root),
-                false => 1,
-            };
-            if count == 1 {
-                self.root(root, &|job| self.work(job));
-                continue;
+            self.crew(root, &|give| self.root(root, give));
+        }
+        // The links in the targets of links come last again.
+        loop {
+            let next = std::mem::take(&mut *self.links.lock().unwrap());
+            if next.is_empty() || self.stopped() {
+                return;
             }
-            // Not many wait, so that the folder on the screen is the right one.
-            let (jobs, list): (SyncSender<Job>, Receiver<Job>) = sync_channel(count);
-            let list = Mutex::new(list);
-            std::thread::scope(|s| {
-                for _ in 0..count {
-                    s.spawn(|| {
-                        be_modest();
-                        loop {
-                            let job = list.lock().unwrap().recv();
-                            let Ok(job) = job else { return };
-                            self.work(job);
-                        }
-                    });
+            for (link, level) in next {
+                if let Err(why) = self.may_follow(&link) {
+                    self.skip(fs::show(&link), why);
+                    continue;
                 }
-                self.root(root, &|job| {
-                    let _ = jobs.send(job);
+                self.crew(&link, &|give| self.dir(&link, level, give));
+            }
+        }
+    }
+
+    /// Whether a link stays inside of the borders.
+    fn may_follow(&self, link: &Path) -> Result<(), String> {
+        let real = crate::fsutil::real_place(link).map_err(|e| crate::ops::describe(&e))?;
+        let inside = |r: &PathBuf| crate::fsutil::real_place(r).is_ok_and(|r| crate::fsutil::is_inside(&real, &r));
+        if self.params.links < 2 && !self.params.roots.iter().any(inside) {
+            return Err(tr("The link leads out of the searched folders"));
+        }
+        Ok(())
+    }
+
+    /// Several threads read the files that the walk through folders gives them.
+    fn crew(&self, place: &Path, walk: &dyn Fn(&dyn Fn(Job))) {
+        let count = match self.params.content.is_some() || self.params.archives {
+            true => threads::reading(place),
+            false => 1,
+        };
+        if count == 1 {
+            return walk(&|job| self.work(job));
+        }
+        // Not many wait, so that the folder on the screen is the right one.
+        let (jobs, list): (SyncSender<Job>, Receiver<Job>) = sync_channel(count);
+        let list = Mutex::new(list);
+        std::thread::scope(|s| {
+            for _ in 0..count {
+                s.spawn(|| {
+                    be_modest();
+                    loop {
+                        let job = list.lock().unwrap().recv();
+                        let Ok(job) = job else { return };
+                        self.work(job);
+                    }
                 });
-                drop(jobs);
+            }
+            walk(&|job| {
+                let _ = jobs.send(job);
             });
+            drop(jobs);
+        });
+    }
+
+    /// Looks once more at what has been found, as it is now.
+    fn among(&self, found: &[Found]) {
+        let mut packed: Vec<(&Path, HashSet<&str>)> = Vec::new();
+        let first = found.iter().find(|f| f.inner.is_none()).map(|f| f.path.clone()).unwrap_or_default();
+        self.crew(&first, &|give| {
+            for f in found.iter().filter(|f| f.inner.is_none()) {
+                if self.stopped() {
+                    return;
+                }
+                match Entry::from_path(&f.path) {
+                    Ok(e) => self.item(e, give),
+                    Err(e) => self.skip(f.show(), crate::ops::describe(&e)),
+                }
+            }
+        });
+        for f in found {
+            let Some(inner) = &f.inner else { continue };
+            match packed.iter_mut().rfind(|p| p.0 == f.path) {
+                Some(p) => _ = p.1.insert(inner),
+                None => packed.push((&f.path, HashSet::from([&**inner]))),
+            }
+        }
+        for (file, only) in packed {
+            if !self.stopped() {
+                self.archive(file, Some(&only));
+            }
         }
     }
 
@@ -520,7 +687,7 @@ impl Worker {
         match &job {
             Job::Text(e) if self.has_text(e) => self.add(e, None),
             Job::Text(_) => {}
-            Job::Archive(e) => self.archive(&e.path),
+            Job::Archive(e) => self.archive(&e.path, None),
         }
     }
 
@@ -537,21 +704,47 @@ impl Worker {
     }
 
     fn dir(&self, dir: &Path, level: usize, give: &dyn Fn(Job)) {
-        let Ok(items) = fs::read_dir(dir) else { return };
+        if self.params.links > 0 {
+            let real = crate::fsutil::real_place(dir).unwrap_or_else(|_| dir.to_path_buf());
+            if !self.visited.lock().unwrap().insert(real) {
+                return self.skip(fs::show(dir), tr("This folder has already been searched under another path"));
+            }
+        }
+        let items = match fs::read_dir(dir) {
+            Ok(i) => i,
+            Err(e) => return self.skip(fs::show(dir), crate::ops::describe(&e)),
+        };
         self.status.lock().unwrap().current = fs::show(dir);
         let mut subdirs = Vec::new();
-        for item in items.flatten() {
+        for item in items {
             if self.stopped() {
                 return;
             }
-            let Ok(meta) = item.metadata() else { continue };
+            let item = match item {
+                Ok(i) => i,
+                Err(e) => {
+                    self.skip(fs::show(dir), crate::ops::describe(&e));
+                    continue;
+                }
+            };
+            let meta = match item.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    self.skip(fs::show(&item.path()), crate::ops::describe(&e));
+                    continue;
+                }
+            };
             let real_dir = meta.is_dir() && !meta.file_type().is_symlink();
             let entry = Entry::from_item(&item, &meta, None);
             if entry.hidden && !self.params.hidden {
                 continue;
             }
-            if real_dir && self.params.depth.is_none_or(|d| level < d) && self.params.names.enters(&entry.name) {
-                subdirs.push(entry.path.clone());
+            if self.params.depth.is_none_or(|d| level < d) && self.params.names.enters(&entry.name) {
+                if real_dir {
+                    subdirs.push(entry.path.clone());
+                } else if self.params.links > 0 && entry.is_link() && fs::is_dir(&entry.path) {
+                    self.links.lock().unwrap().push((entry.path.clone(), level + 1));
+                }
             }
             self.item(entry, give);
         }
@@ -592,7 +785,12 @@ impl Worker {
     /// Everything that is known without reading the file.
     fn fits(&self, e: &Entry, packed: bool) -> bool {
         let p = &self.params;
-        if !p.names.matches(&e.name) {
+        // Folders have no extensions.
+        let name = match e.name.rfind('.') {
+            Some(dot) if p.stem && dot > 0 && !e.is_dir() => &e.name[..dot],
+            _ => &e.name,
+        };
+        if !p.names.matches(name) || p.kind == 1 && e.is_dir() || p.kind == 2 && !e.is_dir() {
             return false;
         }
         let only_files = p.min_size.is_some() || p.max_size.is_some() || p.content.is_some() || p.same.is_some();
@@ -616,21 +814,36 @@ impl Worker {
 
     fn has_text(&self, e: &Entry) -> bool {
         let Some(c) = self.params.content.clone() else { return true };
+        let file = &e.path;
         let test = || -> io::Result<bool> {
             if c.office.is_some() && is_office(&e.name) && c.in_office(File::open(&e.path)?, &self.cancel)? {
                 return Ok(true);
             }
             c.is_in(&mut File::open(&e.path)?, &self.cancel)
         };
-        // Nothing is known about a file that cannot be read.
-        test().is_ok_and(|found| found != c.without)
+        match test() {
+            Ok(found) => found != c.without,
+            // Nothing is known about a file that cannot be read.
+            Err(e) => {
+                self.skip(fs::show(file), crate::ops::describe(&e));
+                false
+            }
+        }
     }
 
-    fn archive(&self, file: &Path) {
+    /// `only`: just these of its files.
+    fn archive(&self, file: &Path, only: Option<&HashSet<&str>>) {
         self.status.lock().unwrap().current = fs::show(file);
-        let Ok(index) = archive::index(file) else { return };
+        let index = match archive::index(file) {
+            Ok(i) => i,
+            Err(e) => return self.skip(fs::show(file), crate::ops::describe(&e)),
+        };
+        let inside = |path: &str| format!("{}/{path}", fs::show(file)).replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR);
         let mut wanted = Vec::new();
-        for i in &index.items {
+        for i in index.items.iter().filter(|i| only.is_none_or(|o| o.contains(&*i.path))) {
+            if only.is_none() && !i.is_dir && archive::is_archive(Path::new(&i.path)) {
+                self.skip(inside(&i.path), tr("An archive inside of an archive is not searched"));
+            }
             let name = i.path.rsplit('/').next().unwrap_or(&i.path);
             let mut e = Entry::parent(PathBuf::from(&i.path));
             e.kind = if i.is_dir { crate::entry::Kind::Dir } else { crate::entry::Kind::File };
@@ -648,7 +861,7 @@ impl Worker {
         if wanted.is_empty() {
             return;
         }
-        let _ = archive::read_each(file, &|path| wanted.contains_key(path), &mut |path, data| {
+        let read = archive::read_each(file, &|path| wanted.contains_key(path), &mut |path, data| {
             if self.stopped() {
                 return false;
             }
@@ -663,11 +876,16 @@ impl Worker {
                 }
                 content.is_in(data, &cancel)
             };
-            if test().is_ok_and(|found| found != content.without) {
-                self.add(e, Some(file));
+            match test() {
+                Ok(found) if found != content.without => self.add(e, Some(file)),
+                Ok(_) => {}
+                Err(e) => self.skip(inside(path), crate::ops::describe(&e)),
             }
             true
         });
+        if let Err(e) = read {
+            self.skip(fs::show(file), crate::ops::describe(&e));
+        }
     }
 
     // ------------------------------------------------------------ Equal files
@@ -1006,7 +1224,7 @@ fn variant(text: &str, case: bool, code: Code) -> Option<String> {
 }
 
 /// "4D 5A ?? 00": bytes, `??` is any of them.
-fn hex_pattern(text: &str) -> Result<Bytes, String> {
+pub(crate) fn hex_pattern(text: &str) -> Result<Bytes, String> {
     let digits: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
     let mut pattern = String::from("(?s-u)");
     for pair in digits.chunks(2) {
@@ -1200,6 +1418,88 @@ mod tests {
         let mut found: Vec<String> = run(t.path(), q);
         found.sort();
         assert_eq!(found, ["a", "b"]);
+    }
+
+    fn shown(root: &Path, s: &Search) -> (Vec<String>, Vec<String>) {
+        while !s.poll(0).finished {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let root = crate::fs::show(root);
+        let short = |p: &str| p.trim_start_matches(&*root).trim_start_matches(['/', '\\']).replace('\\', "/");
+        let found = s.poll(0).found.iter().map(|f| short(&f.show())).collect();
+        let mut skipped: Vec<String> = s.skipped().iter().map(|f| short(&f.path)).collect();
+        skipped.sort();
+        (found, skipped)
+    }
+
+    #[test]
+    fn kinds_and_names_without_extension() {
+        let t = tempfile::tempdir().unwrap();
+        for name in ["data", "data.txt", "my.data"] {
+            put(t.path(), name, b"");
+        }
+        fs::create_dir(t.path().join("data.d")).unwrap();
+        let q = |masks: &str, kind: usize, stem: bool| {
+            run(t.path(), Query { masks: masks.into(), kind, stem, ..Default::default() })
+        };
+        assert_eq!(q("*data*", 0, false), ["data", "data.d", "data.txt", "my.data"]);
+        assert_eq!(q("*data*", 1, false), ["data", "data.txt", "my.data"]);
+        assert_eq!(q("*data*", 2, false), ["data.d"]);
+        assert_eq!(q("\"data\"", 0, true), ["data", "data.txt"]);
+        let end = Query { masks: "a$".into(), name_regex: true, stem: true, ..Default::default() };
+        assert_eq!(run(t.path(), end), ["data", "data.txt"]);
+    }
+
+    /// A cycle, a link that leads out, and one that leads to nothing.
+    #[test]
+    fn links_are_followed_only_if_wanted() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::create_dir_all(t.path().join("out")).unwrap();
+        put(&root.join("a"), "one.txt", b"");
+        put(&root.join("a/b"), "two.txt", b"");
+        put(&t.path().join("out"), "three.txt", b"");
+        crate::fsutil::tests::link_dir(&root, &root.join("a/b/up"));
+        crate::fsutil::tests::link_dir(&t.path().join("out"), &root.join("0out"));
+        crate::fsutil::tests::link_dir(&root, &t.path().join("out/back"));
+        let look = |links: usize, depth: Option<usize>| {
+            let q = Query { masks: "*.txt".into(), links, depth, ..Default::default() };
+            shown(&root, &Search::start(q.params(vec![root.clone()]).unwrap()))
+        };
+        let s = |all: &[&str]| all.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(look(0, None), (s(&["a/one.txt", "a/b/two.txt"]), s(&[])));
+        assert_eq!(look(1, None), (s(&["a/one.txt", "a/b/two.txt"]), s(&["0out", "a/b/up"])));
+        assert_eq!(look(2, None), (s(&["0out/three.txt", "a/one.txt", "a/b/two.txt"]), s(&["0out/back", "a/b/up"])));
+    }
+
+    /// Only among the found ones, also in archives; what has gone is named.
+    #[test]
+    fn among_the_found() {
+        let t = tempfile::tempdir().unwrap();
+        for (name, text) in [("a.txt", "needle"), ("b.txt", "nothing"), ("gone.txt", "needle"), ("c.md", "needle")] {
+            put(t.path(), name, text.as_bytes());
+        }
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(t.path().join("z.zip")).unwrap());
+        for (name, text) in [("d/in.txt", "needle"), ("d/no.txt", "-"), ("d/in.md", "needle"), ("more.zip", "?")] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        put(t.path(), "broken.zip", b"no archive");
+        let q = Query { masks: "*.txt".into(), archives: true, ..Default::default() };
+        let first = Search::start(q.params(vec![t.path().into()]).unwrap());
+        let s = |all: &[&str]| all.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(shown(t.path(), &first), (s(&["a.txt", "b.txt", "gone.txt", "z.zip/d/in.txt", "z.zip/d/no.txt"]), s(&["broken.zip", "z.zip/more.zip"])));
+        let found = Arc::new(first.poll(0).found);
+        assert_eq!(found.iter().map(Found::depth).collect::<Vec<_>>(), [None, None, None, Some(2), Some(2)]);
+        fs::remove_file(t.path().join("gone.txt")).unwrap();
+        let q = Query { masks: "*".into(), archives: true, ..text("needle") };
+        let second = Search::start(q.params(vec![]).unwrap().among(found.clone()));
+        assert_eq!(shown(t.path(), &second), (s(&["a.txt", "z.zip/d/in.txt"]), s(&["gone.txt"])));
+        // Without the disk.
+        let sieve = |text: &str, kind: usize| found.iter().filter(|f| Sieve::new(text, kind).lets(f)).count();
+        assert_eq!([sieve("", 0), sieve("", 2), sieve("Z.ZIP", 0), sieve("*n*.txt", 1), sieve("?.txt", 0)], [5, 0, 2, 3, 2]);
     }
 
     #[test]
@@ -1455,7 +1755,7 @@ mod tests {
         let place = std::env::temp_dir();
         let found = |n: &str| Found { path: place.join(n), inner: None, size: 0, modified: None, is_dir: false, group: 0 };
         let status = Status { found: ["c", "B", "a"].map(found).to_vec(), ..Default::default() };
-        let s = Search { status: Arc::new(Mutex::new(status)), cancel: Default::default(), grouped: false };
+        let s = Search { status: Arc::new(Mutex::new(status)), skipped: Default::default(), cancel: Default::default(), grouped: false };
         assert_eq!(s.poll(3).found.len(), 0);
         s.stop();
         let end = s.poll(3);

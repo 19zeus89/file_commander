@@ -1,0 +1,380 @@
+import { Button, CheckBox, ComboBox, LineEdit, ListView, Spinner } from "std-widgets.slint";
+import { Keys, Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Card, Icon, ToolButton, VLine } from "widgets.slint";
+import { Cell, Label } from "tools.slint";
+
+export struct SyncForm {
+    left: string,
+    right: string,
+    // 0: both ways, 1: to the right, 2: to the left
+    direction: int,
+    delete: bool,
+    subdirs: bool,
+    by-content: bool,
+    ignore-date: bool,
+    newer: bool,
+    only: string,
+    except: string,
+}
+
+export struct SyncRow {
+    name: string,
+    folder: bool,
+    left: string,
+    right: string,
+    symbol: string,
+    // 0: nothing, 1: copy, 2: delete, 3: attention
+    tone: int,
+    marked: bool,
+    // Something else than what has been proposed.
+    chosen: bool,
+}
+
+// A kind of rows that can be shown or hidden.
+export struct SyncKind { symbol: string, tip: string, count: int, on: bool, tone: int }
+
+// A line of the question before the start: a part with its number, or one of its files.
+export struct SyncPart { text: string, head: bool, open: bool, danger: bool }
+
+component Tones {
+    pure public function of(tone: int) -> color {
+        return tone == 1 ? Theme.success : tone == 2 ? Theme.danger : tone == 3 ? Theme.warning : Theme.text-tertiary;
+    }
+}
+
+component Chip inherits Rectangle {
+    in property <SyncKind> kind;
+    callback clicked();
+    height: 28px;
+    min-width: max(40px, inside.min-width);
+    horizontal-stretch: 0;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: kind.on ? Theme.accent : Theme.control-border;
+    background: kind.on ? Theme.mark : t.has-hover ? Theme.hover : transparent;
+    tones := Tones { }
+    inside := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        Text { text: root.kind.symbol; font-size: 15px; font-weight: 600; color: tones.of(root.kind.tone); vertical-alignment: center; }
+        Text { text: root.kind.count; color: root.kind.count == 0 ? Theme.text-tertiary : Theme.text; vertical-alignment: center; }
+    }
+    t := TouchArea { clicked => { root.clicked(); } }
+    accessible-role: checkbox;
+    accessible-label: root.kind.tip;
+    accessible-checked: root.kind.on;
+    accessible-action-default => { root.clicked(); }
+    Tooltip { text: @markdown("\{root.kind.tip}"); }
+}
+
+export component SyncWindow inherits Window {
+    title: @tr("Synchronize directories");
+    icon: Icons.app;
+    min-width: 900px;
+    min-height: 560px;
+    background: Theme.window;
+    default-font-size: 13px;
+    default-font-family: Theme.font;
+
+    in-out property <SyncForm> form;
+    in property <[SyncRow]> rows;
+    in property <[SyncKind]> kinds;
+    in property <int> marked;
+    in-out property <int> current: -1;
+    // What is known about the current row.
+    in property <string> about;
+    in property <string> status;
+    // Folders are compared.
+    in property <bool> running;
+    // Files are copied and deleted.
+    in property <bool> working;
+    // The folders have been compared with these settings.
+    in property <bool> ready;
+    // All, only on one side, on both sides, marked.
+    in-out property <int> place;
+
+    // The question before the start.
+    in-out property <bool> asking;
+    in property <[SyncPart]> parts;
+    in property <string> question;
+    in property <string> warning;
+    in property <bool> can-start;
+
+    callback compare();
+    callback stop();
+    callback swap-sides();
+    callback edited();
+    callback toggle-kind(int);
+    callback filter();
+    callback cycle(int);
+    // A row, and whether Ctrl and Shift are held.
+    callback clicked(int, bool, bool);
+    callback mark-all();
+    callback toggle-mark(int);
+    // 0: to the right, 1: to the left, 2: delete, 3: skip, 4: the newer one, 5: as proposed
+    callback decide(int);
+    callback contents();
+    // Only the marked rows.
+    callback ask(bool);
+    callback open-part(int);
+    callback begin();
+    callback leave();
+
+    property <bool> free: !root.running && !root.working;
+    property <bool> any: root.free && root.ready && (root.marked > 0 || root.current >= 0);
+
+    function go(i: int, shift: bool) {
+        if (root.rows.length == 0) { return; }
+        let to = max(0, min(root.rows.length - 1, i));
+        root.clicked(to, false, shift);
+        root.reveal(to);
+    }
+
+    public function reveal(i: int) {
+        let y = i * 28px;
+        if (list.content-y + y < 0px) { list.content-y = -y; }
+        else if (list.content-y + y + 28px > list.visible-height) { list.content-y = list.visible-height - y - 28px; }
+    }
+
+    public function take-keys() { keys.focus(); }
+
+    tones := Tones { }
+    keys := FocusScope {
+        capture-key-pressed(e) => {
+            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+        }
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (root.asking) {
+                if (e.text == Key.Escape) { root.asking = false; }
+                if (e.text == Key.Return && root.can-start) { root.begin(); }
+                return accept;
+            }
+            if (e.text == Key.Escape) {
+                if (root.running) { root.stop(); } else { root.leave(); }
+                return accept;
+            }
+            if (e.text == Key.F5) { if (root.free) { root.compare(); } return accept; }
+            if (e.modifiers.alt && root.any) {
+                if (e.text == Key.RightArrow) { root.decide(0); return accept; }
+                if (e.text == Key.LeftArrow) { root.decide(1); return accept; }
+            }
+            if (e.text == Key.DownArrow) { root.go(root.current + 1, e.modifiers.shift); return accept; }
+            if (e.text == Key.UpArrow) { root.go(root.current - 1, e.modifiers.shift); return accept; }
+            if (e.text == Key.PageDown) { root.go(root.current + 15, e.modifiers.shift); return accept; }
+            if (e.text == Key.PageUp) { root.go(root.current - 15, e.modifiers.shift); return accept; }
+            if (e.text == Key.Home) { root.go(0, e.modifiers.shift); return accept; }
+            if (e.text == Key.End) { root.go(root.rows.length - 1, e.modifiers.shift); return accept; }
+            if (e.text == Key.Insert || e.text == Key.Space) {
+                if (root.current >= 0) {
+                    root.toggle-mark(root.current);
+                    if (root.current + 1 < root.rows.length) { root.current += 1; root.reveal(root.current); }
+                }
+                return accept;
+            }
+            if (e.text == Key.Delete) { if (root.any) { root.decide(2); } return accept; }
+            if (e.text == Key.Return) { root.contents(); return accept; }
+            if (Keys.with-ctrl(e.text, e.modifiers.control, e.modifiers.alt) == "a") { root.mark-all(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            Card {
+                vertical-stretch: 0;
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        LineEdit { text <=> root.form.left; enabled: root.free; edited => { root.edited(); } }
+                        ToolButton { icon: Icons.swap; tip: @tr("Exchange the sides"); enabled: root.free; clicked => { root.swap-sides(); } }
+                        LineEdit { text <=> root.form.right; enabled: root.free; edited => { root.edited(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 16px;
+                        ComboBox {
+                            width: 230px;
+                            enabled: root.free;
+                            model: [@tr("In both directions"), @tr("Update the right side"), @tr("Update the left side")];
+                            current-index <=> root.form.direction;
+                            selected => { root.form.delete = false; root.edited(); }
+                        }
+                        CheckBox {
+                            text: root.form.direction == 0 ? @tr("Repeat deletions") : @tr("Exact copy: delete what is only there");
+                            enabled: root.free;
+                            checked <=> root.form.delete;
+                            toggled => { root.edited(); }
+                        }
+                        if root.form.direction == 0: CheckBox { text: @tr("The newer file is right"); enabled: root.free; checked <=> root.form.newer; toggled => { root.edited(); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        spacing: 16px;
+                        CheckBox { text: @tr("Subdirectories"); enabled: root.free; checked <=> root.form.subdirs; toggled => { root.edited(); } }
+                        CheckBox { text: @tr("By contents"); enabled: root.free; checked <=> root.form.by-content; toggled => { root.edited(); } }
+                        CheckBox { text: @tr("Ignore date"); enabled: root.free; checked <=> root.form.ignore-date; toggled => { root.edited(); } }
+                        LineEdit { text <=> root.form.only; enabled: root.free; placeholder-text: @tr("Only these files"); min-width: 90px; preferred-width: 0px; horizontal-stretch: 1; edited => { root.edited(); } }
+                        LineEdit { text <=> root.form.except; enabled: root.free; placeholder-text: @tr("Except these files and folders"); min-width: 90px; preferred-width: 0px; horizontal-stretch: 1; edited => { root.edited(); } }
+                        if root.running: Button { text: @tr("Stop"); clicked => { root.stop(); } }
+                        if !root.running: Button { text: @tr("Compare"); primary: !root.ready; enabled: !root.working; clicked => { root.compare(); } }
+                    }
+                }
+            }
+            HorizontalLayout {
+                height: 32px;
+                vertical-stretch: 0;
+                spacing: 6px;
+                for k[i] in root.kinds: VerticalLayout { alignment: center; Chip { kind: k; clicked => { root.toggle-kind(i); } } }
+                Rectangle { horizontal-stretch: 1; }
+                ComboBox {
+                    width: 200px;
+                    model: [@tr("All places"), @tr("Only on one side"), @tr("On both sides"), @tr("Only marked")];
+                    current-index <=> root.place;
+                    selected => { root.filter(); }
+                }
+            }
+            Card {
+                vertical-stretch: 1;
+                clip: true;
+                list := ListView {
+                    for r[i] in root.rows: Rectangle {
+                        height: 28px;
+                        background: r.marked ? Theme.mark : t.has-hover ? Theme.hover : transparent;
+                        if i == root.current: Rectangle { x: 0px; width: 3px; height: 16px; border-radius: 1.5px; background: Theme.accent; }
+                        t := TouchArea {
+                            pointer-event(e) => {
+                                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                                    keys.focus();
+                                    root.clicked(i, e.modifiers.control || e.modifiers.meta, e.modifiers.shift);
+                                }
+                            }
+                            double-clicked => { root.contents(); }
+                        }
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 18px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                alignment: center;
+                                width: 16px;
+                                if r.folder: Icon { source: Icons.folder; tint: Theme.text-secondary; size: 14px; }
+                            }
+                            Cell { text: r.name; horizontal-stretch: 1; preferred-width: 0px; }
+                            Cell { text: r.left; width: 210px; horizontal-alignment: right; color: Theme.text-secondary; }
+                            Rectangle {
+                                width: 52px;
+                                border-radius: 4px;
+                                background: a.has-hover && root.free ? Theme.hover : transparent;
+                                Text {
+                                    text: r.symbol;
+                                    font-size: 15px;
+                                    font-weight: r.chosen ? 800 : 600;
+                                    color: tones.of(r.tone);
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                // Changed by the user.
+                                if r.chosen: Rectangle { x: parent.width - 9px; y: 6px; width: 4px; height: 4px; border-radius: 2px; background: Theme.accent; }
+                                a := TouchArea { enabled: root.free; clicked => { keys.focus(); root.cycle(i); } }
+                            }
+                            Cell { text: r.right; width: 210px; color: Theme.text-secondary; }
+                        }
+                    }
+                }
+                if root.rows.length == 0 && !root.running && root.ready: Text {
+                    text: @tr("Nothing to show. The buttons above show and hide the kinds of rows.");
+                    color: Theme.text-secondary;
+                }
+            }
+            HorizontalLayout {
+                height: 32px;
+                vertical-stretch: 0;
+                spacing: 2px;
+                ToolButton { icon: Icons.forward; text: @tr("To the right"); tip: "Alt+→"; enabled: root.any; clicked => { root.decide(0); } }
+                ToolButton { icon: Icons.back; text: @tr("To the left"); tip: "Alt+←"; enabled: root.any; clicked => { root.decide(1); } }
+                ToolButton { icon: Icons.delete; tip: @tr("Delete"); enabled: root.any; clicked => { root.decide(2); } }
+                ToolButton { icon: Icons.skip; tip: @tr("Skip"); enabled: root.any; clicked => { root.decide(3); } }
+                ToolButton { icon: Icons.history; tip: @tr("Take the newer file"); enabled: root.any; clicked => { root.decide(4); } }
+                ToolButton { icon: Icons.undo; tip: @tr("As proposed"); enabled: root.any; clicked => { root.decide(5); } }
+                VerticalLayout { alignment: center; padding-left: 6px; padding-right: 6px; VLine { } }
+                ToolButton { icon: Icons.compare; text: @tr("Compare the contents"); tip: "Enter"; enabled: root.current >= 0; clicked => { root.contents(); } }
+                Cell { text: root.about; color: Theme.text-secondary; horizontal-stretch: 1; preferred-width: 0px; horizontal-alignment: right; }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                vertical-stretch: 0;
+                if root.running || root.working: Spinner { indeterminate: true; width: 20px; height: 20px; }
+                Text { text: root.status; color: Theme.text-secondary; vertical-alignment: center; horizontal-stretch: 1; preferred-width: 0px; overflow: elide; }
+                Button { text: @tr("Only marked") + (root.marked > 0 ? " (" + root.marked + ")" : ""); enabled: root.free && root.ready && root.marked > 0; clicked => { root.ask(true); } }
+                Button { text: @tr("Synchronize"); primary: root.ready; enabled: root.free && root.ready; clicked => { root.ask(false); } }
+            }
+        }
+        if root.asking: Rectangle {
+            background: Theme.smoke;
+            TouchArea { scroll-event => { return accept; } }
+            Rectangle {
+                width: min(720px, parent.width - 40px);
+                height: min(560px, parent.height - 40px);
+                border-radius: 8px;
+                background: Theme.flyout;
+                border-width: 1px;
+                border-color: Theme.flyout-border;
+                clip: true;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+                    Text { text: @tr("Synchronize directories"); font-size: 20px; font-weight: 600; color: Theme.text; vertical-stretch: 0; }
+                    Text { text: root.question; color: Theme.text; wrap: word-wrap; vertical-stretch: 0; }
+                    if root.warning != "": Rectangle {
+                        vertical-stretch: 0;
+                        border-radius: 4px;
+                        background: Theme.dark ? #ff99a41f : #c42b1c14;
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 10px;
+                            VerticalLayout { alignment: start; Icon { source: Icons.warning; tint: Theme.danger; } }
+                            Text { text: root.warning; color: Theme.text; wrap: word-wrap; horizontal-stretch: 1; }
+                        }
+                    }
+                    Card {
+                        vertical-stretch: 1;
+                        clip: true;
+                        ListView {
+                            for p[i] in root.parts: Rectangle {
+                                height: p.head ? 32px : 22px;
+                                background: p.head && h.has-hover ? Theme.hover : transparent;
+                                h := TouchArea { enabled: p.head; clicked => { root.open-part(i); } }
+                                HorizontalLayout {
+                                    padding-left: p.head ? 12px : 38px;
+                                    padding-right: 18px;
+                                    spacing: 10px;
+                                    if p.head: VerticalLayout {
+                                        alignment: center;
+                                        Icon { size: 10px; source: p.open ? Icons.down : Icons.right; tint: Theme.text-secondary; }
+                                    }
+                                    Cell {
+                                        text: p.text;
+                                        horizontal-stretch: 1;
+                                        preferred-width: 0px;
+                                        font-weight: p.head ? 600 : 400;
+                                        color: p.danger ? Theme.danger : p.head ? Theme.text : Theme.text-secondary;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        vertical-stretch: 0;
+                        Button { text: @tr("Synchronize"); primary: true; enabled: root.can-start; clicked => { root.begin(); } }
+                        Button { text: @tr("Cancel"); clicked => { root.asking = false; keys.focus(); } }
+                    }
+                }
+            }
+        }
+    }
+}

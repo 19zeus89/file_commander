@@ -1,7 +1,7 @@
 //! Links inside of folders that are copied, moved, renamed or synchronized. The
 //! folder is `L/box` with the data in `L/box/data` and the link `L/box/alias` to it.
 
-use commander_core::compare::{self, Action, SyncOptions};
+use commander_core::sync::{self, Action, Options};
 use commander_core::ops::*;
 use commander_core::{fsutil, rename, threads};
 use std::fs;
@@ -315,12 +315,12 @@ fn synchronizing() {
         l.put("L/box/new", "x");
         // The data is there already, only the link is missing.
         l.put("R/box/data/file", "data");
-        let options = SyncOptions { subdirs: true, by_content: true, ignore_date: true, asymmetric: false, masks: "*".into() };
-        let look = || compare::scan(&l.p("L"), &l.p("R"), &options, &Default::default()).unwrap();
-        let steps = compare::steps(&l.p("L"), &l.p("R"), &look());
+        let options = Options { by_content: true, ignore_date: true, ..Default::default() };
+        let look = || sync::scan(&l.p("L"), &l.p("R"), &options, None, &Default::default(), &Default::default()).unwrap().items;
+        let steps = sync::steps(&l.p("L"), &l.p("R"), &look(), None);
         assert_eq!(steps.len(), 2, "{steps:?}");
         let mut asked = 0;
-        clean(talk(Job::Sync(steps), |q| {
+        clean(talk(Job::Sync { steps, trash: false }, |q| {
             asked += 1;
             assert!(matches!(q, Question::InnerLinks { count: 1, .. }), "{q:?}");
             wanted.clone()

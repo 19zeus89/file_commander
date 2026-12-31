@@ -267,6 +267,8 @@ pub struct Config {
     pub renames: Vec<crate::rename::Template>,
     /// How files were copied the last time, without the masks.
     pub copying: crate::filter::CopyOptions,
+    /// How folders were synchronised the last time.
+    pub sync: crate::sync::Options,
     /// The two programs remember their windows separately.
     pub gui: Session,
     pub tui: Session,

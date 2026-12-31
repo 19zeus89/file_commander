@@ -89,7 +89,14 @@ commands! {
     "UnmarkSameExt", "Unselect files with the same extension", "Alt+-";
     "SaveSelection", "Remember the selection";
     "RestoreSelection", "Restore the selection";
+    "SaveSelectionToFile", "Save the selection to a file";
+    "LoadSelectionFromFile", "Load a selection from a file";
+    "LoadSelectionFromClip", "Load a selection from the clipboard";
+    "OnlyMarked", "Show only the selected files", "Ctrl+Shift+M";
+    "NextMarked", "Next selected file", "Ctrl+Shift+Down";
+    "PrevMarked", "Previous selected file", "Ctrl+Shift+Up";
     "CompareDirectories", "Mark differences between the panels";
+    "CompareDirectoriesDeep", "Mark differences with subfolders";
 
     "Search", "Search for files", "Alt+F7";
     "QuickFilter", "Quick filter", "Ctrl+F";
@@ -168,7 +175,9 @@ pub fn about(name: &str) -> &'static str {
         "CountDirContent" => "Counts all folders of the panel",
         "OtherContextMenu" => "That of Windows, or that of Commander if the first one is usual",
         "CompareDirectories" => "Selects files that are only here or newer",
+        "CompareDirectoriesDeep" => "A folder is selected if something below it is different",
         "SaveSelection" => "Until the panel is closed",
+        "LoadSelectionFromFile" | "LoadSelectionFromClip" => "Only marks files, nothing is changed on the disk",
         "QuickFilter" => "Shows only the files whose names fit",
         "FlatView" => "The files of all subfolders in one list",
         "QuickView" => "Shows the current file in the other panel",
@@ -191,7 +200,9 @@ pub const MENUS: &[(&str, &[&str])] = &[
     ]),
     ("Mark", &[
         "MarkPlus", "MarkMinus", "MarkInvert", "MarkMarkAll", "MarkUnmarkAll", "-", "MarkSameExt",
-        "UnmarkSameExt", "-", "SaveSelection", "RestoreSelection", "-", "CompareDirectories", "-",
+        "UnmarkSameExt", "-", "OnlyMarked", "NextMarked", "PrevMarked", "-", "SaveSelection", "RestoreSelection",
+        "SaveSelectionToFile", "LoadSelectionFromFile", "LoadSelectionFromClip", "-",
+        "CompareDirectories", "CompareDirectoriesDeep", "-",
         "CopyToClipboard", "CutToClipboard", "PasteFromClipboard", "CopyNamesToClip",
         "CopyFullNamesToClip", "CopyPathToClip", "CopyRelativeToClip", "CopyNetworkToClip",
     ]),
@@ -218,7 +229,7 @@ pub const MENUS: &[(&str, &[&str])] = &[
 const CHECKABLE: &[&str] = &[
     "ColumnsView", "BriefView", "SortByName", "SortByExt", "SortBySize", "SortByDate", "SortByAttr",
     "ReverseOrder", "ShowSysFiles", "FlatView", "QuickView", "HorizontalFilePanels", "FullScreen",
-    "LockTab",
+    "LockTab", "OnlyMarked",
 ];
 
 /// What Slint takes for a separator in a list of items.
@@ -581,6 +592,7 @@ impl App {
             "HorizontalFilePanels" => self.win.get_stacked(),
             "FullScreen" => self.win.window().is_fullscreen(),
             "LockTab" => tab.locked,
+            "OnlyMarked" => tab.only_marked,
             _ => false,
         }
     }
@@ -942,6 +954,13 @@ impl App {
             "UnmarkSameExt" => self.mark(|t| t.select_same_ext(false)),
             "SaveSelection" => self.mark(|t| t.store_selection()),
             "RestoreSelection" => self.mark(|t| t.restore_selection()),
+            "SaveSelectionToFile" => self.save_selection(),
+            "LoadSelectionFromFile" => self.load_selection(),
+            "LoadSelectionFromClip" => self.paste_selection(),
+            "OnlyMarked" => self.show_marked(),
+            "NextMarked" => self.to_marked(false),
+            "PrevMarked" => self.to_marked(true),
+            "CompareDirectoriesDeep" => self.compare_deep(),
             "CompareDirectories" => {
                 {
                     let mut panels = self.panels.borrow_mut();
@@ -957,8 +976,8 @@ impl App {
             "MultiRename" => crate::rename::open(self),
             "OperationHistory" => crate::history::open(self),
             "ExportList" => self.export_dialog(),
-            "SyncDirs" => crate::tools::open_sync(self),
-            "CompareContents" => crate::tools::compare_files(self),
+            "SyncDirs" => crate::sync::open(self),
+            "CompareContents" => crate::diff::compare_files(self),
             "Options" => crate::tools::open_settings(self, 0),
             "Help" => crate::tools::open_settings(self, 3),
             "Palette" => self.open_palette(),
@@ -1164,7 +1183,17 @@ impl App {
 
     pub fn mark(self: &Rc<Self>, f: impl FnOnce(&mut commander_core::panel::Tab)) {
         let side = self.active.get();
-        self.with_tab_mut(side, f);
+        // Nothing is left of a list that shows only the marked files.
+        let all = self.with_tab_mut(side, |t| {
+            f(t);
+            t.only_marked && !t.has_selection()
+        });
+        if all {
+            let cfg = self.cfg.borrow();
+            self.with_tab_mut(side, |t| t.arrange(&cfg.settings));
+            drop(cfg);
+            return self.sync(side);
+        }
         self.sync_marks(side);
     }
 }

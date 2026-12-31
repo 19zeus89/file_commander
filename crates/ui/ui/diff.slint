@@ -1,0 +1,449 @@
+import { Button, CheckBox, ComboBox, LineEdit, Spinner, TextEdit } from "std-widgets.slint";
+import { Keys, Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Card, Icon, ToolButton, VLine } from "widgets.slint";
+import { Cell } from "tools.slint";
+import { PageBar, Segments } from "viewer.slint";
+
+// 0: as it is, 1: different, 2: found, 3: the end of the line
+export struct DiffPart { text: string, tone: int }
+
+export struct DiffRow {
+    left-number: string,
+    left: [DiffPart],
+    right-number: string,
+    right: [DiffPart],
+    // 0: equal, 1: both are there, 2: only left, 3: only right, 4: equal if something is ignored
+    kind: int,
+    // Belongs to the difference at the cursor.
+    chosen: bool,
+}
+
+export struct DiffIgnore { spaces: bool, case: bool, ends: bool }
+
+// One of the two files.
+export struct DiffSide {
+    path: string,
+    // It is no file, but something in the program.
+    fixed: bool,
+    encoding: int,
+    dirty: bool,
+    about: string,
+}
+
+component Half inherits Rectangle {
+    in property <string> number;
+    in property <[DiffPart]> parts;
+    in property <color> tint;
+    // Of the parts that are different.
+    in property <color> strong;
+    in property <length> number-width;
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    background: tint;
+    clip: true;
+    Text {
+        x: 0px;
+        width: root.number-width - 12px;
+        height: 100%;
+        text: root.number;
+        font-family: Theme.mono;
+        font-size: 12px;
+        color: Theme.text-tertiary;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+    HorizontalLayout {
+        x: root.number-width;
+        width: self.preferred-width;
+        for p in root.parts: Rectangle {
+            background: p.tone == 1 ? root.strong : p.tone == 2 ? Theme.found : transparent;
+            width: label.preferred-width;
+            label := Text {
+                height: 100%;
+                text: p.text;
+                font-family: Theme.mono;
+                font-size: Theme.font-size;
+                color: p.tone == 3 ? Theme.text-tertiary : Theme.text;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+component SideHead inherits VerticalLayout {
+    in property <DiffSide> side;
+    in property <bool> binary;
+    in property <bool> can-browse;
+    in property <[string]> encodings;
+    in-out property <string> path;
+    callback opened(string);
+    callback browse();
+    callback set-encoding(int);
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    spacing: 4px;
+    HorizontalLayout {
+        spacing: 4px;
+        if !root.side.fixed: LineEdit { text <=> root.path; placeholder-text: @tr("Choose a file"); accepted(t) => { root.opened(t); } }
+        if root.side.fixed: Cell { text: root.side.path; font-weight: 600; height: 32px; horizontal-stretch: 1; preferred-width: 0px; }
+        if !root.side.fixed && root.can-browse: ToolButton { icon: Icons.folder; tip: @tr("Choose a file"); clicked => { root.browse(); } }
+        if !root.side.fixed && !root.binary: ComboBox {
+            width: 130px;
+            model: root.encodings;
+            current-index: root.side.encoding;
+            selected => { root.set-encoding(self.current-index); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        height: 16px;
+        if root.side.dirty: Rectangle { width: 8px; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: Theme.accent; } }
+        Cell { text: root.side.about; font-size: 12px; color: Theme.text-secondary; horizontal-stretch: 1; preferred-width: 0px; }
+    }
+}
+
+export component DiffWindow inherits Window {
+    in property <string> caption;
+    title: root.caption;
+    icon: Icons.app;
+    min-width: 860px;
+    min-height: 420px;
+    background: Theme.window;
+    default-font-size: 13px;
+    default-font-family: Theme.font;
+
+    in property <DiffSide> left;
+    in property <DiffSide> right;
+    in-out property <string> left-path;
+    in-out property <string> right-path;
+    in property <[string]> encodings;
+    in property <bool> can-browse;
+    in property <[DiffRow]> rows;
+    in property <string> status;
+    in property <string> message;
+    in property <bool> busy;
+    in property <bool> binary;
+    // Both kinds are possible.
+    in property <bool> can-choose;
+    in-out property <DiffIgnore> ignore;
+    in-out property <string> needle;
+    in-out property <bool> needle-case;
+    // The text is a hex code.
+    in-out property <bool> needle-hex;
+    in-out property <bool> editing;
+    in property <bool> can-edit;
+    in property <bool> can-undo;
+    // The cursor is on a difference, or on a line that can be typed.
+    in property <bool> on-block;
+    in property <float> bar-at;
+    in property <float> bar-size: 1;
+    in property <float> side-at;
+    in property <float> side-size: 1;
+    in property <length> number-width: 60px;
+
+    // Lines of one side are typed: 0 left, 1 right, -1 none.
+    in-out property <int> typing: -1;
+    in-out property <string> typed;
+    in property <string> typing-title;
+    // A question over the window.
+    in-out property <bool> asking;
+    in property <string> question;
+    in property <string> question-text;
+    in property <[string]> answers;
+
+    callback open(int, string);
+    callback browse(int);
+    callback set-encoding(int, int);
+    callback swap-sides();
+    callback set-binary(bool);
+    callback set-ignore();
+    callback reload();
+    callback next(bool);
+    callback find(bool);
+    callback scroll(float);
+    callback slide(bool, float);
+    callback sideways(int);
+    // Lines up or down; the cursor goes there.
+    callback go(int);
+    callback go-end(bool);
+    callback clicked(int);
+    callback visible-rows(int);
+    callback copy-block(int);
+    callback edit-block(int);
+    callback typed-done(bool);
+    callback undo();
+    callback save();
+    callback answer(int);
+    callback leave();
+
+    out property <int> room: max(1, floor(body.height / 20px));
+    // Characters that fit into the half of a side.
+    out property <int> columns: max(10, floor((body.width / 2 - root.number-width - 4px) / (measure.preferred-width / 10)));
+    changed room => { root.visible-rows(root.room); }
+    changed columns => { root.visible-rows(root.room); }
+    measure := Text { visible: false; text: "0000000000"; font-family: Theme.mono; font-size: Theme.font-size; }
+
+    public function take-keys() { keys.focus(); }
+
+    keys := FocusScope {
+        capture-key-pressed(e) => {
+            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+        }
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (root.asking) {
+                if (e.text == Key.Escape) { root.answer(root.answers.length - 1); }
+                return accept;
+            }
+            if (root.typing >= 0) {
+                if (e.text == Key.Escape) { root.typed-done(false); return accept; }
+                if (e.text == Key.Return && e.modifiers.control) { root.typed-done(true); return accept; }
+                return reject;
+            }
+            let letter = Keys.with-ctrl(e.text, e.modifiers.control, e.modifiers.alt);
+            if (letter == "f") { find.focus(); find.select-all(); return accept; }
+            if (letter == "s") { if (root.left.dirty || root.right.dirty) { root.save(); } return accept; }
+            if (letter == "z") { if (root.can-undo) { root.undo(); } return accept; }
+            if (e.text == Key.Escape) { root.leave(); return accept; }
+            if (e.text == Key.F5) { root.reload(); return accept; }
+            if (e.text == Key.F3) { root.find(e.modifiers.shift); return accept; }
+            if (e.modifiers.alt && root.editing && root.on-block) {
+                if (e.text == Key.RightArrow) { root.copy-block(0); return accept; }
+                if (e.text == Key.LeftArrow) { root.copy-block(1); return accept; }
+            }
+            if (e.text == Key.F8 || (e.modifiers.alt && e.text == Key.DownArrow)) { root.next(true); return accept; }
+            if (e.text == Key.F7 || (e.modifiers.alt && e.text == Key.UpArrow)) { root.next(false); return accept; }
+            if (e.text == Key.DownArrow) { root.go(1); return accept; }
+            if (e.text == Key.UpArrow) { root.go(-1); return accept; }
+            if (e.text == Key.PageDown) { root.go(root.room - 1); return accept; }
+            if (e.text == Key.PageUp) { root.go(1 - root.room); return accept; }
+            if (e.text == Key.Home) { root.go-end(false); return accept; }
+            if (e.text == Key.End) { root.go-end(true); return accept; }
+            if (e.text == Key.RightArrow) { root.sideways(8); return accept; }
+            if (e.text == Key.LeftArrow) { root.sideways(-8); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            HorizontalLayout {
+                height: 44px;
+                padding: 6px;
+                spacing: 2px;
+                ToolButton { icon: Icons.up; tip: @tr("Previous difference") + " (F7)"; clicked => { root.next(false); keys.focus(); } }
+                ToolButton { icon: Icons.arrowdown; tip: @tr("Next difference") + " (F8)"; clicked => { root.next(true); keys.focus(); } }
+                VerticalLayout { alignment: center; padding-left: 6px; padding-right: 6px; VLine { } }
+                VerticalLayout {
+                    alignment: center;
+                    padding-right: 10px;
+                    Segments {
+                        texts: [@tr("Text"), "HEX"];
+                        tips: [@tr("Line by line"), @tr("Byte by byte")];
+                        enabled: root.can-choose;
+                        current: root.binary ? 1 : 0;
+                        chosen(i) => { root.set-binary(i == 1); keys.focus(); }
+                    }
+                }
+                if !root.binary: HorizontalLayout {
+                    spacing: 14px;
+                    horizontal-stretch: 0;
+                    Cell { text: @tr("Ignore:"); color: Theme.text-secondary; horizontal-stretch: 0; }
+                    CheckBox { text: @tr("Spaces"); checked <=> root.ignore.spaces; toggled => { root.set-ignore(); keys.focus(); } }
+                    CheckBox { text: @tr("Letter case"); checked <=> root.ignore.case; toggled => { root.set-ignore(); keys.focus(); } }
+                    CheckBox { text: @tr("Line ends"); checked <=> root.ignore.ends; toggled => { root.set-ignore(); keys.focus(); } }
+                }
+                Rectangle { horizontal-stretch: 1; min-width: 4px; }
+                VerticalLayout {
+                    alignment: center;
+                    find := LineEdit {
+                        width: 170px;
+                        text <=> root.needle;
+                        placeholder-text: root.binary && root.needle-hex ? "4D 5A ?? 00" : @tr("Search");
+                        edited => { root.scroll(0); }
+                        accepted => { root.find(false); }
+                        key-pressed(e) => {
+                            if (e.text == Key.Escape) { keys.focus(); return accept; }
+                            return reject;
+                        }
+                    }
+                }
+                if root.binary: ToolButton { plain-text: true; text: "0x"; tip: @tr("Hex code"); checked: root.needle-hex; clicked => { root.needle-hex = !root.needle-hex; } }
+                ToolButton { plain-text: true; text: "Aa"; tip: @tr("Match case"); enabled: !root.binary || !root.needle-hex; checked: root.needle-case; clicked => { root.needle-case = !root.needle-case; root.scroll(0); } }
+                ToolButton { icon: Icons.left; tip: @tr("Previous") + " (Shift+F3)"; enabled: root.needle != ""; clicked => { root.find(true); } }
+                ToolButton { icon: Icons.right; tip: @tr("Next") + " (F3)"; enabled: root.needle != ""; clicked => { root.find(false); } }
+                VerticalLayout { alignment: center; padding-left: 6px; padding-right: 6px; VLine { } }
+                ToolButton {
+                    icon: Icons.edit;
+                    tip: root.can-edit ? @tr("Allow changes") : @tr("These files can only be read here");
+                    enabled: root.can-edit;
+                    checked: root.editing;
+                    clicked => { root.editing = !root.editing; keys.focus(); }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-bottom: 6px;
+                spacing: 8px;
+                vertical-stretch: 0;
+                SideHead {
+                    side: root.left; binary: root.binary; can-browse: root.can-browse; encodings: root.encodings;
+                    path <=> root.left-path;
+                    opened(p) => { root.open(0, p); keys.focus(); }
+                    browse => { root.browse(0); }
+                    set-encoding(i) => { root.set-encoding(0, i); keys.focus(); }
+                }
+                VerticalLayout { alignment: start; ToolButton { icon: Icons.swap; tip: @tr("Exchange the sides"); clicked => { root.swap-sides(); keys.focus(); } } }
+                SideHead {
+                    side: root.right; binary: root.binary; can-browse: root.can-browse; encodings: root.encodings;
+                    path <=> root.right-path;
+                    opened(p) => { root.open(1, p); keys.focus(); }
+                    browse => { root.browse(1); }
+                    set-encoding(i) => { root.set-encoding(1, i); keys.focus(); }
+                }
+            }
+            if root.editing: HorizontalLayout {
+                height: 36px;
+                vertical-stretch: 0;
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-bottom: 4px;
+                spacing: 2px;
+                ToolButton { icon: Icons.edit; text: @tr("Edit on the left"); enabled: root.on-block && !root.busy; clicked => { root.edit-block(0); } }
+                ToolButton { icon: Icons.forward; text: @tr("Copy to the right"); tip: "Alt+→"; enabled: root.on-block && !root.busy; clicked => { root.copy-block(0); keys.focus(); } }
+                Rectangle { horizontal-stretch: 1; }
+                ToolButton { icon: Icons.undo; tip: @tr("Undo") + " (Ctrl+Z)"; enabled: root.can-undo && !root.busy; clicked => { root.undo(); keys.focus(); } }
+                ToolButton { icon: Icons.save; text: @tr("Save"); tip: "Ctrl+S"; enabled: (root.left.dirty || root.right.dirty) && !root.busy; clicked => { root.save(); } }
+                Rectangle { horizontal-stretch: 1; }
+                ToolButton { icon: Icons.back; text: @tr("Copy to the left"); tip: "Alt+←"; enabled: root.on-block && !root.busy; clicked => { root.copy-block(1); keys.focus(); } }
+                ToolButton { icon: Icons.edit; text: @tr("Edit on the right"); enabled: root.on-block && !root.busy; clicked => { root.edit-block(1); } }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                background: Theme.card;
+                clip: true;
+                body := Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width - 12px;
+                    height: parent.height - (root.side-size < 1 ? 12px : 0px);
+                    clip: true;
+                    for r[i] in root.rows: Rectangle {
+                        property <color> red: Theme.dark ? #ff99a426 : #ffcdd280;
+                        property <color> green: Theme.dark ? #6ccb5f26 : #c8e6c980;
+                        property <color> gap: Theme.dark ? #ffffff08 : #00000008;
+                        property <color> faint: Theme.dark ? #fce10014 : #ffb90020;
+                        x: 0px;
+                        y: i * 20px;
+                        height: 20px;
+                        width: 100%;
+                        HorizontalLayout {
+                            spacing: 2px;
+                            Half {
+                                number: r.left-number; parts: r.left; number-width: root.number-width;
+                                tint: r.kind == 0 ? transparent : r.kind == 4 ? faint : r.kind == 3 ? gap : red;
+                                strong: Theme.dark ? #ff99a45c : #f5979ea0;
+                            }
+                            Half {
+                                number: r.right-number; parts: r.right; number-width: root.number-width;
+                                tint: r.kind == 0 ? transparent : r.kind == 4 ? faint : r.kind == 2 ? gap : green;
+                                strong: Theme.dark ? #6ccb5f5c : #7cc47fa0;
+                            }
+                        }
+                        if r.chosen: Rectangle { x: 0px; width: 3px; background: Theme.accent; }
+                    }
+                    TouchArea {
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.down) { keys.focus(); root.clicked(floor(self.mouse-y / 20px)); }
+                        }
+                        scroll-event(e) => {
+                            if (e.modifiers.shift && e.delta-x == 0px) { root.sideways(-e.delta-y / 8px); }
+                            else { root.scroll(-e.delta-y / 20px); if (e.delta-x != 0px) { root.sideways(-e.delta-x / 8px); } }
+                            return accept;
+                        }
+                    }
+                }
+                if root.message != "": Text {
+                    width: parent.width - 80px;
+                    text: root.message;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                PageBar {
+                    x: parent.width - 12px; y: 0px; width: 12px; height: body.height;
+                    vertical: true;
+                    at: root.bar-at; size: root.bar-size;
+                    slide(at) => { root.slide(true, at); }
+                }
+                PageBar {
+                    x: 0px; y: parent.height - 12px; width: body.width; height: 12px;
+                    at: root.side-at; size: root.side-size;
+                    slide(at) => { root.slide(false, at); }
+                }
+            }
+            HorizontalLayout {
+                height: 32px;
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 8px;
+                if root.busy: VerticalLayout { alignment: center; Spinner { indeterminate: true; width: 16px; height: 16px; } }
+                Cell { text: root.status; color: Theme.text-secondary; horizontal-stretch: 1; preferred-width: 0px; }
+            }
+        }
+        if root.typing >= 0: Rectangle {
+            background: Theme.smoke;
+            TouchArea { scroll-event => { return accept; } }
+            Rectangle {
+                width: min(900px, parent.width - 40px);
+                height: min(520px, parent.height - 40px);
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.flyout-border;
+                background: Theme.flyout;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+                    Cell { text: root.typing-title; font-weight: 600; vertical-stretch: 0; }
+                    TextEdit {
+                        vertical-stretch: 1;
+                        font-family: Theme.mono;
+                        font-size: Theme.font-size;
+                        wrap: no-wrap;
+                        text <=> root.typed;
+                        init => { self.focus(); }
+                    }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        vertical-stretch: 0;
+                        Button { text: @tr("Apply") + " (Ctrl+Enter)"; primary: true; clicked => { root.typed-done(true); } }
+                        Button { text: @tr("Cancel"); clicked => { root.typed-done(false); } }
+                    }
+                }
+            }
+        }
+        if root.asking: Rectangle {
+            background: Theme.smoke;
+            TouchArea { scroll-event => { return accept; } }
+            Rectangle {
+                width: min(560px, parent.width - 40px);
+                height: box.preferred-height;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.flyout-border;
+                background: Theme.flyout;
+                box := VerticalLayout {
+                    padding: 20px;
+                    spacing: 14px;
+                    Text { text: root.question; font-size: 18px; font-weight: 600; color: Theme.text; wrap: word-wrap; }
+                    Text { text: root.question-text; color: Theme.text; wrap: word-wrap; }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        for a[i] in root.answers: Button { text: a; primary: i == 0; clicked => { root.answer(i); } }
+                    }
+                }
+            }
+        }
+    }
+}

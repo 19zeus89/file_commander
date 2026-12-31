@@ -7,6 +7,12 @@ import { Cell, Label } from "tools.slint";
 export struct SearchForm {
     masks: string,
     name-regex: bool,
+    // The masks are for the name without its extension.
+    stem: bool,
+    // 0: files and folders, 1: files, 2: folders
+    kind: int,
+    // 0: links to folders are not followed, 1: only inside, 2: everywhere
+    links: int,
     folder: string,
     only-selected: bool,
     archives: bool,
@@ -49,6 +55,8 @@ export struct SearchForm {
 }
 
 export struct SearchRow { name: string, folder: string, path: string, size: string, date: string, group: int }
+// What has not been looked at, and why.
+export struct SearchSkip { path: string, why: string }
 export struct SearchPlace { label: string, path: string, checked: bool }
 // 0: does not matter, 1: is set, 2: is not set.
 export struct SearchAttribute { title: string, state: int }
@@ -359,7 +367,16 @@ export component SearchWindow inherits Window {
     in-out property <string> template-name;
 
     in property <[SearchRow]> results;
+    // Rows that are shown, and all that were found.
     in property <int> found;
+    in property <int> total;
+    in property <[SearchSkip]> skips;
+    in property <int> skipped;
+    in-out property <bool> showing-skips;
+    in-out property <string> sieve;
+    in-out property <int> sieve-kind;
+    // There is a search that can be repeated.
+    in property <bool> can-repeat;
     in property <bool> running;
     in property <string> status;
     in property <bool> failed;
@@ -372,6 +389,11 @@ export component SearchWindow inherits Window {
     // Return: a search with new conditions, otherwise the found file.
     callback enter();
     callback stop();
+    // The last search once more, whatever is in the fields.
+    callback repeat();
+    // Only the shown results are searched.
+    callback run-among();
+    callback sift();
     callback reset();
     callback go(int);
     callback view(int);
@@ -467,6 +489,7 @@ export component SearchWindow inherits Window {
                             step(by) => { root.step(by); }
                         }
                         CheckBox { text: @tr("Regular expression"); checked <=> root.form.name-regex; }
+                        CheckBox { text: @tr("Without extension"); checked <=> root.form.stem; }
                     }
                     HorizontalLayout {
                         spacing: 10px;
@@ -542,8 +565,9 @@ export component SearchWindow inherits Window {
                         spacing: 10px;
                         height: root.line;
                         Label { text: @tr("Subfolders"); width: root.label-width; }
-                        ComboBox { width: 260px; model: root.depths; current-index <=> root.form.depth; }
-                        Rectangle { horizontal-stretch: 1; }
+                        ComboBox { width: 200px; model: root.depths; current-index <=> root.form.depth; }
+                        ComboBox { width: 170px; model: [@tr("Files and folders"), @tr("Only files"), @tr("Only folders")]; current-index <=> root.form.kind; }
+                        ComboBox { model: [@tr("Do not follow links"), @tr("Links inside of the searched folders"), @tr("All links to folders")]; current-index <=> root.form.links; }
                     }
                     HorizontalLayout {
                         spacing: 10px;
@@ -710,14 +734,52 @@ export component SearchWindow inherits Window {
                 Button { text: @tr("Show in panel"); enabled: root.found > 0; clicked => { root.to-panel(); } }
                 Rectangle { horizontal-stretch: 1; }
             }
+            if root.total > 0 || root.can-repeat || root.skipped > 0: HorizontalLayout {
+                spacing: 8px;
+                vertical-stretch: 0;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    min-width: 120px;
+                    text <=> root.sieve;
+                    placeholder-text: @tr("Filter the results: part of the path or a mask");
+                    edited => { root.sift(); }
+                    accepted => { scope.focus(); }
+                }
+                ComboBox { width: 160px; model: [@tr("Files and folders"), @tr("Only files"), @tr("Only folders")]; current-index <=> root.sieve-kind; selected => { root.sift(); } }
+                Button { text: @tr("Search among these"); enabled: root.found > 0 && !root.running; clicked => { root.run-among(); } }
+                Button { text: @tr("Search again"); enabled: root.can-repeat && !root.running; clicked => { root.repeat(); } }
+                if root.skipped > 0: Button {
+                    text: @tr("Skipped") + ": " + root.skipped;
+                    checkable: true;
+                    checked <=> root.showing-skips;
+                }
+            }
             Text {
                 text: root.status;
                 color: root.failed ? Theme.danger : Theme.text-secondary;
                 vertical-stretch: 0;
                 overflow: elide;
             }
-            Card {
+            if root.showing-skips: Card {
                 vertical-stretch: 1;
+                clip: true;
+                ListView {
+                    for s in root.skips: VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 18px;
+                        padding-top: 6px;
+                        padding-bottom: 6px;
+                        spacing: 2px;
+                        Text { text: s.path; color: Theme.text; wrap: char-wrap; }
+                        Text { text: s.why; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
+                    }
+                }
+            }
+            Card {
+                visible: !root.showing-skips;
+                vertical-stretch: root.showing-skips ? 0 : 1;
+                min-height: root.showing-skips ? 0px : 60px;
+                max-height: root.showing-skips ? 0px : 100000px;
                 clip: true;
                 list := ListView {
                     property <int> cur: root.current;
@@ -762,7 +824,7 @@ export component SearchWindow inherits Window {
                 }
             }
             Text {
-                visible: root.found > 0;
+                visible: root.found > 0 && !root.showing-skips;
                 text: root.results[root.current].path;
                 font-size: 12px;
                 color: Theme.text-secondary;

@@ -18,7 +18,7 @@ use commander_core::lines::{places, search, Hit, Lines, Needle, Place, Rules};
 use commander_core::markdown::{is_markdown, Doc, Target};
 use commander_core::replace::Change;
 use commander_core::view::{changed, FileView, TextDoc, ENCODINGS};
-use commander_core::{clip, compare, format, fs, fsutil, ops, programs, tr};
+use commander_core::{clip, format, fs, fsutil, ops, programs, tr};
 use commander_pdf::{is_pdf, Document, Trouble};
 use commander_ui::{EditorWindow, FindRules, MainWindow, PageBox, PagePicture, PageRun, View, ViewerWindow};
 use slint::platform::WindowEvent;
@@ -2216,10 +2216,10 @@ impl Editor {
         let path = self.path.borrow().clone();
         let (encoding, mine) = (self.doc.borrow().encoding, self.tabs.get().hide(&self.win.get_text()));
         let titles = (format!("{}: {}", tr("In the file"), fs::show(&path)), tr("In the editor"));
-        let work = move || TextDoc::load(&path, Some(encoding)).map(|there| compare::diff(&there.text, &mine));
+        let work = move || TextDoc::load(&path, Some(encoding)).map(|there| (there.text, mine));
         let win = self.win.as_weak();
-        background(work, move |app, rows| match rows {
-            Ok(rows) => crate::tools::show_diff(app, titles.0, titles.1, rows),
+        background(work, move |app, texts| match texts {
+            Ok((there, mine)) => crate::diff::compare_texts(app, (titles.0, there), (titles.1, mine)),
             Err(e) => {
                 if let Some(w) = win.upgrade() {
                     w.set_message(ops::describe(&e).into());

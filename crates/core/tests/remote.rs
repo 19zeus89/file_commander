@@ -3,7 +3,8 @@
 
 use commander_core::archive::{self, PackOptions};
 use commander_core::checksum::Algo;
-use commander_core::compare::{self, SyncOptions};
+use commander_core::compare;
+use commander_core::sync;
 use commander_core::ops::*;
 use commander_core::search::{Found, Query, Search};
 use commander_core::vfs::{self, Location};
@@ -280,9 +281,9 @@ fn tools() {
     // The two sides of a synchronization.
     put(t.here("d/one.txt"), "some words");
     put(t.here("d/new.txt"), "new");
-    let opt = SyncOptions { subdirs: true, by_content: false, ignore_date: false, asymmetric: false, masks: "*".into() };
-    let items = compare::scan(&t.here("d"), &t.far("d"), &opt, &AtomicBool::new(false)).unwrap();
-    run(Job::Sync(compare::steps(&t.here("d"), &t.far("d"), &items)));
+    let opt = sync::Options { newer: true, ..Default::default() };
+    let items = sync::scan(&t.here("d"), &t.far("d"), &opt, None, &AtomicBool::new(false), &Default::default()).unwrap().items;
+    run(Job::Sync { steps: sync::steps(&t.here("d"), &t.far("d"), &items, None), trash: false });
     assert_eq!(t.there("d/new.txt"), "new");
     assert_eq!(get(&t.here("d/sub/two.txt")), "other words");
     assert!(compare::same_content(&t.here("d/new.txt"), &t.far("d/new.txt"), &AtomicBool::new(false)).unwrap());

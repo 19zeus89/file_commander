@@ -21,6 +21,8 @@ pub struct Tab {
     pub sort: Sort,
     pub filter: String,
     pub flat: bool,
+    /// Only the marked files are shown.
+    pub only_marked: bool,
     /// The directory cannot be changed; navigation opens a new tab.
     pub locked: bool,
     history: Vec<Location>,
@@ -97,6 +99,7 @@ impl Tab {
             sort: Sort::default(),
             filter: String::new(),
             flat: false,
+            only_marked: false,
             locked: false,
             position: 0,
             pending: 0,
@@ -191,6 +194,7 @@ impl Tab {
             }
         } else {
             self.filter.clear();
+            self.only_marked = false;
             self.stored_selection.clear();
         }
         match load.history {
@@ -235,11 +239,13 @@ impl Tab {
                 e.selected = false;
             }
         }
+        self.only_marked &= self.entries.iter().any(|e| e.selected);
         self.rows = (0..self.entries.len())
             .filter(|&i| {
                 let e = &self.entries[i];
                 e.is_parent()
                     || ((set.show_hidden || !e.hidden)
+                        && (e.selected || !self.only_marked)
                         && masks.as_ref().is_none_or(|m| m.matches(&e.name)))
             })
             .collect();
@@ -365,14 +371,17 @@ impl Tab {
     }
 
     pub fn store_selection(&mut self) {
+        let base = self.base();
         self.stored_selection =
-            self.entries.iter().filter(|e| e.selected).map(|e| e.name.clone()).collect();
+            self.entries.iter().filter(|e| e.selected).map(|e| self.place_key(e, &base)).collect();
     }
 
     pub fn restore_selection(&mut self) {
-        let stored = std::mem::take(&mut self.stored_selection);
-        self.for_rows(|e| e.selected = stored.contains(&e.name));
-        self.stored_selection = stored;
+        let base = self.base();
+        for r in 0..self.rows.len() {
+            let on = self.row(r).is_some_and(|e| self.stored_selection.contains(&self.place_key(e, &base)));
+            self.set_selected(r, on);
+        }
     }
 
     /// Selected files in display order, or the one under the cursor.
@@ -448,15 +457,18 @@ impl Tab {
 
     /// Marks files that are missing on the other side or are newer here.
     pub fn compare_with(&mut self, other: &Tab) {
+        // The names of several folders may be the same.
+        let (ours, base) = (self.base(), other.base());
         let theirs: HashMap<String, &Entry> = other
             .entries
             .iter()
             .filter(|e| !e.is_dir())
-            .map(|e| (e.name.to_lowercase(), e))
+            .map(|e| (other.place_key(e, &base).to_lowercase(), e))
             .collect();
-        self.for_rows(|e| {
-            e.selected = !e.is_dir()
-                && match theirs.get(&e.name.to_lowercase()) {
+        for r in 0..self.rows.len() {
+            let Some(e) = self.row(r).filter(|e| !e.is_parent()) else { continue };
+            let on = !e.is_dir()
+                && match theirs.get(&self.place_key(e, &ours).to_lowercase()) {
                     None => true,
                     Some(o) => match (e.modified, o.modified) {
                         (Some(a), Some(b)) => {
@@ -466,7 +478,8 @@ impl Tab {
                         _ => e.size != o.size,
                     },
                 };
-        });
+            self.set_selected(r, on);
+        }
     }
 }
 

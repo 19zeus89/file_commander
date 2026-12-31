@@ -234,6 +234,9 @@ impl Find {
         let stopped = if s.stopped { format!("{}. ", tr("The search was stopped")) } else { String::new() };
         self.status =
             format!("{stopped}{}: {}, {}: {}", tr("Found"), self.found.len(), tr("checked"), s.scanned);
+        if s.skipped > 0 {
+            self.status += &format!(", {}: {}", tr("skipped"), s.skipped);
+        }
     }
 
     pub fn draw(&mut self, c: &mut Canvas) -> Option<(u16, u16)> {
