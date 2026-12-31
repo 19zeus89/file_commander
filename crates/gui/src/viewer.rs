@@ -14,8 +14,8 @@ use commander_core::highlight::Highlight;
 use commander_core::json::{self, is_json, Json};
 use commander_core::lines::{search, Hit, Lines, Needle};
 use commander_core::markdown::{is_markdown, Doc, Target};
-use commander_core::view::{FileView, TextDoc, ENCODINGS};
-use commander_core::{clip, format, fs, fsutil, programs, tr};
+use commander_core::view::{changed, FileView, TextDoc, ENCODINGS};
+use commander_core::{clip, compare, format, fs, fsutil, ops, programs, tr};
 use commander_pdf::{is_pdf, Document, Trouble};
 use commander_ui::{EditorWindow, MainWindow, PageBox, PagePicture, PageRun, View, ViewerWindow};
 use slint::platform::WindowEvent;
@@ -1378,14 +1378,18 @@ impl Viewer {
 
 // ---------------------------------------------------------------- Editor
 
+type Then = Box<dyn FnOnce()>;
+
 struct Editor {
     win: EditorWindow,
-    path: PathBuf,
+    path: RefCell<PathBuf>,
     doc: RefCell<TextDoc>,
     tabs: Cell<Tabs>,
     dirty: Cell<bool>,
     needle: RefCell<String>,
     at: Cell<usize>,
+    /// What follows when the user has decided about another version of the file.
+    after: RefCell<Option<Then>>,
 }
 
 impl Child for Editor {
@@ -1419,12 +1423,13 @@ impl Editor {
         }
         let e = Rc::new(Editor {
             win,
-            path: path.to_path_buf(),
+            path: RefCell::new(path.to_path_buf()),
             doc: RefCell::new(doc),
             tabs: Cell::new(tabs),
             dirty: Cell::new(false),
             needle: Default::default(),
             at: Cell::new(0),
+            after: Default::default(),
         });
         e.connect(app);
         e.title();
@@ -1437,11 +1442,10 @@ impl Editor {
 
     fn title(&self) {
         let mark = if self.dirty.get() { "● " } else { "" };
-        self.win.set_caption(format!("{mark}{} — {}", fs::show(&self.path), tr("Edit")).into());
+        self.win.set_caption(format!("{mark}{} — {}", fs::show(&self.path.borrow()), tr("Edit")).into());
         let d = self.doc.borrow();
-        let ends = if d.crlf { "CRLF" } else { "LF" };
         let bom = if d.bom { " BOM" } else { "" };
-        self.win.set_status(format!("{}{bom}   {ends}", d.encoding).into());
+        self.win.set_status(format!("{}{bom}   {}", d.encoding, d.ends()).into());
     }
 
     /// The same file in another encoding.
@@ -1455,6 +1459,7 @@ impl Editor {
                 if !d.lossy {
                     self.win.set_message(SharedString::new());
                 }
+                self.win.set_encoding(encoding_index(d.encoding));
                 *self.doc.borrow_mut() = d;
                 self.title();
             }
@@ -1464,8 +1469,16 @@ impl Editor {
 
     /// `then` is called when the file has been saved.
     fn save(self: &Rc<Self>, then: impl FnOnce() + 'static) {
+        // Writing may change the path, so it must not be borrowed any more.
+        let path = self.path.borrow().clone();
+        self.write(path, TextDoc::save, Box::new(then));
+    }
+
+    fn write(self: &Rc<Self>, to: PathBuf, how: fn(&mut TextDoc, &Path) -> std::io::Result<()>, then: Then) {
+        self.win.set_asking(false);
+        self.win.set_versions(SharedString::new());
         let shown = self.win.get_text();
-        let doc = {
+        let mut doc = {
             let mut d = self.doc.borrow_mut();
             d.text = self.tabs.get().hide(&shown);
             if d.lossy {
@@ -1473,30 +1486,92 @@ impl Editor {
             }
             d.clone()
         };
-        let me = self.clone();
-        let saved = move |res: std::io::Result<()>| match res {
-            Ok(()) => {
-                // Somebody may have typed meanwhile.
-                me.dirty.set(me.win.get_text() != shown);
-                me.win.set_message(SharedString::new());
-                me.title();
-                if !me.dirty.get() {
-                    then();
-                }
-            }
-            Err(e) => me.win.set_message(commander_core::ops::describe(&e).into()),
-        };
-        if !fs::is_remote(&self.path) {
-            return saved(doc.save(&self.path));
+        if !fs::is_remote(&to) {
+            let res = how(&mut doc, &to);
+            return self.written(shown, to, doc, res, then);
         }
         self.win.set_message(tr("Saving…").into());
-        let (path, to) = (self.path.clone(), self.path.clone());
-        background(move || doc.save(&to), move |app, res| {
+        let (me, path) = (self.clone(), to.clone());
+        let work = move || {
+            let res = how(&mut doc, &path);
+            (doc, res)
+        };
+        background(work, move |app, (doc, res)| {
             // The copies are old now, even if the time is the same.
-            app.fetched.borrow_mut().iter_mut().filter(|f| f.is_of(&path)).for_each(|f| f.outdate());
-            saved(res);
+            app.fetched.borrow_mut().iter_mut().filter(|f| f.is_of(&to)).for_each(|f| f.outdate());
+            me.written(shown, to, doc, res, then);
             app.refresh(0);
             app.refresh(1);
+        });
+    }
+
+    fn written(&self, shown: SharedString, to: PathBuf, mut doc: TextDoc, res: std::io::Result<()>, then: Then) {
+        // Another one may have been chosen meanwhile.
+        doc.encoding = self.doc.borrow().encoding;
+        *self.doc.borrow_mut() = doc;
+        if let Err(e) = res {
+            let Some(c) = changed(&e) else { return self.win.set_message(ops::describe(&e).into()) };
+            let own = tr("Your version is only in the editor yet. Nothing has been saved.");
+            self.win.set_message(SharedString::new());
+            self.win.set_gone(c.gone);
+            self.win.set_versions(format!("{c}. {own}").into());
+            *self.after.borrow_mut() = Some(then);
+            return;
+        }
+        // Somebody may have typed meanwhile.
+        self.dirty.set(self.win.get_text() != shown);
+        self.win.set_message(SharedString::new());
+        let name = fs::show_name(to.file_name().unwrap_or_default());
+        let moved = self.path.replace(to.clone()) != to;
+        self.title();
+        if moved {
+            self.win.set_status(format!("{}: {name}", tr("Saved as")).into());
+        }
+        if !self.dirty.get() {
+            then();
+        }
+    }
+
+    /// The user has decided about the two versions.
+    fn resolve(self: &Rc<Self>, what: i32) {
+        let path = self.path.borrow().clone();
+        let after = || self.after.take().unwrap_or_else(|| Box::new(|| {}));
+        match what {
+            0 => return self.compare(),
+            // From now on the copy is what is edited.
+            1 => self.write(ops::free_name(&path), TextDoc::save_new, after()),
+            2 => {
+                let weak = Rc::downgrade(self);
+                let encoding = self.doc.borrow().encoding;
+                background(move || TextDoc::load(&path, Some(encoding)), move |_, res| {
+                    let Some(e) = weak.upgrade() else { return };
+                    if res.is_ok() {
+                        e.dirty.set(false);
+                    }
+                    e.reread(res);
+                });
+            }
+            3 => self.write(path, TextDoc::overwrite, after()),
+            _ => drop(after()),
+        }
+        self.win.set_versions(SharedString::new());
+        self.win.invoke_focus_text();
+    }
+
+    /// The bar with the choice stays under the window with the differences.
+    fn compare(&self) {
+        let path = self.path.borrow().clone();
+        let (encoding, mine) = (self.doc.borrow().encoding, self.tabs.get().hide(&self.win.get_text()));
+        let titles = (format!("{}: {}", tr("In the file"), fs::show(&path)), tr("In the editor"));
+        let work = move || TextDoc::load(&path, Some(encoding)).map(|there| compare::diff(&there.text, &mine));
+        let win = self.win.as_weak();
+        background(work, move |app, rows| match rows {
+            Ok(rows) => crate::tools::show_diff(app, titles.0, titles.1, rows),
+            Err(e) => {
+                if let Some(w) = win.upgrade() {
+                    w.set_message(ops::describe(&e).into());
+                }
+            }
         });
     }
 
@@ -1538,15 +1613,16 @@ impl Editor {
                 e.title();
                 return;
             }
-            if fs::is_remote(&e.path) {
-                let (path, weak) = (e.path.clone(), Rc::downgrade(&e));
+            if fs::is_remote(&e.path.borrow()) {
+                let (path, weak) = (e.path.borrow().clone(), Rc::downgrade(&e));
                 return background(move || TextDoc::load(&path, Some(name)), move |_, res| {
                     if let Some(e) = weak.upgrade() {
                         e.reread(res);
                     }
                 });
             }
-            e.reread(TextDoc::load(&e.path, Some(name)));
+            let doc = TextDoc::load(&e.path.borrow(), Some(name));
+            e.reread(doc);
         });
         let e = Rc::downgrade(self);
         self.win.on_find(move |text| {
@@ -1575,6 +1651,7 @@ impl Editor {
         let leave = Rc::new(move || {
             let (Some(e), Some(app)) = (e.upgrade(), a.upgrade()) else { return };
             if e.dirty.get() {
+                e.win.set_versions(SharedString::new());
                 e.win.set_asking(true);
             } else {
                 forget(&app, &e);
@@ -1589,14 +1666,28 @@ impl Editor {
         });
         let (e, a) = (Rc::downgrade(self), Rc::downgrade(app));
         self.win.on_answer(move |i| {
-            let (e, app) = (e.upgrade().unwrap(), a.upgrade().unwrap());
-            e.win.set_asking(false);
-            if i == 1 {
-                forget(&app, &e);
-            } else if i == 0 {
-                let me = e.clone();
-                e.save(move || forget(&app, &me));
-            }
+            // The button goes with the bar, so it has to be done with its event.
+            let e = e.clone();
+            later(&a.upgrade().unwrap(), move |app| {
+                let Some(e) = e.upgrade() else { return };
+                e.win.set_asking(false);
+                e.win.invoke_focus_text();
+                if i == 1 {
+                    forget(app, &e);
+                } else if i == 0 {
+                    let (me, app) = (e.clone(), app.clone());
+                    e.save(move || forget(&app, &me));
+                }
+            });
+        });
+        let (e, a) = (Rc::downgrade(self), Rc::downgrade(app));
+        self.win.on_resolve(move |i| {
+            let e = e.clone();
+            later(&a.upgrade().unwrap(), move |_| {
+                if let Some(e) = e.upgrade() {
+                    e.resolve(i);
+                }
+            });
         });
     }
 }

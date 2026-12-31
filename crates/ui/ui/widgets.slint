@@ -90,10 +90,11 @@ export component SettingRow inherits Rectangle {
     border-width: 1px;
     border-color: Theme.card-border;
     border-radius: 4px;
-    min-height: 62px;
+    // A long description needs more lines in a narrow window.
+    min-height: max(62px, row.min-height);
     vertical-stretch: 0;
 
-    HorizontalLayout {
+    row := HorizontalLayout {
         padding-left: 16px;
         padding-right: 16px;
         padding-top: 10px;

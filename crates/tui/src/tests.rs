@@ -288,7 +288,59 @@ fn viewer_and_editor() {
     r.keys("F2 F10");
     assert!(r.app.pages.is_empty());
     let text = std::fs::read_to_string(r.left().join("b.txt")).unwrap();
+    let text = &*text;
     assert_eq!(text, "Xbeta\n\tline two\n");
+
+    // Another program writes to the file while it is edited.
+    let file = r.left().join("b.txt");
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+    r.keys("F4");
+    r.text("Y");
+    std::fs::write(&file, "theirs\n\tline two\n").unwrap();
+    r.keys("F2");
+    r.wait_for("two versions");
+    r.keys("Esc");
+    assert_eq!(read(&file), "theirs\n\tline two\n");
+    r.keys("F2 Enter");
+    r.wait_for("+YXbeta");
+    assert!(r.screen().contains("-theirs"));
+    r.keys("Esc F2 Right Enter");
+    r.wait_for("Saved as: b (2).txt");
+    assert_eq!((read(&file), read(&r.left().join("b (2).txt"))), ("theirs\n\tline two\n".into(), "YXbeta\n\tline two\n".into()));
+    r.keys("F10");
+    assert!(r.app.pages.is_empty());
+    std::fs::remove_file(r.left().join("b (2).txt")).unwrap();
+    // Read again, and what was typed comes back; then it goes over the other one.
+    r.cursor_on("b.txt");
+    r.keys("F4");
+    r.text("Z");
+    std::fs::write(&file, "third\n").unwrap();
+    r.keys("F2 Right Right Enter");
+    r.wait_for("Read again, Ctrl+Z");
+    assert!(r.screen().contains("third") && !r.screen().contains("Ztheirs"));
+    r.keys("Ctrl+z");
+    r.wait_for("Ztheirs");
+    std::fs::write(&file, "fourth\n").unwrap();
+    // On the way out, too.
+    r.keys("Esc");
+    r.wait_for("unsaved changes");
+    r.keys("Enter");
+    r.wait_for("two versions");
+    r.keys("Right Right Right Enter");
+    assert!(r.app.pages.is_empty());
+    assert_eq!(read(&file), "Ztheirs\n\tline two\n");
+    // The file is gone.
+    r.keys("F4");
+    r.text("W");
+    std::fs::remove_file(&file).unwrap();
+    r.keys("F2");
+    r.wait_for("deleted the file");
+    r.keys("Esc");
+    assert!(!file.exists());
+    r.keys("F2 Enter F10");
+    assert!(r.app.pages.is_empty());
+    assert_eq!(read(&file), "WZtheirs\n\tline two\n");
+    std::fs::write(&file, text).unwrap();
 
     // Leaving with changes asks; "Discard" keeps the file.
     r.keys("F4");
@@ -391,9 +443,9 @@ fn hidden_files_come_and_go() {
     std::fs::write(r.left().join("new.txt"), "").unwrap();
     r.keys("Ctrl+R");
     r.wait_for("new.txt");
-    assert!(!r.screen().contains(".dot"));
+    assert!(!r.screen().contains(".dot") && r.screen().contains("not shown: 1"));
     r.keys("Ctrl+H");
-    assert!(r.screen().contains(".dot"));
+    assert!(r.screen().contains(".dot") && !r.screen().contains("not shown"));
     r.keys("Ctrl+H");
     assert!(!r.screen().contains(".dot"));
 }

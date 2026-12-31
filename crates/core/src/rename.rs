@@ -329,42 +329,45 @@ fn date_part(code: &str) -> Option<&'static str> {
     })
 }
 
-/// Renames everything or nothing. Names may be swapped or shifted: files whose
-/// target is occupied by another file of the list go through a temporary name.
-pub fn apply(files: &[Source], previews: &[Preview]) -> io::Result<Vec<PathBuf>> {
+/// Old and new paths for [`all`]; an error if one of the names is not possible.
+pub fn pairs(files: &[Source], previews: &[Preview]) -> io::Result<Vec<(PathBuf, PathBuf)>> {
     if let Some(p) = previews.iter().find(|p| p.error.is_some()) {
         let text = format!("{}: {}", p.new, p.error.as_deref().unwrap_or_default());
         return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
     }
-    fn dir(f: &Source) -> &Path {
-        f.path.parent().unwrap_or(Path::new(""))
+    let to = |f: &Source, p: &Preview| fs::child(f.path.parent().unwrap_or(Path::new("")), &p.new);
+    Ok(files.iter().zip(previews).map(|(f, p)| (f.path.clone(), to(f, p))).collect())
+}
+
+/// Renames everything or nothing. Names may be swapped or shifted: files whose
+/// target is occupied by another file of the list go through a temporary name.
+/// Links inside of folders are not looked at, see [`crate::ops::Job::Rename`].
+pub fn all(pairs: &[(PathBuf, PathBuf)]) -> Result<(), (PathBuf, io::Error)> {
+    if let [(from, to)] = pairs {
+        return rename_new(from, to).map_err(|e| (from.clone(), e));
     }
     let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let res = (|| -> io::Result<()> {
-        let mut second = Vec::new();
-        for (i, (f, p)) in files.iter().zip(previews).enumerate() {
-            if p.old == p.new {
-                continue;
-            }
-            let to = fs::child(dir(f), &p.new);
-            let tmp = fs::child(dir(f), &format!(".ren{}-{i}.tmp", std::process::id()));
-            rename_new(&f.path, &tmp)?;
-            done.push((f.path.clone(), tmp.clone()));
-            second.push((tmp, to));
-        }
-        for (tmp, to) in second {
-            rename_new(&tmp, &to)?;
-            done.push((tmp, to));
-        }
+    let mut step = |from: &Path, to: &Path, shown: &Path| {
+        rename_new(from, to).map_err(|e| (shown.to_path_buf(), e))?;
+        done.push((from.to_path_buf(), to.to_path_buf()));
         Ok(())
+    };
+    let res = (|| {
+        let mut second = Vec::new();
+        for (i, (from, to)) in pairs.iter().enumerate().filter(|(_, p)| p.0 != p.1) {
+            let dir = from.parent().unwrap_or(Path::new(""));
+            let tmp = fs::child(dir, &format!(".ren{}-{i}.tmp", std::process::id()));
+            step(from, &tmp, from)?;
+            second.push((tmp, to, from));
+        }
+        second.iter().try_for_each(|(tmp, to, from)| step(tmp, to, from))
     })();
-    if let Err(e) = res {
+    if res.is_err() {
         for (from, to) in done.iter().rev() {
             let _ = fs::rename(to, from);
         }
-        return Err(e);
     }
-    Ok(files.iter().zip(previews).map(|(f, p)| fs::child(dir(f), &p.new)).collect())
+    res
 }
 
 /// `fs::rename` replaces existing files; this one refuses.
@@ -477,7 +480,7 @@ mod tests {
         let swap = Rules { name: "[C2]".into(), step: -1, ..Default::default() };
         let p = preview(&files, &swap).unwrap();
         assert!(p.iter().all(|p| p.error.is_none()), "{p:?}");
-        apply(&files, &p).unwrap();
+        all(&pairs(&files, &p).unwrap()).unwrap();
         assert_eq!(fs::read_to_string(t.path().join("2.txt")).unwrap(), "1.txt");
         assert_eq!(fs::read_to_string(t.path().join("1.txt")).unwrap(), "2.txt");
     }

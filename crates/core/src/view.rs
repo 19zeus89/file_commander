@@ -492,9 +492,43 @@ pub struct TextDoc {
     pub text: String,
     pub encoding: &'static str,
     pub bom: bool,
+    /// Of new lines, and of all if they are the same.
     pub crlf: bool,
     /// Some bytes could not be decoded; saving would damage the file.
     pub lossy: bool,
+    /// The text as it is in the file, if its lines have different ends.
+    mixed: Option<String>,
+    /// What was in the file. `None`: there was no file.
+    seen: Option<Sum>,
+}
+
+type Sum = [u8; 32];
+
+/// Another program has written to the file, or deleted it, since it was read.
+#[derive(Debug)]
+pub struct Changed {
+    pub gone: bool,
+}
+
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&tr(if self.gone {
+            "Another program has deleted the file"
+        } else {
+            "Another program has changed the file in the meantime"
+        }))
+    }
+}
+impl std::error::Error for Changed {}
+
+/// Whether an editor has to ask what to do with the two versions.
+pub fn changed(e: &io::Error) -> Option<&Changed> {
+    e.get_ref()?.downcast_ref()
+}
+
+fn sum(data: &[u8]) -> Sum {
+    use sha2::Digest;
+    sha2::Sha256::digest(data).into()
 }
 
 pub const EDIT_LIMIT: u64 = 16 << 20;
@@ -507,6 +541,17 @@ impl TextDoc {
             bom: false,
             crlf: cfg!(windows),
             lossy: false,
+            mixed: None,
+            seen: None,
+        }
+    }
+
+    /// For the line about the file.
+    pub fn ends(&self) -> &'static str {
+        match (&self.mixed, self.crlf) {
+            (Some(_), _) => "CRLF + LF",
+            (None, true) => "CRLF",
+            (None, false) => "LF",
         }
     }
 
@@ -523,22 +568,42 @@ impl TextDoc {
             .unwrap_or_else(|| guess_encoding(&bytes, true));
         let bom = Encoding::for_bom(&bytes).is_some_and(|(e, _)| e == enc);
         let (text, malformed) = enc.decode_with_bom_removal(&bytes);
-        let crlf = text.contains("\r\n") || (!text.contains('\n') && cfg!(windows));
-        // Mixed line ends cannot be restored either.
-        let mixed = crlf && text.matches('\n').count() != text.matches("\r\n").count();
+        let (all, long) = (text.matches('\n').count(), text.matches("\r\n").count());
+        let mixed = long > 0 && long < all;
         Ok(TextDoc {
             encoding: enc.name(),
             bom,
-            crlf,
+            crlf: if all == 0 { cfg!(windows) } else { long * 2 >= all },
             lossy: malformed || is_binary(&bytes),
-            text: if mixed { text.into_owned() } else { text.replace("\r\n", "\n") },
+            text: text.replace("\r\n", "\n"),
+            mixed: mixed.then(|| text.into_owned()),
+            seen: Some(sum(&bytes)),
         })
     }
 
-    pub fn save(&self, path: &Path) -> io::Result<()> {
+    /// Refuses if another program has written to the file since it was read, see
+    /// [`changed`].
+    pub fn save(&mut self, path: &Path) -> io::Result<()> {
+        self.write(path, false)
+    }
+
+    /// Whatever is there now goes.
+    pub fn overwrite(&mut self, path: &Path) -> io::Result<()> {
+        self.write(path, true)
+    }
+
+    /// Writes the text to a new file, for which there must be no other one.
+    pub fn save_new(&mut self, path: &Path) -> io::Result<()> {
+        let seen = self.seen.take();
+        self.write(path, false).inspect_err(|_| self.seen = seen)
+    }
+
+    fn write(&mut self, path: &Path, over: bool) -> io::Result<()> {
         let mut text = self.text.replace("\r\n", "\n");
-        if self.crlf {
-            text = text.replace('\n', "\r\n");
+        match &self.mixed {
+            Some(old) => text = with_ends(old, &text, self.crlf),
+            None if self.crlf => text = text.replace('\n', "\r\n"),
+            None => {}
         }
         let mut out = Vec::new();
         match self.encoding {
@@ -565,8 +630,79 @@ impl TextDoc {
                 out.extend_from_slice(&bytes);
             }
         }
-        crate::fsutil::save(path, &out)
+        let new = sum(&out);
+        crate::fsutil::save_if(path, &out, || {
+            let there = match crate::fs::read(path) {
+                _ if over => return Ok(()),
+                Ok(data) => Some(sum(&data)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            // The same contents are no other version, whoever has written them.
+            if there == self.seen || there == Some(new) {
+                return Ok(());
+            }
+            Err(io::Error::other(Changed { gone: there.is_none() }))
+        })?;
+        self.seen = Some(new);
+        if self.mixed.is_some() {
+            self.mixed = Some(text);
+        }
+        Ok(())
     }
+}
+
+/// Every line that was there keeps its end. A changed one has that of the line before
+/// the change, and an additional one that of its neighbour.
+fn with_ends(old: &str, new: &str, crlf: bool) -> String {
+    let split = |text: &str| text.split('\n').count();
+    let mut before: Vec<(&str, Option<bool>)> = Vec::with_capacity(split(old));
+    for line in old.split('\n') {
+        before.push(match line.strip_suffix('\r') {
+            Some(l) => (l, Some(true)),
+            None => (line, Some(false)),
+        });
+    }
+    // Behind the last line is nothing.
+    if let (Some(last), Some(line)) = (before.last_mut(), old.rsplit('\n').next()) {
+        *last = (line, None);
+    }
+    let lines: Vec<&str> = new.split('\n').collect();
+    let same = |a: &(&str, Option<bool>), b: &&str| a.0 == *b;
+    let start = before.iter().zip(&lines).take_while(|(a, b)| same(a, b)).count();
+    let most = before.len().min(lines.len()) - start;
+    let end = before.iter().rev().zip(lines.iter().rev()).take(most).take_while(|(a, b)| same(a, b)).count();
+    let mut ends: Vec<Option<bool>> = vec![None; lines.len()];
+    for i in 0..start {
+        ends[i] = before[i].1;
+    }
+    for i in 1..=end {
+        ends[lines.len() - i] = before[before.len() - i].1;
+    }
+    let texts: Vec<&str> = before[start..before.len() - end].iter().map(|l| l.0).collect();
+    let steps = similar::capture_diff_slices_deadline(
+        similar::Algorithm::Myers,
+        &texts,
+        &lines[start..lines.len() - end],
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(2)),
+    );
+    for s in steps {
+        let (_, was, is) = s.as_tag_tuple();
+        for (i, at) in is.enumerate() {
+            let from = (start + was.start + i).min((start + was.end).saturating_sub(1));
+            ends[start + at] = before[from].1;
+        }
+    }
+    let mut out = String::with_capacity(old.len().max(new.len()) + lines.len());
+    let mut last = crlf;
+    for (i, line) in lines.iter().enumerate() {
+        out.push_str(line);
+        if i + 1 < lines.len() {
+            last = ends[i].unwrap_or(last);
+            out.push_str(if last { "\r\n" } else { "\n" });
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -736,18 +872,12 @@ mod tests {
             b"\xEF\xBB\xBFa\r\nb\r\n",
             "пример\nтекста".as_bytes(),
             b"\xFF\xFEa\0\n\0",
-            b"mixed\r\nends\n",
+            b"\xEF\xBB\xBFmixed\r\nends\nof\r\nlines",
         ];
         for s in samples {
             fs::write(&p, s).unwrap();
             let mut d = TextDoc::load(&p, None).unwrap();
             assert!(!d.lossy);
-            if s.starts_with(b"mixed") {
-                // Unifies the ends, and that is only done on an explicit save.
-                d.save(&p).unwrap();
-                assert_eq!(fs::read(&p).unwrap(), b"mixed\r\nends\r\n");
-                continue;
-            }
             d.save(&p).unwrap();
             assert_eq!(fs::read(&p).unwrap(), s);
             d.encoding = "windows-1252";
@@ -755,5 +885,102 @@ mod tests {
             assert!(d.save(&p).is_err());
             assert_eq!(fs::read(&p).unwrap(), s);
         }
+    }
+
+    #[test]
+    fn lines_keep_their_ends() {
+        let old = "A\r\nB\nC\r\nD\nE";
+        for (new, want) in [
+            ("1A\nB\nC\nD\nE", "1A\r\nB\nC\r\nD\nE"),
+            ("A\nB1\nC\nD\nE", "A\r\nB1\nC\r\nD\nE"),
+            ("A\nB\nC\nD\nE1", "A\r\nB\nC\r\nD\nE1"),
+            // Enter in the middle, before and behind a line, and at the end.
+            ("A\nB\nb\nC\nD\nE", "A\r\nB\nb\nC\r\nD\nE"),
+            ("A\nB\nC\nc\nD\nE", "A\r\nB\nC\r\nc\r\nD\nE"),
+            ("A\nB\nC\nD\nE\n", "A\r\nB\nC\r\nD\nE\n"),
+            ("new\nA\nB\nC\nD\nE", "new\r\nA\r\nB\nC\r\nD\nE"),
+            // Without a line.
+            ("A\nC\nD\nE", "A\r\nC\r\nD\nE"),
+            ("A\nB\nC", "A\r\nB\nC"),
+            ("B\nD", "B\nD"),
+            ("D\nE", "D\nE"),
+            ("", ""),
+            // Two places at once.
+            ("A\nB2\nC\nD\nx\ny\nE", "A\r\nB2\nC\r\nD\nx\ny\nE"),
+            ("1\n2\n3\n4\n5\n6\n7", "1\r\n2\n3\r\n4\n5\n6\n7"),
+        ] {
+            assert_eq!(with_ends(old, new, true), want, "{new:?}");
+        }
+        assert_eq!(with_ends("a\r\nb\n", "a\nb\n", true), "a\r\nb\n");
+        assert_eq!(with_ends("a\r\nb\r", "a\nb\r", true), "a\r\nb\r");
+        // A long text in a moment.
+        let old = "line\r\nnext\n".repeat(100_000);
+        let new = format!("first\n{}last", old.replace("\r\n", "\n"));
+        assert_eq!(with_ends(&old, &new, true), format!("first\r\n{old}last"));
+    }
+
+    /// Nothing that another program has written is lost without a question.
+    #[test]
+    fn foreign_changes_are_noticed() {
+        let t = tempfile::tempdir().unwrap();
+        let (p, other) = (t.path().join("f"), t.path().join("other"));
+        let open = |text: &str| {
+            fs::write(&p, text).unwrap();
+            let mut d = TextDoc::load(&p, None).unwrap();
+            d.text = "mine".into();
+            d
+        };
+        let refused = |d: &mut TextDoc, gone: bool| {
+            let names = || fs::read_dir(t.path()).unwrap().count();
+            let before = names();
+            let e = d.save(&p).unwrap_err();
+            assert_eq!(changed(&e).unwrap().gone, gone);
+            assert_eq!((d.text.as_str(), names()), ("mine", before));
+        };
+        // Also if the size is the same, or another file has taken the place.
+        let mut d = open("abc");
+        fs::write(&p, "xyz").unwrap();
+        refused(&mut d, false);
+        assert_eq!(fs::read(&p).unwrap(), b"xyz");
+        d.overwrite(&p).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"mine");
+        // The own version is no foreign one.
+        d.text = "again".into();
+        d.save(&p).unwrap();
+
+        let mut d = open("abc");
+        fs::write(&other, "abc and more").unwrap();
+        fs::rename(&other, &p).unwrap();
+        refused(&mut d, false);
+
+        let mut d = open("abc");
+        fs::remove_file(&p).unwrap();
+        refused(&mut d, true);
+        assert!(!p.exists());
+        d.save_new(&p).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"mine");
+
+        // A copy goes only to a free name.
+        let mut d = open("abc");
+        fs::write(&other, "taken").unwrap();
+        assert!(changed(&d.save_new(&other).unwrap_err()).is_some());
+        assert_eq!(fs::read(&other).unwrap(), b"taken");
+        // The refusal has not changed what is known about the file.
+        d.save(&p).unwrap();
+
+        // Written again without a change, or as it is here.
+        let mut d = open("abc");
+        fs::write(&p, "abc").unwrap();
+        d.save(&p).unwrap();
+        let mut d = open("abc");
+        fs::write(&p, "mine").unwrap();
+        d.save(&p).unwrap();
+
+        // A new file that somebody else has made, too.
+        fs::remove_file(&p).unwrap();
+        let mut d = TextDoc::empty();
+        d.text = "mine".into();
+        fs::write(&p, "theirs").unwrap();
+        refused(&mut d, false);
     }
 }

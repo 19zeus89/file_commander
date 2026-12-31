@@ -1,5 +1,6 @@
 //! Directory synchronisation and text comparison.
 
+use crate::links::under;
 use crate::mask::MaskList;
 use crate::ops::SyncStep;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -149,7 +150,7 @@ pub fn scan(
             (Some(a), Some(b)) => match (&a.thing, &b.thing) {
                 (Thing::File, Thing::File) => files(left, right, &item.rel, a, b, opt, cancel)?,
                 // The time of a link says nothing about where it leads.
-                (Thing::Link(x), Thing::Link(y)) if x == y => Action::Equal,
+                (Thing::Link(x), Thing::Link(y)) if x == y || counterparts((x, left), (y, right)) => Action::Equal,
                 (Thing::Link(_), Thing::Link(_)) if opt.asymmetric => Action::ToRight,
                 _ => Action::Unknown,
             },
@@ -157,6 +158,15 @@ pub fn scan(
         out.push(item);
     }
     Ok(out)
+}
+
+/// Links from one place in the folder to another. In a copy of the folder they lead
+/// to the copy.
+fn counterparts((x, left): (&Path, &Path), (y, right): (&Path, &Path)) -> bool {
+    match (under(x, left), under(y, right)) {
+        (Some(x), Some(y)) => under(&x, &y).is_some_and(|rest| rest.as_os_str().is_empty()),
+        _ => false,
+    }
 }
 
 fn files(
@@ -313,9 +323,58 @@ pub fn diff(left: &str, right: &str) -> Vec<DiffRow> {
     out
 }
 
+/// The lines that differ, with some lines around them, as one text.
+pub fn differences(left: &str, right: &str) -> String {
+    const AROUND: usize = 2;
+    let rows = diff(left, right);
+    let mut out = String::new();
+    let mut from = 0;
+    while let Some(first) = (from..rows.len()).find(|i| rows[*i].changed) {
+        let end = (first..rows.len()).find(|i| !rows[*i].changed).unwrap_or(rows.len());
+        let start = first.saturating_sub(AROUND).max(from);
+        if start > from || from == 0 && start > 0 {
+            out += "        …\n";
+        }
+        let next = (end + AROUND).min(rows.len());
+        for r in rows[start..first].iter().filter_map(|r| r.right.as_ref()) {
+            out += &format!("{:6}  {}\n", r.0, r.1);
+        }
+        for (sign, side) in [('-', true), ('+', false)] {
+            let lines = rows[first..end].iter().filter_map(|r| if side { r.left.as_ref() } else { r.right.as_ref() });
+            for (n, text) in lines {
+                out += &format!("{n:6} {sign}{text}\n");
+            }
+        }
+        // The lines behind it, unless the next change is that near.
+        let quiet = (end..next).take_while(|i| !rows[*i].changed).count();
+        for r in rows[end..end + quiet].iter().filter_map(|r| r.right.as_ref()) {
+            out += &format!("{:6}  {}\n", r.0, r.1);
+        }
+        from = end + quiet;
+    }
+    if from > 0 && from < rows.len() {
+        out += "        …\n";
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_differences() {
+        let text = |change: &[(usize, &str)]| {
+            let line = |i: usize| change.iter().find(|c| c.0 == i).map_or(format!("line {i}"), |c| c.1.to_string());
+            (1..=20).map(line).collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!(differences("a\nb", "a\nb"), "");
+        let got = differences(&text(&[]), &text(&[(1, "first"), (4, "near"), (12, "far")]));
+        let want = "     1 -line 1\n     1 +first\n     2  line 2\n     3  line 3\n     4 -line 4\n     4 +near\n     5  line 5\n     6  line 6\n        …\n    10  line 10\n    11  line 11\n    12 -line 12\n    12 +far\n    13  line 13\n    14  line 14\n        …\n";
+        assert_eq!(got, want);
+        assert_eq!(differences("a", "a\nb"), "     1  a\n     2 +b\n");
+        assert!(differences(&text(&[]), &text(&[(20, "x")])).starts_with("        …\n    18  line 18\n"));
+    }
 
     #[test]
     fn text_rows() {

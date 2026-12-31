@@ -420,6 +420,11 @@ impl Tab {
         t
     }
 
+    /// How many are hidden or do not match the filter. "Mark all" leaves them out.
+    pub fn unseen(&self) -> usize {
+        self.entries.len() - self.rows.len()
+    }
+
     pub fn set_dir_sizes(&mut self, sizes: &[(PathBuf, u64)]) {
         for (p, n) in sizes {
             if let Some(e) = self.entries.iter_mut().find(|e| e.path == *p) {
@@ -649,7 +654,9 @@ mod tests {
         let mut t = open(dir.path());
         t.arrange(&set());
         assert_eq!(names(&t), ["..", "alpha", "beta", "b.txt", "c.log"]);
+        assert_eq!(t.unseen(), 2);
         t.arrange(&shown);
+        assert_eq!(t.unseen(), 0);
         assert_eq!(t.rows.len(), 7);
 
         // Without directories: the insides of a hidden one do not appear.

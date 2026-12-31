@@ -4,16 +4,17 @@
 use crate::archive::{self, PackOptions};
 use crate::format::{date_seconds, grouped};
 use crate::fsutil::Stamp;
-use crate::{busy, checksum, fsutil, threads, tr};
+use crate::links::{Plan, Sample, Trouble};
+use crate::{busy, checksum, fsutil, links, rename, threads, tr};
 use std::cell::Cell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use crate::fs::{self, File};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 /// The user pressed Cancel.
@@ -58,6 +59,11 @@ pub enum Answer {
     /// Of a file with several names: this name goes, the contents stay.
     NameOnly,
     NameOnlyAll,
+    /// Links inside of copied folders: lead to the copy, or still to the original.
+    ToCopy,
+    ToOriginal,
+    /// In spite of what the question has told.
+    Continue,
     Password(String),
     Cancel,
 }
@@ -83,6 +89,10 @@ pub enum Question {
     OtherNames { path: PathBuf, names: Option<u64> },
     /// A link among the files to pack. `outside`: it leads out of them.
     PackLink { path: PathBuf, target: PathBuf, outside: bool },
+    /// Links lead to something that is copied with them. `outside`: how many others.
+    InnerLinks { count: usize, outside: usize, sample: Sample },
+    /// The same when something is moved, but links cannot be made there.
+    LinksLost { link: PathBuf, target: PathBuf, message: String },
 }
 
 impl Question {
@@ -97,6 +107,8 @@ impl Question {
             Question::OtherNames { names: Some(_), .. } => tr("The file has other names"),
             Question::OtherNames { names: None, .. } => tr("The file may have other names"),
             Question::PackLink { .. } => tr("Links cannot be kept in the archive"),
+            Question::InnerLinks { .. } => tr("Where shall the links lead?"),
+            Question::LinksLost { .. } => tr("The links cannot be kept"),
         }
     }
 
@@ -149,6 +161,26 @@ impl Question {
                 };
                 format!("{}\n→ {}\n\n{}", fs::show(path), fs::show(target), tr(text))
             }
+            Question::InnerLinks { count, outside, sample } => {
+                let mut text = format!("{}: {count}\n", tr("Links to something that is copied with them"));
+                if *outside > 0 {
+                    text += &format!("{}: {outside}\n", tr("Other links, they keep their address"));
+                }
+                format!(
+                    "{text}\n{}\n→ {}\n\n{}\n→ {}\n\n{}",
+                    fs::show(&sample.link),
+                    fs::show(&sample.target),
+                    tr("In an independent copy the link leads to the copied data:"),
+                    fs::show(&sample.new_target),
+                    tr("Otherwise it leads to the original: what is changed through the link changes there.")
+                )
+            }
+            Question::LinksLost { link, target, message } => format!(
+                "{}\n→ {}\n\n{message}\n\n{}",
+                fs::show(link),
+                fs::show(target),
+                tr("The links would go on leading to the old place, where nothing is any more. Nothing has been changed yet.")
+            ),
         }
     }
 
@@ -199,11 +231,22 @@ impl Question {
                 (tr("Delete all such names"), A::NameOnlyAll),
                 (tr("Cancel"), A::Cancel),
             ],
+            // More than the user has chosen is packed only on purpose.
             Question::PackLink { .. } => vec![
-                (tr("Pack the contents"), A::Contents),
                 (tr("Skip"), A::Skip),
-                (tr("Pack the contents of all"), A::ContentsAll),
+                (tr("Pack the contents"), A::Contents),
                 (tr("Skip all"), A::SkipAll),
+                (tr("Pack the contents of all"), A::ContentsAll),
+                (tr("Cancel"), A::Cancel),
+            ],
+            Question::InnerLinks { .. } => vec![
+                (tr("Independent copy"), A::ToCopy),
+                (tr("Links to the original"), A::ToOriginal),
+                (tr("Cancel"), A::Cancel),
+            ],
+            Question::LinksLost { .. } => vec![
+                (tr("Retry"), A::Retry),
+                (tr("Continue anyway"), A::Continue),
                 (tr("Cancel"), A::Cancel),
             ],
             Question::NoSpace { .. } => vec![
@@ -268,6 +311,15 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// Above the list of what the operation has to tell.
+    pub fn outcome(&self, title: &str) -> String {
+        match (self.cancelled, self.partial) {
+            (true, _) => format!("{title}: {}", tr("stopped on the way")),
+            (_, true) => format!("{title}: {}", tr("done, but not everything")),
+            _ => title.to_string(),
+        }
+    }
+
     /// 0.0 to 1.0.
     pub fn fraction(&self) -> f32 {
         let part = |done: u64, total: u64| (done as f64 / total as f64).min(1.0) as f32;
@@ -314,6 +366,11 @@ struct Shared {
     spared: Mutex<HashSet<(u64, u64)>>,
     /// Of wiping: files, names that were only deleted, skipped ones.
     wiped: [AtomicU64; 3],
+    links: OnceLock<Plan>,
+    /// Links in the way of folders: what the user has said, and about which target.
+    decided: Mutex<HashMap<PathBuf, (PathBuf, Answer)>>,
+    /// How many things have been moved, and the first of them.
+    moved: Mutex<(u64, Vec<PathBuf>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -407,6 +464,8 @@ pub enum Job {
     Combine { first: PathBuf, target: PathBuf },
     Sync(Vec<SyncStep>),
     Attributes { paths: Vec<PathBuf>, change: AttrChange },
+    /// Old and new names. Either all are renamed or none.
+    Rename(Vec<(PathBuf, PathBuf)>),
 }
 
 impl Job {
@@ -438,6 +497,7 @@ impl Job {
             Job::Combine { .. } => "Combining",
             Job::Sync(_) => "Synchronizing",
             Job::Attributes { .. } => "Changing attributes",
+            Job::Rename(_) => "Renaming",
         })
     }
 }
@@ -497,6 +557,9 @@ impl Op {
             shown: AtomicU64::new(0),
             spared: Mutex::default(),
             wiped: Default::default(),
+            links: OnceLock::new(),
+            decided: Mutex::default(),
+            moved: Mutex::default(),
         });
         let op = Op {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -766,7 +829,10 @@ impl Ctx {
     }
 
     pub fn fail(&mut self, path: &Path, e: &io::Error) {
-        let text = format!("{}: {}", fs::show(&path), describe(e));
+        let mut text = format!("{}: {}", fs::show(&path), describe(e));
+        if let Some(d) = archive::details(e) {
+            text += &format!("\n{}: {d}", tr("Details"));
+        }
         self.state().errors.push(text);
     }
 
@@ -792,6 +858,22 @@ impl Ctx {
 
     pub fn report(&mut self, text: String) {
         self.state().report = Some(text);
+    }
+
+    /// What was at `from` is at `to` now, or a copy of it.
+    fn placed(&self, from: &Path, to: &Path) {
+        if let Some(plan) = self.shared.links.get() {
+            plan.place(from, to);
+        }
+    }
+
+    /// The old place is empty. It is told if the rest does not follow.
+    fn moved(&self, to: &Path) {
+        let mut moved = lock(&self.shared.moved);
+        moved.0 += 1;
+        if moved.1.len() < SHOWN {
+            moved.1.push(to.to_path_buf());
+        }
     }
 
     /// Runs a step, letting the user retry or skip it when it fails.
@@ -1061,6 +1143,9 @@ pub fn describe_fully(path: &Path, e: &io::Error) -> String {
     if e.raw_os_error().is_some() && !text.contains(system.trim_end_matches('.')) {
         text = format!("{text}\n{}: {system}", tr("Message of the system"));
     }
+    if let Some(d) = archive::details(e) {
+        text = format!("{text}\n\n{}: {d}", tr("Details"));
+    }
     text
 }
 
@@ -1126,11 +1211,11 @@ fn run(ctx: &mut Ctx, job: Job) -> Result<(), Cancelled> {
         }
         Job::DirSizes(paths) => {
             for p in paths {
-                let (mut files, mut bytes) = (0, 0);
-                scan(ctx, &p, &mut files, &mut bytes)?;
+                let mut found = Found::default();
+                scan(ctx, &p, &mut found)?;
                 let mut state = ctx.state();
-                state.files_done += files;
-                state.sizes.push((p, bytes));
+                state.files_done += found.files;
+                state.sizes.push((p, found.bytes));
             }
             Ok(())
         }
@@ -1145,6 +1230,7 @@ fn run(ctx: &mut Ctx, job: Job) -> Result<(), Cancelled> {
             }
             Ok(())
         }
+        Job::Rename(pairs) => rename_all(ctx, pairs),
     }
 }
 
@@ -1152,18 +1238,28 @@ fn is_real_dir(meta: &fs::Metadata) -> bool {
     meta.is_dir() && !meta.file_type().is_symlink()
 }
 
-fn scan(ctx: &mut Ctx, path: &Path, files: &mut u64, bytes: &mut u64) -> Result<(), Cancelled> {
+#[derive(Default)]
+struct Found {
+    files: u64,
+    bytes: u64,
+    links: Vec<PathBuf>,
+}
+
+fn scan(ctx: &mut Ctx, path: &Path, found: &mut Found) -> Result<(), Cancelled> {
     ctx.check()?;
     let Ok(meta) = fs::symlink_metadata(path) else { return Ok(()) };
     if is_real_dir(&meta) {
         if let Ok(items) = fs::read_dir(path) {
             for i in items.flatten() {
-                scan(ctx, &i.path(), files, bytes)?;
+                scan(ctx, &i.path(), found)?;
             }
         }
     } else {
-        *files += 1;
-        *bytes += meta.len();
+        if meta.file_type().is_symlink() {
+            found.links.push(path.to_path_buf());
+        }
+        found.files += 1;
+        found.bytes += meta.len();
         let mut s = ctx.state();
         s.source = fs::show(&path);
     }
@@ -1323,7 +1419,6 @@ fn copy_all(
     }
     let mut todo = Vec::new();
     for src in sources {
-        ctx.check()?;
         // A share of the network has no name for Windows.
         let label = OsString::from(fs::label(&src));
         let name = src.file_name().unwrap_or(&label);
@@ -1337,25 +1432,75 @@ fn copy_all(
             ctx.fail(&src, &e);
             continue;
         }
-        // On the same volume a move is a rename; no need to look inside.
-        if moving && (fs::symlink_metadata(&to).is_err() || fsutil::same_file(&src, &to)) {
-            ctx.start_file(&src, &to, 0);
-            if fs::rename(&src, &to).is_ok() {
-                ctx.finish_file();
-                continue;
+        todo.push((src, to));
+    }
+    if todo.is_empty() {
+        return Ok(());
+    }
+    // On the same volume a move is a rename, and the files need not be counted.
+    let at_once: Vec<bool> = todo
+        .iter()
+        .map(|(src, to)| moving && (fs::symlink_metadata(to).is_err() || fsutil::same_file(src, to)))
+        .collect();
+    let mut found = Found::default();
+    ctx.phase(Phase::Scanning);
+    for ((src, _), at_once) in todo.iter().zip(&at_once) {
+        if *at_once {
+            find_links(ctx, src, &mut found.links)?;
+        } else {
+            scan(ctx, src, &mut found)?;
+        }
+    }
+    let plan = Plan::new(std::mem::take(&mut found.links), todo.clone());
+    // The questions that are known already come before the first change.
+    for (src, to) in &todo {
+        foresee(ctx, src, to)?;
+    }
+    let keep = ask_links(ctx, &plan, dest, moving, at_once.contains(&false))?;
+    let _ = ctx.shared.links.set(plan);
+    let old: Vec<PathBuf> = todo.iter().map(|t| t.0.clone()).collect();
+    let res = copy_found(ctx, todo.into_iter().zip(at_once).collect(), found, dest, moving);
+    mend_links(ctx, moving, keep, res.is_err());
+    if moving && res.is_err() {
+        tell_moved(ctx, &old);
+    }
+    res
+}
+
+/// Each source comes with its new place, and whether nothing is there yet.
+fn copy_found(
+    ctx: &mut Ctx,
+    all: Vec<((PathBuf, PathBuf), bool)>,
+    mut found: Found,
+    dest: &Path,
+    moving: bool,
+) -> Result<(), Cancelled> {
+    let mut todo = Vec::new();
+    for ((src, to), at_once) in all {
+        ctx.check()?;
+        if at_once {
+            // Two of them may get the same name.
+            if fs::symlink_metadata(&to).is_err() || fsutil::same_file(&src, &to) {
+                ctx.start_file(&src, &to, 0);
+                if fs::rename(&src, &to).is_ok() {
+                    ctx.finish_file();
+                    ctx.moved(&to);
+                    if let Some(plan) = ctx.shared.links.get() {
+                        plan.place_all(&src, &to);
+                    }
+                    continue;
+                }
             }
+            ctx.phase(Phase::Scanning);
+            scan(ctx, &src, &mut found)?;
         }
         todo.push((src, to));
     }
     if todo.is_empty() {
         return Ok(());
     }
-    let (mut files, mut bytes) = (0, 0);
-    ctx.phase(Phase::Scanning);
-    for (src, _) in &todo {
-        scan(ctx, src, &mut files, &mut bytes)?;
-    }
-    ctx.set_totals(files, bytes);
+    let bytes = found.bytes;
+    ctx.set_totals(found.files, bytes);
     while let Some(free) = fsutil::free_space(dest).filter(|f| *f < bytes) {
         if ctx.ask(Question::NoSpace { need: bytes, free })? != Answer::Retry {
             break;
@@ -1365,6 +1510,140 @@ fn copy_all(
     with_crew(ctx, count, |ctx, crew| {
         todo.iter().try_for_each(|(src, to)| copy_item(ctx, crew, src, to, moving, None))
     })
+}
+
+/// Links in something that is only renamed. A server would be asked for every single
+/// folder, so there it is not done.
+fn find_links(ctx: &mut Ctx, top: &Path, found: &mut Vec<PathBuf>) -> Result<(), Cancelled> {
+    if fs::is_remote(top) {
+        return Ok(());
+    }
+    links::find(top, found, &mut |dir| {
+        ctx.check()?;
+        ctx.state().source = fs::show(dir);
+        Ok(())
+    })
+}
+
+/// Returns whether links in the copy shall lead to the originals. `all`: the links
+/// have to be made anew, a renaming is not enough.
+fn ask_links(ctx: &mut Ctx, plan: &Plan, dest: &Path, moving: bool, all: bool) -> Result<bool, Cancelled> {
+    if !moving {
+        let Some(sample) = plan.sample() else { return Ok(false) };
+        let q = Question::InnerLinks { count: plan.count(), outside: plan.outside, sample };
+        return Ok(ctx.ask(q)? == Answer::ToOriginal);
+    }
+    while let Err((link, target, e)) = plan.rehearse(dest, all) {
+        if ctx.ask(Question::LinksLost { link, target, message: describe(&e) })? != Answer::Retry {
+            break;
+        }
+    }
+    Ok(false)
+}
+
+/// After the data the links inside get their new addresses, even if the user has
+/// stopped the rest.
+fn mend_links(ctx: &mut Ctx, moving: bool, keep: bool, stopped: bool) {
+    let shared = ctx.shared.clone();
+    let Some(plan) = shared.links.get() else { return };
+    for t in plan.finish(moving, keep) {
+        let arrow = |link: &Path, to: &Path| format!("{} → {}", fs::show(link), fs::show(to));
+        match t {
+            Trouble::Failed { link, target, error } => {
+                let text = format!("{}: {}\n{}", arrow(&link, &target), tr("The link still has the old address"), describe(&error));
+                ctx.state().errors.push(text);
+            }
+            // Told by the list of what has stayed.
+            _ if stopped => {}
+            Trouble::LeftBehind { link, target } => {
+                ctx.note(format!("{}: {}", tr("The link leads to the old place, what is there has not been taken along"), arrow(&link, &target)));
+                ctx.state().partial = true;
+            }
+            Trouble::Orphan { link, target } => {
+                ctx.note(format!("{}: {}", tr("The link has stayed, but what it leads to has been moved"), arrow(&link, &target)));
+                ctx.state().partial = true;
+            }
+        }
+    }
+}
+
+/// How many paths a list shows.
+const SHOWN: usize = 15;
+
+/// A stopped move leaves the files in two places.
+fn tell_moved(ctx: &mut Ctx, sources: &[PathBuf]) {
+    let (count, moved) = std::mem::take(&mut *lock(&ctx.shared.moved));
+    if count == 0 {
+        return;
+    }
+    let mut left = Vec::new();
+    for s in sources {
+        first_files(s, SHOWN + 1, &mut left);
+    }
+    let list = |paths: &[PathBuf], more: bool| {
+        let mut lines: Vec<String> = paths.iter().take(SHOWN).map(|p| fs::show(p)).collect();
+        lines.extend(more.then(|| "…".into()));
+        lines.join("\n")
+    };
+    let mut text = format!("{}: {count}\n{}", tr("Moved already"), list(&moved, count > moved.len() as u64));
+    if !left.is_empty() {
+        text += &format!("\n\n{}:\n{}", tr("Still in the old place"), list(&left, left.len() > SHOWN));
+    }
+    ctx.report(text);
+}
+
+fn first_files(path: &Path, count: usize, out: &mut Vec<PathBuf>) {
+    let Ok(meta) = fs::symlink_metadata(path) else { return };
+    if !is_real_dir(&meta) {
+        return out.push(path.to_path_buf());
+    }
+    for i in list(path).unwrap_or_default() {
+        if out.len() >= count {
+            return;
+        }
+        first_files(&i, count, out);
+    }
+}
+
+fn rename_all(ctx: &mut Ctx, pairs: Vec<(PathBuf, PathBuf)>) -> Result<(), Cancelled> {
+    let mut found = Vec::new();
+    for (from, _) in &pairs {
+        find_links(ctx, from, &mut found)?;
+    }
+    let plan = Plan::new(found, pairs.clone());
+    if let Some(dir) = pairs.first().and_then(|p| fs::parent(&p.1)) {
+        ask_links(ctx, &plan, dir, true, false)?;
+    }
+    ctx.set_totals(pairs.len() as u64, 0);
+    if let Err((path, e)) = rename::all(&pairs) {
+        ctx.fail(&path, &e);
+        return Ok(());
+    }
+    for (from, to) in &pairs {
+        plan.place_all(from, to);
+        ctx.finish_file();
+    }
+    let _ = ctx.shared.links.set(plan);
+    mend_links(ctx, true, false, false);
+    Ok(())
+}
+
+/// Finds the links that are in the way of folders and asks about them. What is said
+/// then holds in [`enter`], too.
+fn foresee(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<(), Cancelled> {
+    ctx.check()?;
+    let folder = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| is_real_dir(&m));
+    if !folder(src) || !(folder(to) || fsutil::is_link(to)) {
+        return Ok(());
+    }
+    let Some(to) = enter(ctx, src, to, true)?.filter(|t| folder(t)) else { return Ok(()) };
+    let Ok(items) = fs::read_dir(src) else { return Ok(()) };
+    for i in items.flatten() {
+        if i.metadata().is_ok_and(|m| is_real_dir(&m)) {
+            foresee(ctx, &i.path(), &to.join(fs::fitting_name(&i.file_name(), &to)))?;
+        }
+    }
+    Ok(())
 }
 
 /// Operations that would destroy the source.
@@ -1431,12 +1710,13 @@ fn copy_dir(
     meta: fs::Metadata,
     up: Option<Arc<Folder>>,
 ) -> Result<(), Cancelled> {
-    let Some(to) = &enter(ctx, src, to)? else { return Folder::done(ctx, up, false) };
+    let Some(to) = &enter(ctx, src, to, false)? else { return Folder::done(ctx, up, false) };
     let made = ctx.attempt_io(to, || match fs::create_dir(to) {
         Err(_) if fs::is_dir(to) => Ok(false),
         r => r.map(|()| true),
     })?;
     let Some(created) = made else { return Folder::done(ctx, up, false) };
+    ctx.placed(src, to);
     let Some(items) = ctx.attempt_io(src, || list(src))? else {
         return Folder::done(ctx, up, false);
     };
@@ -1458,8 +1738,9 @@ fn copy_dir(
 }
 
 /// Where the contents of a folder go. If a link to another folder has its name, they
-/// would get there; only the user can allow that. `None` means skipped.
-fn enter(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<Option<PathBuf>, Cancelled> {
+/// would get there; only the user can allow that. `None` means skipped. If it is
+/// `early`, the answers are only remembered.
+fn enter(ctx: &mut Ctx, src: &Path, to: &Path, early: bool) -> Result<Option<PathBuf>, Cancelled> {
     let mut to = to.to_path_buf();
     loop {
         if !fsutil::is_link(&to) {
@@ -1467,6 +1748,7 @@ fn enter(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<Option<PathBuf>, Cancel
         }
         let target = match fsutil::real_place(&to) {
             Ok(t) if fs::is_dir(&t) => t,
+            _ if early => return Ok(None),
             _ => {
                 let e = io::Error::new(io::ErrorKind::AlreadyExists, tr("A link with this name already exists"));
                 ctx.fail(&to, &e);
@@ -1474,7 +1756,16 @@ fn enter(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<Option<PathBuf>, Cancel
             }
         };
         let q = Question::FolderLink { source: src.to_path_buf(), path: to.clone(), target: target.clone() };
-        match ctx.ask_unless(q, |r| r.skip_linked)? {
+        // What was said about another target does not count.
+        let known = lock(&ctx.shared.decided).get(&to).filter(|d| d.0 == target).map(|d| d.1.clone());
+        let answer = match known {
+            None => ctx.ask_unless(q, |r| r.skip_linked)?,
+            known => known,
+        };
+        if let Some(a) = answer.as_ref().filter(|_| early) {
+            lock(&ctx.shared.decided).insert(to.clone(), (target.clone(), a.clone()));
+        }
+        match answer {
             Some(Answer::Contents) => {
                 // It may lead to another place by now. From here on the files go
                 // to the folder that has been shown, not through the link.
@@ -1482,6 +1773,9 @@ fn enter(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<Option<PathBuf>, Cancel
                     continue;
                 }
                 if fsutil::is_inside(&target, src) {
+                    if early {
+                        return Ok(None);
+                    }
                     let e = io::Error::new(io::ErrorKind::InvalidInput, tr("A directory cannot be placed inside itself"));
                     ctx.fail(src, &e);
                     return Ok(None);
@@ -1494,7 +1788,9 @@ fn enter(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<Option<PathBuf>, Cancel
                 }
             }
             _ => {
-                ctx.omit("Skipped, a link has this name", &to);
+                if !early {
+                    ctx.omit("Skipped, a link has this name", &to);
+                }
                 return Ok(None);
             }
         }
@@ -1542,20 +1838,21 @@ fn copy_link(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool) -> Result<Linke
         return Ok(Linked::Done(false));
     }
     ctx.finish_file();
+    ctx.placed(src, &to);
     let gone = !moving || ctx.attempt_io(src, || match fs::symlink_metadata(src) {
         Ok(_) => fsutil::remove_file(src),
         Err(_) => Ok(()),
     })?.is_some();
+    if moving && gone {
+        ctx.moved(&to);
+    }
     Ok(Linked::Done(gone))
 }
 
 /// What is at `to` goes only when the new link is ready.
 fn put_link(src: &Path, to: &Path, moving: bool) -> io::Result<()> {
-    // Like a drive without links, or a user without the right to make them.
     #[cfg(test)]
-    if to.to_string_lossy().contains("no-links-here") {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+    fsutil::tests::may_link(to)?;
     if moving && fs::rename(src, to).is_ok() {
         return Ok(());
     }
@@ -1637,7 +1934,8 @@ fn give_file(
                 ctx.start_file(src, &to, size);
                 ctx.add_bytes(size);
                 ctx.finish_file();
-                let ok = remove_moved(ctx, src)?;
+                ctx.placed(src, &to);
+                let ok = remove_moved(ctx, src, &to)?;
                 return Folder::done(ctx, folder, ok);
             }
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => crew.renames.set(false),
@@ -1681,16 +1979,17 @@ fn copy_file(
         Ok(Some(new))
     })?;
     let settled = match done {
-        None => false,
-        Some(None) => true,
-        Some(Some(new)) => ctx.settle(src, (size, meta.modified().ok()), &new, to, seen)?.is_some(),
+        None => None,
+        Some(None) => Some(to.to_path_buf()),
+        Some(Some(new)) => ctx.settle(src, (size, meta.modified().ok()), &new, to, seen)?,
     };
-    if !settled {
+    let Some(to) = settled else {
         ctx.restart_file();
         ctx.skip_file(size);
         return Ok(false);
-    }
+    };
     ctx.finish_file();
+    ctx.placed(src, &to);
     if !moving {
         return Ok(true);
     }
@@ -1700,7 +1999,7 @@ fn copy_file(
         ctx.fail(src, &e);
         return Ok(false);
     }
-    remove_moved(ctx, src)
+    remove_moved(ctx, src, &to)
 }
 
 fn append_copy(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool, meta: &fs::Metadata) -> Result<bool, Cancelled> {
@@ -1714,14 +2013,15 @@ fn append_copy(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool, meta: &fs::Me
         return Ok(false);
     }
     ctx.finish_file();
-    if moving { remove_moved(ctx, src) } else { Ok(true) }
+    if moving { remove_moved(ctx, src, to) } else { Ok(true) }
 }
 
-fn remove_moved(ctx: &mut Ctx, src: &Path) -> Result<bool, Cancelled> {
-    if fs::symlink_metadata(src).is_err() {
-        return Ok(true);
+fn remove_moved(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<bool, Cancelled> {
+    let gone = fs::symlink_metadata(src).is_err() || ctx.attempt_io(src, || fsutil::remove_file(src))?.is_some();
+    if gone {
+        ctx.moved(to);
     }
-    Ok(ctx.attempt_io(src, || fsutil::remove_file(src))?.is_some())
+    Ok(gone)
 }
 
 fn append_file(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<(), PumpError> {
@@ -1757,11 +2057,11 @@ fn delete_all(ctx: &mut Ctx, paths: &[PathBuf], mode: DeleteMode) -> Result<(), 
         }
         return Ok(());
     }
-    let (mut files, mut bytes) = (0, 0);
+    let mut found = Found::default();
     for p in paths {
-        scan(ctx, p, &mut files, &mut bytes)?;
+        scan(ctx, p, &mut found)?;
     }
-    ctx.set_totals(files, if mode == DeleteMode::Wipe { bytes } else { 0 });
+    ctx.set_totals(found.files, if mode == DeleteMode::Wipe { found.bytes } else { 0 });
     let wipe = mode == DeleteMode::Wipe;
     with_crew(ctx, threads_for(paths.iter().map(|p| &**p)), |ctx, crew| {
         paths.iter().try_for_each(|p| delete_item(ctx, crew, p, wipe, None))
@@ -1968,24 +2268,71 @@ impl<R: Read> Read for HashRead<'_, R> {
     }
 }
 
+/// The numbers of the parts that are there, in their order.
+fn part_numbers(base: &Path) -> io::Result<Vec<u64>> {
+    let dir = fs::parent(base).filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut out = Vec::new();
+    for i in fs::read_dir(dir)?.flatten() {
+        let name = i.file_name();
+        let number = Path::new(&name).extension().and_then(|e| e.to_str()?.parse::<u64>().ok());
+        let Some(n) = number.filter(|n| *n > 0) else { continue };
+        // The letters may differ, but not the count of the digits.
+        let wanted = part_name(base, n).file_name().map(|n| n.to_string_lossy().to_lowercase());
+        if wanted == Some(name.to_string_lossy().to_lowercase()) && fs::is_file(i.path()) {
+            out.push(n);
+        }
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// ".002, .005–.007" if these are not there but a later one is.
+fn missing_parts(numbers: &[u64]) -> Option<String> {
+    let mut gaps = Vec::new();
+    let mut next = 1;
+    for n in numbers {
+        match n.saturating_sub(next) {
+            0 => {}
+            1 => gaps.push(format!(".{next:03}")),
+            _ => gaps.push(format!(".{next:03}–.{:03}", n - 1)),
+        }
+        next = n + 1;
+    }
+    (!gaps.is_empty()).then(|| gaps.join(", "))
+}
+
 fn combine(ctx: &mut Ctx, first: &Path, target: &Path) -> Result<(), Cancelled> {
     let base = first.with_extension("");
-    let parts: Vec<PathBuf> =
-        (1..).map(|n| part_name(&base, n)).take_while(|p| fs::is_file(p)).collect();
-    let total = parts.iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();
-    ctx.set_totals(parts.len() as u64, total);
-    let mut created = false;
-    let res = (|| -> Result<(), PumpError> {
+    let new = fsutil::aside(target);
+    let mut total = 0;
+    let res = (|| -> Result<bool, PumpError> {
         let io = PumpError::Io;
-        if parts.is_empty() {
-            return Err(io(io::Error::new(
-                io::ErrorKind::NotFound,
-                tr("Select the first part (.001)"),
-            )));
+        let wrong = |kind, text: String| Err(io(io::Error::new(kind, text)));
+        let numbers = part_numbers(&base).map_err(io)?;
+        if numbers.is_empty() {
+            return wrong(io::ErrorKind::NotFound, tr("Select the first part (.001)"));
         }
-        let mut out =
-            fs::OpenOptions::new().write(true).create_new(true).open(target).map_err(io)?;
-        created = true;
+        if let Some(gaps) = missing_parts(&numbers) {
+            return wrong(io::ErrorKind::NotFound, format!("{}: {gaps}", tr("Nothing has been combined, parts are missing")));
+        }
+        if fs::symlink_metadata(target).is_ok() {
+            return Err(io(io::ErrorKind::AlreadyExists.into()));
+        }
+        let parts: Vec<PathBuf> = numbers.iter().map(|n| part_name(&base, *n)).collect();
+        for p in &parts {
+            total += fs::metadata(p).map_err(io)?.len();
+        }
+        let mut crc_path = base.clone().into_os_string();
+        crc_path.push(".crc");
+        let sums = fs::read_to_string(crc_path).unwrap_or_default();
+        let value = |name: &str| sums.lines().find_map(|l| l.trim().strip_prefix(name).map(str::trim));
+        let expected = value("crc32=").and_then(|v| u32::from_str_radix(v, 16).ok());
+        let size = value("size=").and_then(|v| v.parse::<u64>().ok());
+        if expected.is_some() && size.is_some_and(|s| s != total) {
+            return wrong(io::ErrorKind::InvalidData, tr("The size does not match, parts are missing or damaged"));
+        }
+        ctx.set_totals(parts.len() as u64, total);
+        let mut out = fs::OpenOptions::new().write(true).create_new(true).open(&new).map_err(io)?;
         let mut crc = crc32fast::Hasher::new();
         for p in &parts {
             let f = File::open(p).map_err(io)?;
@@ -1994,26 +2341,21 @@ fn combine(ctx: &mut Ctx, first: &Path, target: &Path) -> Result<(), Cancelled> 
             ctx.finish_file();
         }
         out.flush().map_err(io)?;
-        let mut crc_path = base.clone().into_os_string();
-        crc_path.push(".crc");
-        let expected = fs::read_to_string(crc_path).ok().and_then(|t| {
-            let line = t.lines().find_map(|l| l.strip_prefix("crc32=").map(str::to_string))?;
-            u32::from_str_radix(line.trim(), 16).ok()
-        });
-        match expected {
-            Some(e) if e != crc.finalize() => Err(io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                tr("The checksum does not match, the parts are damaged"),
-            ))),
-            _ => Ok(()),
+        if expected.is_some_and(|e| e != crc.finalize()) {
+            return wrong(io::ErrorKind::InvalidData, tr("The checksum does not match, the parts are damaged"));
         }
+        Ok(expected.is_some())
     })();
     match res {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            if created {
-                let _ = fs::remove_file(target);
+        Ok(verified) => {
+            // Only what is complete gets the name.
+            if ctx.settle(first, (total, None), &new, target, None)?.is_some() && !verified {
+                ctx.note(tr("The result is not verified: there is no .crc file with a checksum. A missing last part cannot be noticed."));
             }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&new);
             match e {
                 PumpError::Cancelled => Err(Cancelled),
                 PumpError::Io(e) => {
@@ -2028,13 +2370,30 @@ fn combine(ctx: &mut Ctx, first: &Path, target: &Path) -> Result<(), Cancelled> 
 fn sync(ctx: &mut Ctx, steps: Vec<SyncStep>) -> Result<(), Cancelled> {
     // The user has already confirmed each pair.
     ctx.set_exists(Exists::Overwrite);
-    let (mut files, mut bytes) = (0, 0);
+    let mut found = Found::default();
+    // The compared folders, for links that lead from one place in them to another.
+    let mut roots: Vec<links::Root> = Vec::new();
     for s in &steps {
-        if let SyncStep::Copy { from, .. } = s {
-            scan(ctx, from, &mut files, &mut bytes)?;
+        let SyncStep::Copy { from, to, root } = s else { continue };
+        scan(ctx, from, &mut found)?;
+        let depth = links::under(to, root).map(|rest| rest.components().count());
+        if let Some(top) = depth.and_then(|n| from.ancestors().nth(n)) {
+            if roots.last().is_none_or(|r| r.0 != top) && !roots.iter().any(|r| r.0 == top) {
+                roots.push((top.to_path_buf(), root.clone()));
+            }
         }
     }
-    ctx.set_totals(files, bytes);
+    let mut plan = Plan::new(std::mem::take(&mut found.links), roots);
+    plan.mirror = true;
+    let keep = ask_links(ctx, &plan, Path::new(""), false, true)?;
+    let _ = ctx.shared.links.set(plan);
+    ctx.set_totals(found.files, found.bytes);
+    let res = sync_steps(ctx, &steps);
+    mend_links(ctx, false, keep, res.is_err());
+    res
+}
+
+fn sync_steps(ctx: &mut Ctx, steps: &[SyncStep]) -> Result<(), Cancelled> {
     // A folder may have to go before a file with its name comes.
     let is_copy = |s: &SyncStep| matches!(s, SyncStep::Copy { .. });
     for part in steps.chunk_by(|a, b| is_copy(a) == is_copy(b)) {
@@ -2201,6 +2560,44 @@ mod tests {
         }
         assert!(p("out/deep/file").exists() && fs::read_link(p("s/link")).is_ok());
         assert!(!p("s/plain").exists());
+    }
+
+    /// Where the links inside would be lost, the user is told before anything moves.
+    #[test]
+    fn links_that_cannot_be_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let p = |s: &str| t.path().join(s);
+        let make = |box_: &str| {
+            std::fs::create_dir_all(p(box_).join("data")).unwrap();
+            std::fs::write(p(box_).join("data/file"), "x").unwrap();
+            crate::fsutil::tests::link_dir(&p(box_).join("data"), &p(box_).join("alias"));
+        };
+        make("s");
+        make("no-links-here/r");
+        let renamed = vec![(p("no-links-here/r"), p("no-links-here/r2"))];
+        let moved = Job::Copy { sources: vec![p("s")], dest: p("no-links-here"), rename: None, exists: Exists::Ask, moving: true };
+        for (job, old, new) in [(moved, "s", "no-links-here/s"), (Job::Rename(renamed), "no-links-here/r", "no-links-here/r2")] {
+            for last in [Answer::Cancel, Answer::Continue] {
+                let mut answers = vec![Answer::Retry, last.clone()].into_iter();
+                let op = Op::spawn(job.clone());
+                let end = loop {
+                    let s = op.snapshot();
+                    if s.phase == Phase::Finished {
+                        break s;
+                    }
+                    if let Some(q) = s.question {
+                        assert!(matches!(&q, Question::LinksLost { message, .. } if message == "Access is denied"), "{q:?}");
+                        assert!(p(old).join("data/file").exists() && !p(new).exists());
+                        assert_eq!(q.buttons().last().unwrap().1, Answer::Cancel);
+                        op.answer(answers.next().unwrap());
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                assert!(answers.next().is_none());
+                assert_eq!(end.cancelled, last == Answer::Cancel, "{end:?}");
+                assert_eq!(p(new).join("data/file").exists(), last == Answer::Continue);
+            }
+        }
     }
 
     fn same(a: &Path, b: &Path) {

@@ -680,7 +680,8 @@ export component ViewerWindow inherits Window {
 export component EditorWindow inherits Window {
     in property <string> caption;
     title: root.caption;
-    min-width: 420px;
+    // The five buttons about another version have to fit.
+    min-width: 600px;
     min-height: 260px;
     icon: Icons.app;
     background: Theme.window;
@@ -691,6 +692,9 @@ export component EditorWindow inherits Window {
     in property <string> status;
     in property <string> message;
     in property <bool> asking;
+    // Another program has changed the file, or it is gone.
+    in property <string> versions;
+    in property <bool> gone;
     in property <[string]> encodings;
     in-out property <int> encoding;
     in-out property <bool> finding;
@@ -702,8 +706,11 @@ export component EditorWindow inherits Window {
     callback set-encoding(int);
     callback leave();
     callback answer(int);
+    // 0: compare, 1: save as a copy, 2: read again, 3: overwrite, 4: nothing
+    callback resolve(int);
 
     public function select-range(a: int, b: int) { edit.set-selection-offsets(a, b); edit.focus(); }
+    public function focus-text() { edit.focus(); }
 
     FocusScope {
         capture-key-pressed(e) => {
@@ -713,6 +720,8 @@ export component EditorWindow inherits Window {
             if ((Keys.with-ctrl(e.text, e.modifiers.control, e.modifiers.alt) == "s") || e.text == Key.F2) { root.save(); return accept; }
             if ((Keys.with-ctrl(e.text, e.modifiers.control, e.modifiers.alt) == "f") || e.text == Key.F7) { root.finding = true; return accept; }
             if (e.text == Key.F3) { root.find(""); return accept; }
+            if (e.text == Key.Escape && root.versions != "") { root.resolve(4); return accept; }
+            if (e.text == Key.Escape && root.asking) { root.answer(2); return accept; }
             if (e.text == Key.Escape || e.text == Key.F10) { root.leave(); return accept; }
             return reject;
         }
@@ -737,9 +746,30 @@ export component EditorWindow inherits Window {
                 spacing: 8px;
                 Icon { source: Icons.warning; tint: Theme.warning; }
                 Text { text: @tr("The file has unsaved changes."); color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
-                Button { text: @tr("Save"); primary: true; clicked => { root.answer(0); } }
+                Button { text: @tr("Save"); primary: true; clicked => { root.answer(0); } init => { self.focus(); } }
                 Button { text: @tr("Discard"); clicked => { root.answer(1); } }
                 Button { text: @tr("Cancel"); clicked => { root.answer(2); } }
+            }
+            if root.versions != "": HorizontalLayout {
+                padding: 8px;
+                padding-left: 14px;
+                spacing: 8px;
+                VerticalLayout { Icon { source: Icons.warning; tint: Theme.warning; } Rectangle { } }
+                VerticalLayout {
+                    spacing: 8px;
+                    horizontal-stretch: 1;
+                    Text { text: root.versions; color: Theme.text; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        if !root.gone: Button { text: @tr("Compare"); primary: true; clicked => { root.resolve(0); } init => { self.focus(); } }
+                        if root.gone: Button { text: @tr("Create the file again"); primary: true; clicked => { root.resolve(3); } init => { self.focus(); } }
+                        Button { text: @tr("Save as a copy"); clicked => { root.resolve(1); } }
+                        if !root.gone: Button { text: @tr("Read again"); clicked => { root.resolve(2); } }
+                        if !root.gone: Button { text: @tr("Overwrite"); clicked => { root.resolve(3); } }
+                        Button { text: @tr("Cancel"); clicked => { root.resolve(4); } }
+                    }
+                }
             }
             if root.message != "": HorizontalLayout {
                 padding: 8px;

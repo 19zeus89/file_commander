@@ -5,8 +5,9 @@ use crate::dialog::Dialog;
 use crate::draw::{clip, key_bar, squeeze, width, Canvas};
 use crate::keys;
 use crate::theme::*;
-use commander_core::view::TextDoc;
-use commander_core::{clip as clipboard, fs, tr};
+use crate::viewer::Viewer;
+use commander_core::view::{changed, TextDoc};
+use commander_core::{clip as clipboard, compare, fs, ops, tr};
 use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 use std::io;
@@ -46,6 +47,8 @@ pub struct Editor {
     needle: String,
     status: String,
     insert: bool,
+    /// Is to be shown over the editor.
+    above: Option<Viewer>,
 }
 
 impl Editor {
@@ -68,6 +71,7 @@ impl Editor {
             needle: String::new(),
             status: String::new(),
             insert: true,
+            above: None,
         }
     }
 
@@ -187,22 +191,99 @@ impl Editor {
         }
     }
 
-    fn save(&mut self) -> bool {
+    /// Returns whether everything is in the file. If there is a foreign version, the
+    /// user is asked, and `closing` tells what happens after the answer.
+    fn save(&mut self, app: &mut App, closing: bool) -> bool {
         if self.doc.lossy {
             self.status = tr("Saving would damage this file");
             return false;
         }
         self.doc.text = self.text();
-        match self.doc.save(&self.path) {
-            Ok(()) => {
-                self.dirty = false;
-                self.status = tr("Saved");
-                true
+        let res = self.doc.save(&self.path);
+        if let Some(c) = res.as_ref().err().and_then(changed) {
+            self.ask_about_versions(app, &c.to_string(), c.gone, closing);
+            return false;
+        }
+        self.saved(res)
+    }
+
+    fn saved(&mut self, res: io::Result<()>) -> bool {
+        self.status = match &res {
+            Ok(()) => tr("Saved"),
+            Err(e) => ops::describe(e),
+        };
+        self.dirty &= res.is_err();
+        res.is_ok()
+    }
+
+    fn ask_about_versions(&mut self, app: &mut App, what: &str, gone: bool, closing: bool) {
+        let names: &[&str] = if gone {
+            &["Create the file again", "Save as a copy", "Cancel"]
+        } else {
+            &["Compare", "Save as a copy", "Read again", "Overwrite", "Cancel"]
+        };
+        let own = tr("Your version is only in the editor yet. Nothing has been saved.");
+        let d = Dialog::new(tr("There are two versions of the file"))
+            .message(format!("{}\n{what}.\n\n{own}", fs::show(&self.path)))
+            .buttons(names);
+        Self::ask(app, d, move |e, r| {
+            e.doc.text = e.text();
+            match names[r.button.min(names.len() - 1)] {
+                "Overwrite" | "Create the file again" => {
+                    let res = e.doc.overwrite(&e.path);
+                    !(e.saved(res) && closing)
+                }
+                "Save as a copy" => {
+                    let copy = ops::free_name(&e.path);
+                    let res = e.doc.save_new(&copy);
+                    if !e.saved(res) {
+                        return true;
+                    }
+                    // From now on the copy is what is edited.
+                    e.status = format!("{}: {}", tr("Saved as"), fs::show_name(copy.file_name().unwrap_or_default()));
+                    e.path = copy;
+                    !closing
+                }
+                "Read again" => {
+                    match TextDoc::load(&e.path, Some(e.doc.encoding)) {
+                        Ok(doc) => e.replace(doc),
+                        Err(err) => e.status = ops::describe(&err),
+                    }
+                    true
+                }
+                "Compare" => {
+                    e.compare();
+                    true
+                }
+                _ => true,
             }
-            Err(e) => {
-                self.status = commander_core::ops::describe(&e);
-                false
+        });
+    }
+
+    /// The version of the file comes into the editor. The own one can be brought back.
+    fn replace(&mut self, doc: TextDoc) {
+        self.change();
+        self.lines = split(&doc.text);
+        self.doc = doc;
+        self.mark = None;
+        self.at.0 = self.at.0.min(self.lines.len() - 1);
+        self.at.1 = self.at.1.min(self.lines[self.at.0].len());
+        self.keep_goal();
+        self.dirty = false;
+        self.status = tr("Read again, Ctrl+Z brings your version back");
+    }
+
+    fn compare(&mut self) {
+        let view = TextDoc::load(&self.path, Some(self.doc.encoding)).and_then(|there| {
+            let head = format!("- {}\n+ {}\n\n", tr("In the file"), tr("In the editor"));
+            Viewer::text("differences.txt", &(head + &compare::differences(&there.text, &self.text())))
+        });
+        match view {
+            Ok(v) => {
+                self.above = Some(v);
+                self.status = tr("Save again to choose what to do");
             }
+            Err(e) => self.status = ops::describe(&e),
         }
     }
 
@@ -239,7 +320,9 @@ impl Editor {
         d.show(app, |app, r| {
             if let Some(Page::Edit(mut e)) = app.pages.pop() {
                 if done(&mut e, r) {
+                    let above = e.above.take();
                     app.pages.push(Page::Edit(e));
+                    app.pages.extend(above.map(Page::View));
                 } else {
                     app.refresh(0);
                     app.refresh(1);
@@ -280,14 +363,24 @@ impl Editor {
                 let d = Dialog::new(tr("Edit"))
                     .message(tr("The file has unsaved changes."))
                     .buttons(&["Save", "Discard", "Cancel"]);
-                Self::ask(app, d, |e, r| match r.button {
-                    0 => !e.save(),
-                    1 => false,
-                    _ => true,
+                // Saving may have a question of its own, so the editor stays until then.
+                d.show(app, |app, r| {
+                    let Some(Page::Edit(mut e)) = app.pages.pop() else { return };
+                    let stays = match r.button {
+                        0 => !e.save(app, true),
+                        1 => false,
+                        _ => true,
+                    };
+                    if stays {
+                        app.pages.push(Page::Edit(e));
+                    } else {
+                        app.refresh(0);
+                        app.refresh(1);
+                    }
                 });
             }
             "F2" | "Ctrl+S" => {
-                self.save();
+                self.save(app, false);
             }
             "F3" => {
                 self.sticky = !self.sticky || self.mark.is_none();
@@ -530,9 +623,9 @@ impl Editor {
         c.fill(a, VIEW);
         c.fill(Rect { height: 1, ..a }, VIEW_BAR);
         let right = format!(
-            "{}{}  {}:{}  {}",
+            "{} {}  {}:{}  {}",
             self.doc.encoding,
-            if self.doc.crlf { " CRLF" } else { "" },
+            self.doc.ends(),
             self.at.0 + 1,
             column + 1,
             tr(if self.insert { "Insert" } else { "Overwrite" })

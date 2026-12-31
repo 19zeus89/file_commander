@@ -1,13 +1,13 @@
 //! Separate windows: multi-rename, synchronisation, comparison and
 //! settings.
 
-use crate::app::{background, later, theme_index, App, Child};
+use crate::app::{later, theme_index, App, Child};
 use crate::dialogs::Dialog;
 use crate::rows::NAME_LENGTHS;
 use crate::viewer::forget;
 use commander_core::compare::{self, Action, Stat, SyncItem, SyncOptions};
 use commander_core::config::{After, MenuKind, Settings, SizeFormat, Theme, LINE, QUICK_ACTIONS};
-use commander_core::ops::Job;
+use commander_core::ops::{Job, Op};
 use commander_core::rename::{self, Case, Preview, Rules, Source};
 use commander_core::view::TextDoc;
 use commander_core::{format, fs, i18n, programs, threads, tr, vfs};
@@ -135,16 +135,17 @@ pub fn open_rename(app: &Rc<App>) {
         me.win.set_form(default_rules());
         me.preview();
     });
-    let me = Rc::downgrade(&t);
+    let (me, a) = (Rc::downgrade(&t), Rc::downgrade(app));
     t.win.on_run(move || {
         let me = me.upgrade().unwrap();
         if !me.win.get_valid() {
             return;
         }
         let old: Vec<PathBuf> = me.files.borrow().iter().map(|f| f.path.clone()).collect();
-        me.apply(me.previews.borrow().clone(), old);
+        let new = me.previews.borrow().clone();
+        me.apply(&a.upgrade().unwrap(), new, old);
     });
-    let me = Rc::downgrade(&t);
+    let (me, a) = (Rc::downgrade(&t), Rc::downgrade(app));
     t.win.on_undo(move || {
         let me = me.upgrade().unwrap();
         let before = me.before.take();
@@ -159,20 +160,31 @@ pub fn open_rename(app: &Rc<App>) {
                 error: None,
             })
             .collect();
-        me.apply(back, Vec::new());
+        me.apply(&a.upgrade().unwrap(), back, Vec::new());
     });
     t.show(app);
 }
 
 impl RenameTool {
     /// `old` are the names for undoing.
-    fn apply(self: &Rc<Self>, new: Vec<Preview>, old: Vec<PathBuf>) {
+    fn apply(self: &Rc<Self>, app: &Rc<App>, new: Vec<Preview>, old: Vec<PathBuf>) {
         // Nothing can be started twice.
         self.win.set_valid(false);
-        let (me, files) = (self.clone(), self.files.borrow().clone());
-        background(move || rename::apply(&files, &new), move |app, res| {
-            me.renamed(app, res.map(|new| (old, new)));
-        });
+        let me = self.clone();
+        let pairs = match rename::pairs(&self.files.borrow(), &new) {
+            Ok(p) => p,
+            Err(e) => return self.renamed(app, Err(commander_core::ops::describe(&e))),
+        };
+        let new: Vec<PathBuf> = pairs.iter().map(|p| p.1.clone()).collect();
+        // What is to be told or asked is in the main window.
+        app.run_op(Op::spawn(Job::Rename(pairs)), Some(Box::new(move |app, p| {
+            let res = match p.errors.first() {
+                Some(e) => Err(e.clone()),
+                None if p.cancelled => Err(tr("Nothing has been renamed")),
+                None => Ok((old, new)),
+            };
+            me.renamed(app, res);
+        })));
     }
 
     fn rules(&self) -> Result<Rules, String> {
@@ -228,7 +240,7 @@ impl RenameTool {
         *self.previews.borrow_mut() = list;
     }
 
-    fn renamed(&self, app: &Rc<App>, res: std::io::Result<(Vec<PathBuf>, Vec<PathBuf>)>) {
+    fn renamed(&self, app: &Rc<App>, res: Result<(Vec<PathBuf>, Vec<PathBuf>), String>) {
         match res {
             Ok((old, new)) => {
                 for (f, p) in self.files.borrow_mut().iter_mut().zip(new) {
@@ -242,7 +254,7 @@ impl RenameTool {
             }
             Err(e) => {
                 self.preview();
-                self.win.set_status(commander_core::ops::describe(&e).into());
+                self.win.set_status(e.replace('\n', " ").into());
             }
         }
         app.refresh(0);
@@ -486,7 +498,7 @@ pub fn compare_files(app: &Rc<App>) {
             compare::same_content(&left, &right, &AtomicBool::new(false))
         });
         crate::app::post(move |app| match (rows, same) {
-            (Some(rows), _) => show_diff(app, &a, &b, rows),
+            (Some(rows), _) => show_diff(app, fs::show(&a), fs::show(&b), rows),
             (_, Some(Ok(same))) => {
                 let text = tr(if same { "The files are identical" } else { "The files differ" });
                 let text = format!("{}\n{}\n\n{text}", fs::show(&a), fs::show(&b));
@@ -498,14 +510,15 @@ pub fn compare_files(app: &Rc<App>) {
     });
 }
 
-fn show_diff(app: &Rc<App>, a: &Path, b: &Path, rows: Vec<compare::DiffRow>) {
+/// The titles tell what the sides are.
+pub fn show_diff(app: &Rc<App>, left: String, right: String, rows: Vec<compare::DiffRow>) {
     let win = new_window!(app, DiffWindow);
     let blocks: Vec<usize> = (0..rows.len())
         .filter(|&i| rows[i].changed && (i == 0 || !rows[i - 1].changed))
         .collect();
     win.set_caption(tr("Compare by contents").into());
-    win.set_left_title(fs::show(a).into());
-    win.set_right_title(fs::show(b).into());
+    win.set_left_title(left.into());
+    win.set_right_title(right.into());
     win.set_status(if blocks.is_empty() {
         tr("The files are identical").into()
     } else {

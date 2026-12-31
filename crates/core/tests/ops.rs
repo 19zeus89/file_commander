@@ -485,6 +485,11 @@ fn split_combine_checksums() {
     d.put("parts/f.bin.002", &"x".repeat(3000));
     assert_eq!(Op::spawn(join("bad")).wait().errors.len(), 1);
     assert!(!d.has("bad"));
+    // Without the checksum it is told that nobody can know.
+    fs::remove_file(d.p("parts/f.bin.crc")).unwrap();
+    let p = ok(Op::spawn(join("unknown")).wait());
+    assert!(p.notes.len() == 1 && p.notes[0].contains("not verified"), "{p:?}");
+    assert_eq!(d.get("unknown").len(), data.len());
 
     d.put("sums/sub/x.txt", "x");
     d.put("sums/y.txt", "y");
@@ -538,4 +543,76 @@ fn targets_typed_by_user() {
     assert_eq!(parse_target(&base, "dir/*.bak", 2), (d.p("dir"), Some("*.bak".into())));
     let slash = format!("dir{0}new{0}", std::path::MAIN_SEPARATOR);
     assert_eq!(parse_target(&base, &slash, 1), (d.p("dir/new"), None));
+}
+
+/// A part that is missing between others is noticed before anything is written.
+#[test]
+fn missing_parts_are_told() {
+    for (gone, told) in [(vec![2], ".002"), (vec![1], ".001"), (vec![1, 2, 4], ".001–.002, .004")] {
+        for crc in [false, true] {
+            let d = Dir::new();
+            let f = d.put("f.bin", &"abcdefghij".repeat(500));
+            ok(Op::spawn(Job::Split { file: f, dest: d.p("parts"), part: 1000 }).wait());
+            for n in &gone {
+                fs::remove_file(d.p(&format!("parts/f.bin.00{n}"))).unwrap();
+            }
+            // Not parts of it.
+            d.put("parts/f.bin.0007", "x");
+            d.put("parts/other.bin.009", "x");
+            if !crc {
+                fs::remove_file(d.p("parts/f.bin.crc")).unwrap();
+            }
+            d.put("out/old", "x");
+            let p = Op::spawn(Job::Combine { first: d.p("parts/f.bin.001"), target: d.p("out/f.bin") }).wait();
+            assert!(p.errors.len() == 1 && p.errors[0].ends_with(&format!("missing: {told}")), "{p:?}");
+            assert_eq!(fs::read_dir(d.p("out")).unwrap().count(), 1);
+            // What is there already stays.
+            let p = Op::spawn(Job::Combine { first: d.p("parts/other.bin.009"), target: d.p("out/old") }).wait();
+            assert_eq!((p.errors.len(), d.get("out/old")), (1, "x".into()));
+        }
+    }
+    // The last one is only known by the size.
+    let d = Dir::new();
+    let f = d.put("f.bin", &"x".repeat(5000));
+    ok(Op::spawn(Job::Split { file: f, dest: d.p("parts"), part: 1000 }).wait());
+    fs::remove_file(d.p("parts/f.bin.005")).unwrap();
+    let p = Op::spawn(Job::Combine { first: d.p("parts/f.bin.001"), target: d.p("f2") }).wait();
+    assert!(p.errors.len() == 1 && p.errors[0].contains("size does not match") && !d.has("f2"), "{p:?}");
+}
+
+/// The words of the libraries are only the details.
+#[test]
+fn broken_archives_are_told_in_our_words() {
+    for (ext, format) in [("zip", "ZIP"), ("7z", "7z"), ("tar.gz", "TAR"), ("tar", "TAR"), ("gz", "GZ")] {
+        let d = Dir::new();
+        d.put("s/a", &"some text ".repeat(9000));
+        let whole = if ext == "gz" {
+            pack(&d, &[d.p("s/a")], "whole.gz", PackOptions::default())
+        } else {
+            pack(&d, &[d.p("s")], &format!("whole.{ext}"), PackOptions::default())
+        };
+        let data = fs::read(whole).unwrap();
+        let csv = "name,size\n".repeat(200).into_bytes();
+        for (what, bytes) in [("csv", &csv[..]), ("half", &data[..data.len() / 2])] {
+            let file = d.p(&format!("{what}.{ext}"));
+            fs::write(&file, bytes).unwrap();
+            d.put("out/s/a", "old");
+            let jobs = [
+                Job::TestArchives(vec![file.clone()]),
+                Job::Extract { file: file.clone(), base: String::new(), picks: vec![], dest: d.p("out"), exists: Exists::Skip },
+            ];
+            for (i, job) in jobs.into_iter().enumerate() {
+                let p = Op::spawn(job).wait();
+                // Not every format notices it when nothing is written.
+                if i == 1 && what == "half" && p.errors.is_empty() {
+                    continue;
+                }
+                assert_eq!(p.errors.len(), 1, "{ext} {what}: {p:?}");
+                let lines: Vec<&str> = p.errors[0].lines().collect();
+                assert!(lines[0].contains(&format!("{what}.{ext}: The {format} archive cannot be read.")), "{lines:?}");
+                assert!(lines[1].starts_with("Details: "), "{lines:?}");
+            }
+            assert_eq!(d.get("out/s/a"), "old", "{ext} {what}");
+        }
+    }
 }

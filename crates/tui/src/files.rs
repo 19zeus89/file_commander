@@ -10,7 +10,7 @@ use commander_core::config::{Bookmark, SizeFormat, ViewMode};
 use commander_core::ops::{self, AttrChange, DeleteMode, Exists, Job, Op};
 use commander_core::sort::SortKey;
 use commander_core::drives::DriveKind;
-use commander_core::{format, fs, i18n, rename, ssh, tr, vfs, Entry, Location};
+use commander_core::{format, fs, i18n, ssh, tr, vfs, Entry, Location};
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 
 const EXISTS: [(&str, Exists); 5] = [
@@ -530,13 +530,12 @@ impl App {
                     return;
                 }
                 let to = fs::child(fs::parent(&e.path).unwrap_or(Path::new("")), &name);
-                match rename::rename_new(&e.path, &to) {
-                    Ok(()) => {
+                let op = Op::spawn(Job::Rename(vec![(e.path, to)]));
+                app.run_op(op, Some(Box::new(move |app, p| {
+                    if p.errors.is_empty() && !p.cancelled {
                         app.refresh_on(side, name);
-                        app.refresh(1 - side);
                     }
-                    Err(err) => app.io_error(&e.path, &err),
-                }
+                })));
             });
     }
 

@@ -169,10 +169,12 @@ impl App {
         self.close_menu();
         self.generation.set(self.generation.get() + 1);
         self.win.set_dialog_fields(ModelRc::new(VecModel::from(d.fields.clone())));
+        // A long path must not be broken behind the letter of its drive or the arrow.
+        let message = d.message.replace(":\\", ":\u{2060}\\").replace("→ ", "→\u{a0}");
         self.win.set_dialog(DialogState {
             open: true,
             title: d.title.as_str().into(),
-            message: d.message.as_str().into(),
+            message: message.into(),
             report: d.report.as_str().into(),
             buttons: strings(&d.buttons),
             danger: d.danger,

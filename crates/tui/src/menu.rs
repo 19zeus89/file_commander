@@ -35,7 +35,8 @@ commands! {
     "Delete", "Delete", "F8", "Del";
     "DeleteOther", "Delete bypassing the recycle bin", "Shift+F8", "Shift+Del";
     "Wipe", "Wipe";
-    "Properties", "Properties", "Alt+Enter";
+    // Windows keeps Alt+Enter for itself: its consoles fill the screen then.
+    "Properties", "Properties", "Alt+A", "Alt+Enter";
     "Menu", "Menu", "F9";
     "Quit", "Quit", "F10", "Alt+X";
 

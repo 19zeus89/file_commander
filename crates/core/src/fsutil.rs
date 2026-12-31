@@ -122,6 +122,29 @@ pub fn copy_link(src: &Path, to: &Path) -> io::Result<()> {
     fs::symlink(&target, to, leads_to_dir(src))
 }
 
+/// Gives a link another address. It stays the same kind of link, and after a failure
+/// it is as it was.
+pub fn point(link: &Path, to: &Path) -> io::Result<()> {
+    let time = fs::symlink_metadata(link).ok().and_then(|m| m.modified().ok());
+    set_address(link, to)?;
+    if let Some(t) = time.filter(|_| !fs::is_remote(link)) {
+        let _ = filetime::set_symlink_file_times(link, t.into(), t.into());
+    }
+    Ok(())
+}
+
+fn set_address(link: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if !fs::is_remote(link) && sys::junction(link)?.is_some() {
+        return sys::set_junction(link, &sys::junction_to(to)?);
+    }
+    let new = aside(link);
+    fs::symlink(to, &new, leads_to_dir(link))?;
+    replace(&new, link).inspect_err(|_| {
+        let _ = remove_file(&new);
+    })
+}
+
 /// Where a link leads, as a full path; it need not exist.
 pub fn link_target(link: &Path) -> io::Result<PathBuf> {
     let to = fs::read_link(link)?;
@@ -309,7 +332,13 @@ pub fn check_replace(to: &Path) -> io::Result<()> {
 /// Writes a file as an editor does: it stays the same file, with its rights and its
 /// other names. If this fails on the way, the new contents are kept beside it.
 pub fn save(path: &Path, data: &[u8]) -> io::Result<()> {
+    save_if(path, data, || Ok(()))
+}
+
+/// The same if `check` allows it. It is asked at the last moment.
+pub fn save_if(path: &Path, data: &[u8], check: impl Fn() -> io::Result<()>) -> io::Result<()> {
     if !fs::exists(path) {
+        check()?;
         return fs::write(path, data);
     }
     let mut spare = aside(path);
@@ -323,6 +352,10 @@ pub fn save(path: &Path, data: &[u8]) -> io::Result<()> {
     if res.is_err() {
         let _ = fs::remove_file(&spare);
         return res;
+    }
+    if let Err(e) = check() {
+        let _ = fs::remove_file(&spare);
+        return Err(e);
     }
     let before = fs::metadata(path).ok().map(|m| Stamp::new(&m));
     let done = fs::write(path, data);
@@ -462,14 +495,43 @@ mod sys {
     }
 
     pub fn make_junction(at: &Path, data: &[u8]) -> io::Result<()> {
+        std::fs::create_dir(at)?;
+        set_junction(at, data).inspect_err(|_| {
+            let _ = std::fs::remove_dir(at);
+        })
+    }
+
+    /// Of an empty folder, or of one that is a junction already.
+    pub fn set_junction(at: &Path, data: &[u8]) -> io::Result<()> {
         const SET_REPARSE_POINT: u32 = 0x0009_00A4;
         const GENERIC_WRITE: u32 = 0x4000_0000;
-        std::fs::create_dir(at)?;
-        let done = open_link(at, GENERIC_WRITE).and_then(|f| control(&f, SET_REPARSE_POINT, data, &mut []));
-        if done.is_err() {
-            let _ = std::fs::remove_dir(at);
+        control(&open_link(at, GENERIC_WRITE)?, SET_REPARSE_POINT, data, &mut []).map(|_| ())
+    }
+
+    /// What the file system has to keep about a junction to this folder. Only folders
+    /// of this computer are possible.
+    pub fn junction_to(to: &Path) -> io::Result<Vec<u8>> {
+        use std::path::{Component, Prefix};
+        let local = match to.components().next() {
+            Some(Component::Prefix(p)) => matches!(p.kind(), Prefix::Disk(_)),
+            _ => false,
+        };
+        if !local || !to.is_absolute() {
+            let text = crate::tr("Such a link can only lead to a folder of this computer");
+            return Err(io::Error::new(io::ErrorKind::Unsupported, text));
         }
-        done.map(|_| ())
+        // It may have been written with other signs.
+        let path: PathBuf = to.components().collect();
+        let shown: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let name: Vec<u16> = r"\??\".encode_utf16().chain(shown.iter().copied()).collect();
+        let bytes = |n: usize| u16::try_from(n * 2).map_err(|_| io::Error::from(io::ErrorKind::InvalidFilename));
+        // Both names, each with a zero behind it, after the four numbers about them.
+        let mut data = TAG_JUNCTION.to_le_bytes().to_vec();
+        for n in [bytes(4 + name.len() + 1 + shown.len() + 1)?, 0, 0, bytes(name.len())?, bytes(name.len() + 1)?, bytes(shown.len())?] {
+            data.extend(n.to_le_bytes());
+        }
+        data.extend(name.iter().chain(&[0]).chain(&shown).chain(&[0]).flat_map(|c| c.to_le_bytes()));
+        Ok(data)
     }
 
     pub fn folder_id(dir: &Path) -> Option<(u64, u64)> {
@@ -841,6 +903,11 @@ pub fn temp_dir() -> io::Result<PathBuf> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Like a drive without links, or a user without the right to make them.
+    pub fn may_link(at: &Path) -> io::Result<()> {
+        if at.to_string_lossy().contains("no-links-here") { Err(io::ErrorKind::PermissionDenied.into()) } else { Ok(()) }
+    }
 
     /// Junctions need no privileges, unlike symbolic links.
     pub fn link_dir(target: &Path, link: &Path) {

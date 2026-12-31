@@ -412,15 +412,18 @@ impl App {
             c.text(area.x, y, "├", FRAME);
             c.text(area.right() - 1, y, "┤", FRAME);
             let t = tab.totals();
-            if t.sel_files + t.sel_dirs > 0 {
-                let s = format!(
-                    " {}: {}, {} ",
-                    tr("Selected"),
-                    t.sel_files + t.sel_dirs,
-                    set.size(t.sel_size)
-                );
-                let s = clip(&s, inner);
-                c.text(area.x + (area.width - width(&s) as u16) / 2, y, &s, MARKED);
+            let mut parts = Vec::new();
+            let marked = t.sel_files + t.sel_dirs;
+            if marked > 0 {
+                parts.push(format!("{}: {marked}, {}", tr("Selected"), set.size(t.sel_size)));
+            }
+            if tab.unseen() > 0 {
+                parts.push(format!("{}: {}", tr("not shown"), tab.unseen()));
+            }
+            if !parts.is_empty() {
+                let s = clip(&format!(" {} ", parts.join(", ")), inner);
+                let style = if marked > 0 { MARKED } else { FRAME };
+                c.text(area.x + (area.width - width(&s) as u16) / 2, y, &s, style);
             }
             let info = match (&self.search, tab.current()) {
                 (Some(text), _) if active => format!("{}: {text}", tr("Search")),

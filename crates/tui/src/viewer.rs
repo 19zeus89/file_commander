@@ -6,9 +6,11 @@ use crate::draw::{clip, key_bar, squeeze, width, Canvas};
 use crate::theme::*;
 use commander_core::lines::{search, Needle};
 use commander_core::view::{FileView, ENCODINGS};
-use commander_core::{format, fs, tr};
+use commander_core::{format, fs, fsutil, tr};
 use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
+use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use unicode_width::UnicodeWidthChar;
 
@@ -24,6 +26,17 @@ pub struct Viewer {
     columns: usize,
     needle: String,
     found: Option<usize>,
+    /// Goes last, when the file is closed.
+    _temporary: Option<Temporary>,
+}
+
+/// A folder that is only needed as long as something in it is shown.
+struct Temporary(PathBuf);
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Breaks a line into pieces of the given width; tabs become spaces.
@@ -69,7 +82,16 @@ impl Viewer {
             columns: 80,
             needle: String::new(),
             found: None,
+            _temporary: None,
         }
+    }
+
+    /// Shows a text that is in no file.
+    pub fn text(name: &str, text: &str) -> io::Result<Viewer> {
+        let dir = Temporary(fsutil::temp_dir()?);
+        let file = dir.0.join(name);
+        std::fs::write(&file, text)?;
+        Ok(Viewer { hex: false, _temporary: Some(dir), ..Viewer::new(FileView::open(&file)?) })
     }
 
     pub fn is_ready(&self) -> bool {

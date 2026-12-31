@@ -5,7 +5,7 @@ use crate::dialogs::Dialog;
 use commander_core::archive::{self, Agreement, PackOptions, PACK_FORMATS};
 use commander_core::checksum::Algo;
 use commander_core::ops::{self, AttrChange, DeleteMode, Exists, Job, Op};
-use commander_core::{clip, format, fs, fsutil, rename, tr, vfs, Entry, Location};
+use commander_core::{clip, format, fs, fsutil, tr, vfs, Entry, Location};
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::rc::Rc;
 
@@ -172,32 +172,26 @@ impl App {
         Dialog::new(tr("Rename"))
             .text(&tr("New name"), old.as_str())
             .buttons(&["Rename", "Cancel"])
-            .accept(self, move |_, r| {
+            .accept(self, move |app, r| {
                 let name = r.text(0);
                 let name = name.trim();
                 if name.is_empty() || name == old {
                     return;
                 }
                 let to = fs::child(fs::parent(&e.path).unwrap_or(Path::new("")), name);
-                let from = e.path.clone();
-                let work = move || rename::rename_new(&from, &to).map(|()| to);
-                background(work, move |app, res| match res {
-                    Ok(to) => {
-                        // Refreshing keeps the cursor on the name, so it goes first.
-                        let new = fs::show_name(to.file_name().unwrap_or_default());
-                        let loc = app.location(side);
-                        let load = app.with_tab_mut(side, |t| {
-                            let mut load = t.refresh();
-                            load.focus_on(new);
-                            load
-                        });
-                        app.start_load(side, load);
-                        if app.location(1 - side) == loc {
-                            app.refresh(1 - side);
-                        }
+                let new = fs::show_name(to.file_name().unwrap_or_default());
+                let op = Op::spawn(Job::Rename(vec![(e.path, to)]));
+                app.run_op(op, Some(Box::new(move |app, p| {
+                    if !p.errors.is_empty() || p.cancelled {
+                        return;
                     }
-                    Err(err) => app.io_error(&e.path, &err),
-                });
+                    let load = app.with_tab_mut(side, |t| {
+                        let mut load = t.refresh();
+                        load.focus_on(new);
+                        load
+                    });
+                    app.start_load(side, load);
+                })));
             });
     }
 

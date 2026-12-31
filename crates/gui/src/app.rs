@@ -495,9 +495,13 @@ impl App {
             let tab = p.tab();
             let t = tab.totals();
             let (dirs, files) = (tr("Folders"), tr("Files"));
+            let unseen = match tab.unseen() {
+                0 => String::new(),
+                n => format!(", {}: {n}", tr("not shown")),
+            };
             let status = if tab.has_selection() {
                 format!(
-                    "{}: {files} {} / {}, {dirs} {} / {}, {} / {}",
+                    "{}: {files} {} / {}, {dirs} {} / {}, {} / {}{unseen}",
                     tr("Selected"),
                     t.sel_files,
                     t.files,
@@ -507,7 +511,8 @@ impl App {
                     set.size(t.size)
                 )
             } else {
-                let mut s = format!("{files}: {}, {dirs}: {}, {}", t.files, t.dirs, set.size(t.size));
+                let size = set.size(t.size);
+                let mut s = format!("{files}: {}, {dirs}: {}, {size}{unseen}", t.files, t.dirs);
                 // The other computer is not asked for every step of the cursor.
                 if let Some(e) = tab.current().filter(|e| e.is_link() && !fs::is_remote(&e.path)) {
                     if let Ok(to) = std::fs::read_link(&e.path) {
@@ -1025,14 +1030,9 @@ impl App {
                 .buttons(&["OK"])
                 .show(self, |_, _| {});
         }
-        let mut report: Vec<String> = p.report.into_iter().collect();
-        report.extend(p.notes);
+        let report: Vec<String> = p.report.iter().chain(&p.notes).cloned().collect();
         if !report.is_empty() {
-            let title = match p.partial {
-                true => format!("{}: {}", r.op.title, tr("done, but not everything")),
-                false => r.op.title.clone(),
-            };
-            Dialog::new(title)
+            Dialog::new(p.outcome(&r.op.title))
                 .report(report.join("\n"))
                 .buttons(&["OK"])
                 .show(self, |_, _| {});

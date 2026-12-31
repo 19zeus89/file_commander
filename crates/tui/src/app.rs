@@ -1105,14 +1105,9 @@ impl App {
                 .buttons(&["OK"])
                 .show(self, |_, _| {});
         }
-        let mut report: Vec<String> = p.report.into_iter().collect();
-        report.extend(p.notes);
+        let report: Vec<String> = p.report.iter().chain(&p.notes).cloned().collect();
         if !report.is_empty() {
-            let title = match p.partial {
-                true => format!("{}: {}", r.op.title, tr("done, but not everything")),
-                false => r.op.title.clone(),
-            };
-            self.info(&title, report.join("\n"));
+            self.info(&p.outcome(&r.op.title), report.join("\n"));
         }
     }
 

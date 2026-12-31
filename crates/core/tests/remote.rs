@@ -274,7 +274,7 @@ fn tools() {
     let files = [from];
     let new = rename::preview(&files, &rules).unwrap();
     assert_eq!((new[0].new.as_str(), &new[0].error), ("three-1.log", &None));
-    rename::apply(&files, &new).unwrap();
+    run(Job::Rename(rename::pairs(&files, &new).unwrap()));
     assert_eq!(t.there("d/three-1.log"), "words");
 
     // The two sides of a synchronization.

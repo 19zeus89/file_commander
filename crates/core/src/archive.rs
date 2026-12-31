@@ -285,7 +285,7 @@ pub fn index(file: &Path) -> io::Result<Arc<Index>> {
     {
         return Ok(hit.3.clone());
     }
-    let index = Arc::new(Index { items: read_index(file)? });
+    let index = Arc::new(Index { items: read_index(file).map_err(|e| in_archive(name_of(file), e))? });
     let mut cache = CACHE.lock().unwrap();
     cache.retain(|c| c.0 != file);
     if cache.len() >= 8 {
@@ -439,14 +439,72 @@ pub fn needs_password(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|r| r.is::<NeedPassword>())
 }
 
+/// The archive itself is the trouble, not a disk or a right. The words of the library
+/// are only the details.
+#[derive(Debug)]
+struct Unreadable {
+    format: &'static str,
+    details: String,
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let text = "The {} archive cannot be read. The file may have a wrong extension, be damaged or not be downloaded completely";
+        f.write_str(&tr(text).replace("{}", self.format))
+    }
+}
+impl std::error::Error for Unreadable {}
+
+/// What the library has said about a broken archive.
+pub fn details(e: &io::Error) -> Option<&str> {
+    e.get_ref()?.downcast_ref::<Unreadable>().map(|u| &*u.details)
+}
+
+fn unreadable(format: &'static str, details: impl ToString) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, Unreadable { format, details: details.to_string() })
+}
+
+/// For errors while something is read from an archive. Those of the system have a
+/// code, and what the libraries do not like has none.
+fn in_archive(format: &'static str, e: io::Error) -> io::Error {
+    use io::ErrorKind as K;
+    let own = e.get_ref().is_some_and(|r| r.is::<NeedPassword>() || r.is::<Unreadable>() || r.is::<Cancelled>());
+    let theirs = matches!(e.kind(), K::InvalidData | K::InvalidInput | K::UnexpectedEof | K::Other);
+    if own || !theirs || e.raw_os_error().is_some() || crate::ssh::problem(&e).is_some() {
+        return e;
+    }
+    unreadable(format, e)
+}
+
+fn name_of(file: &Path) -> &'static str {
+    match detect_deep(file) {
+        Ok(Format::SevenZ) => "7z",
+        Ok(Format::Tar(_)) => "TAR",
+        Ok(Format::Single(Codec::Gz)) => "GZ",
+        Ok(Format::Single(Codec::Bz2)) => "BZ2",
+        Ok(Format::Single(Codec::Xz)) => "XZ",
+        Ok(Format::Single(_)) => "ZST",
+        _ => "ZIP",
+    }
+}
+
+/// A file inside of an archive.
+struct Packed<R>(R, &'static str);
+
+impl<R: Read> Read for Packed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).map_err(|e| in_archive(self.1, e))
+    }
+}
+
 fn zip_err(e: zip::result::ZipError) -> io::Error {
     use zip::result::ZipError as Z;
     match e {
-        Z::Io(e) => e,
+        Z::Io(e) => in_archive("ZIP", e),
         Z::InvalidPassword | Z::UnsupportedArchive(Z::PASSWORD_REQUIRED) => {
             io::Error::other(NeedPassword)
         }
-        e => io::Error::new(io::ErrorKind::InvalidData, e.to_string()),
+        e => unreadable("ZIP", e),
     }
 }
 
@@ -454,8 +512,8 @@ fn sz_err(e: sevenz_rust2::Error) -> io::Error {
     use sevenz_rust2::Error as S;
     match e {
         S::PasswordRequired | S::MaybeBadPassword(_) => io::Error::other(NeedPassword),
-        S::Io(e, _) => e,
-        e => io::Error::new(io::ErrorKind::InvalidData, e.to_string()),
+        S::Io(e, _) => in_archive("7z", e),
+        e => unreadable("7z", e),
     }
 }
 
@@ -628,7 +686,7 @@ fn extract_once(
                     fs::create_dir_all(&target)?;
                     continue;
                 }
-                let mut f = if encrypted {
+                let f = if encrypted {
                     let pass = pass.as_ref().ok_or_else(|| io::Error::other(NeedPassword))?;
                     zip.by_index_decrypt(i, pass.as_bytes()).map_err(zip_err)?
                 } else {
@@ -637,7 +695,7 @@ fn extract_once(
                 let size = f.size();
                 let time = f.last_modified().and_then(zip_time);
                 let mode = f.unix_mode();
-                write_item(ctx, &path, &target, size, time, mode, &mut f)?;
+                write_item(ctx, &path, &target, size, time, mode, &mut Packed(f, "ZIP"))?;
             }
         }
         Format::SevenZ => {
@@ -653,7 +711,7 @@ fn extract_once(
                         return Ok(());
                     }
                     let time = e.has_last_modified_date.then(|| e.last_modified_date().into());
-                    write_item(ctx, &path, &target, e.size(), time, None, data)
+                    write_item(ctx, &path, &target, e.size(), time, None, &mut Packed(data, "7z"))
                 })();
                 match step {
                     Ok(()) => Ok(true),
@@ -669,13 +727,14 @@ fn extract_once(
             res.map_err(sz_err)?;
         }
         Format::Tar(codec) => {
-            let mut tar = tar::Archive::new(decoder(codec, File::open(file)?)?);
+            let broken = |e| in_archive("TAR", e);
+            let mut tar = tar::Archive::new(decoder(codec, File::open(file)?).map_err(broken)?);
             // Links are created last, so nothing can be written through them.
             let mut links = Vec::new();
-            for e in tar.entries()? {
+            for e in tar.entries().map_err(broken)? {
                 ctx.check()?;
-                let mut e = e?;
-                let path = norm(&e.path()?.to_string_lossy());
+                let e = e.map_err(broken)?;
+                let path = norm(&e.path().map_err(broken)?.to_string_lossy());
                 let h = e.header().clone();
                 let ty = h.entry_type();
                 let Some(target) = place(ctx, &path, ty.is_dir()) else { continue };
@@ -683,9 +742,9 @@ fn extract_once(
                     fs::create_dir_all(&target)?;
                 } else if ty.is_file() {
                     let time = h.mtime().ok().map(unix_time);
-                    write_item(ctx, &path, &target, h.size()?, time, h.mode().ok(), &mut e)?;
+                    write_item(ctx, &path, &target, h.size().map_err(broken)?, time, h.mode().ok(), &mut Packed(e, "TAR"))?;
                 } else if ty.is_symlink() {
-                    if let Some(to) = e.link_name()? {
+                    if let Some(to) = e.link_name().map_err(broken)? {
                         links.push((target, to.into_owned()));
                     }
                 }
@@ -694,14 +753,15 @@ fn extract_once(
                 make_link(ctx, &at, &to);
             }
             // The checksum of the whole archive comes last.
-            io::copy(&mut tar.into_inner(), &mut io::sink())?;
+            io::copy(&mut tar.into_inner(), &mut io::sink()).map_err(broken)?;
         }
         Format::Single(codec) => {
             let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             if let Some(target) = place(ctx, &name, false) {
                 let time = fs::metadata(file)?.modified().ok();
-                let mut r = decoder(codec, File::open(file)?)?;
-                write_item(ctx, &name, &target, 0, time, None, &mut r)?;
+                let kind = name_of(file);
+                let r = decoder(codec, File::open(file)?).map_err(|e| in_archive(kind, e))?;
+                write_item(ctx, &name, &target, 0, time, None, &mut Packed(r, kind))?;
             }
         }
     }
@@ -1328,7 +1388,7 @@ pub fn test(ctx: &mut Ctx, file: &Path) -> Result<(), Cancelled> {
                 set_password(file, &pass);
             }
             Err(Fail::Io(e)) => {
-                ctx.fail(file, &e);
+                ctx.fail(file, &in_archive(name_of(file), e));
                 return Ok(());
             }
         }

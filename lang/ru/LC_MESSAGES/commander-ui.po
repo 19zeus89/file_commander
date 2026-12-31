@@ -2469,3 +2469,111 @@ msgstr "Все команды"
 
 msgid "Run"
 msgstr "Запустить"
+
+msgid "Such a link can only lead to a folder of this computer"
+msgstr "Такая ссылка может вести только в папку этого компьютера"
+
+msgid "The link has another address than it should"
+msgstr "У ссылки не тот адрес, который должен быть"
+
+msgid "Where shall the links lead?"
+msgstr "Куда должны вести ссылки?"
+
+msgid "The links cannot be kept"
+msgstr "Ссылки не удастся сохранить"
+
+msgid "Links to something that is copied with them"
+msgstr "Ссылок на то, что копируется вместе с ними"
+
+msgid "Other links, they keep their address"
+msgstr "Других ссылок, их адрес не меняется"
+
+msgid "In an independent copy the link leads to the copied data:"
+msgstr "В независимой копии ссылка ведёт на скопированные данные:"
+
+msgid "Otherwise it leads to the original: what is changed through the link changes there."
+msgstr "Иначе она ведёт в оригинал: изменённое через ссылку изменится там."
+
+msgid "The links would go on leading to the old place, where nothing is any more. Nothing has been changed yet."
+msgstr "Ссылки продолжат вести на старое место, где уже ничего не будет. Пока ничего не изменено."
+
+msgid "Independent copy"
+msgstr "Независимая копия"
+
+msgid "Links to the original"
+msgstr "Ссылки на оригинал"
+
+msgid "Renaming"
+msgstr "Переименование"
+
+msgid "stopped on the way"
+msgstr "остановлено на полпути"
+
+msgid "Details"
+msgstr "Подробности"
+
+msgid "The link still has the old address"
+msgstr "У ссылки остался старый адрес"
+
+msgid "The link leads to the old place, what is there has not been taken along"
+msgstr "Ссылка ведёт на старое место: то, что там лежит, не перенесено"
+
+msgid "The link has stayed, but what it leads to has been moved"
+msgstr "Ссылка осталась, а то, на что она ведёт, перемещено"
+
+msgid "Moved already"
+msgstr "Уже перемещено"
+
+msgid "Still in the old place"
+msgstr "Осталось на старом месте"
+
+msgid "Nothing has been combined, parts are missing"
+msgstr "Файл не собран, не хватает частей"
+
+msgid "The size does not match, parts are missing or damaged"
+msgstr "Размер не совпадает: части отсутствуют или повреждены"
+
+msgid "The result is not verified: there is no .crc file with a checksum. A missing last part cannot be noticed."
+msgstr "Результат не проверен: нет файла .crc с контрольной суммой. Если не хватает последней части, это нельзя заметить."
+
+msgid "The {} archive cannot be read. The file may have a wrong extension, be damaged or not be downloaded completely"
+msgstr "Не удалось открыть {}. Возможно, у файла неверное расширение, он повреждён или загружен не полностью"
+
+msgid "Another program has deleted the file"
+msgstr "Другая программа удалила файл"
+
+msgid "Nothing has been renamed"
+msgstr "Ничего не переименовано"
+
+msgid "Your version is only in the editor yet. Nothing has been saved."
+msgstr "Ваша версия пока только в редакторе. Ничего не сохранено."
+
+msgid "There are two versions of the file"
+msgstr "У файла две версии"
+
+msgid "Saved as"
+msgstr "Сохранено как"
+
+msgid "In the file"
+msgstr "В файле"
+
+msgid "In the editor"
+msgstr "В редакторе"
+
+msgid "Read again, Ctrl+Z brings your version back"
+msgstr "Прочитано заново, Ctrl+Z вернёт вашу версию"
+
+msgid "Save again to choose what to do"
+msgstr "Сохраните ещё раз, чтобы выбрать, что делать"
+
+msgid "Create the file again"
+msgstr "Создать файл заново"
+
+msgid "Save as a copy"
+msgstr "Сохранить копию"
+
+msgid "Read again"
+msgstr "Прочитать заново"
+
+msgid "not shown"
+msgstr "не показано"
