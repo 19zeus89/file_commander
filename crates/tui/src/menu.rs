@@ -49,6 +49,8 @@ commands! {
     "Pack", "Pack files", "Alt+F5";
     "Extract", "Extract files", "Alt+F6", "Alt+F9";
     "TestArchive", "Test archives";
+    "ArchiveNames", "Encoding of the names in the archive";
+    "Eject", "Eject the disc or the image";
     "Checksum", "Calculate checksums";
     "Verify", "Verify checksums";
     "Split", "Split a file";
@@ -130,8 +132,8 @@ pub const MENUS: &[(&str, &[&str])] = &[
 ];
 
 pub const TOOLS: &[&str] = &[
-    "Pack", "Extract", "TestArchive", "-", "Checksum", "Verify", "Split", "Combine", "-", "Space",
-    "AllSizes",
+    "Pack", "Extract", "TestArchive", "ArchiveNames", "-", "Checksum", "Verify", "Split", "Combine", "-",
+    "Space", "AllSizes", "Eject",
 ];
 
 pub fn find(name: &str) -> Option<&'static Command> {

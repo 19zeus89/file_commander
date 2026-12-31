@@ -273,7 +273,13 @@ export component ContentDialog inherits Rectangle {
                                     text: f.label;
                                     checked: f.checked;
                                     changed has-focus => { if (self.has-focus) { root.reveal(self.absolute-position.y, self.height); } }
-                                    toggled => { root.toggled(i, self.checked); }
+                                    toggled => {
+                                        root.toggled(i, self.checked);
+                                        // The field that had the focus may be gone now.
+                                        if (!self.has-focus && root.first-input >= 0 && root.fields[root.first-input].hidden) {
+                                            keys.focus();
+                                        }
+                                    }
                                 }
                                 if !f.hidden && f.kind == FieldKind.combo: ComboBox {
                                     model: f.options;

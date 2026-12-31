@@ -2,7 +2,8 @@
 
 use crate::app::{background, App};
 use crate::dialogs::Dialog;
-use commander_core::archive::{self, Agreement, PackOptions, PACK_FORMATS};
+use crate::viewer::{Item, Series};
+use commander_core::archive::{self, PackOptions};
 use commander_core::checksum::Algo;
 use commander_core::filter::{self, CopyOptions};
 use commander_core::listing;
@@ -16,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-const EXISTS: [(&str, Exists); 6] = [
+pub const EXISTS: [(&str, Exists); 6] = [
     ("Ask", Exists::Ask),
     ("Overwrite", Exists::Overwrite),
     ("Skip", Exists::Skip),
@@ -26,7 +27,7 @@ const EXISTS: [(&str, Exists); 6] = [
 ];
 
 /// "3 files" would need plural forms in every language; this does not.
-fn what(list: &[Entry]) -> String {
+pub fn what(list: &[Entry]) -> String {
     match list {
         [one] => one.name.clone(),
         _ => format!("{}: {}", tr("Items"), list.len()),
@@ -137,25 +138,16 @@ fn write_table(path: PathBuf, files: Vec<Entry>, separator: char) {
     });
 }
 
-/// What the dialog of packing shows.
-struct PackForm {
-    name: String,
-    format: usize,
-    level: usize,
-    password: String,
-    moving: bool,
-}
-
 impl App {
     pub fn targets(&self) -> Vec<Entry> {
         self.with_tab(self.active.get(), |t| t.targets().into_iter().cloned().collect())
     }
 
-    fn not_in_archives(self: &Rc<Self>) {
+    pub fn not_in_archives(self: &Rc<Self>) {
         self.info(&tr("Not supported"), tr("This does not work inside an archive."));
     }
 
-    fn sources(targets: &[Entry]) -> Vec<PathBuf> {
+    pub fn sources(targets: &[Entry]) -> Vec<PathBuf> {
         targets.iter().map(|e| e.path.clone()).collect()
     }
 
@@ -188,7 +180,7 @@ impl App {
             if from.is_archive() {
                 return self.not_in_archives();
             }
-            if !archive::is_editable(&file) {
+            if !archive::is_changeable(&file, &inner) {
                 return self.info(
                     &tr("Not supported"),
                     tr("Files can be added only to existing zip archives."),
@@ -210,8 +202,13 @@ impl App {
                     app.start_job(job, false);
                 });
         }
-        if from.is_archive() && moving {
-            return self.not_in_archives();
+        if let Location::Archive { file, inner } = &from {
+            if moving && !archive::is_changeable(file, inner) {
+                return self.info(
+                    &tr("Not supported"),
+                    tr("Files can be moved only out of zip archives. Copying works with every archive."),
+                );
+            }
         }
         let dir = to.work_dir();
         let mut text = fs::show(&dir);
@@ -239,6 +236,7 @@ impl App {
                             picks: Self::inner(&targets),
                             dest,
                             exists,
+                            moving,
                         }
                     }
                     _ => Job::Copy { sources: Self::sources(&targets), dest, rename, exists, moving, options },
@@ -253,7 +251,10 @@ impl App {
         let title = tr(if moving { "Move" } else { "Copy" });
         let options: Vec<String> = EXISTS.iter().map(|e| tr(e.0)).collect();
         let mut d = Dialog::new(title)
-            .message(subject)
+            .message(match archived && moving {
+                true => format!("{subject}\n{}", tr("The files leave the archive only when they are safely on the disk.")),
+                false => subject,
+            })
             .width(560.0)
             .text(&tr("To"), text)
             .combo(&tr("If the file exists"), &options, 0)
@@ -289,7 +290,7 @@ impl App {
     pub fn rename_dialog(self: &Rc<Self>) {
         let side = self.active.get();
         if self.location(side).is_archive() {
-            return self.not_in_archives();
+            return self.rename_packed(side);
         }
         let entry = self.with_tab(side, |t| t.current().filter(|e| !e.is_parent()).cloned());
         let Some(e) = entry else { return };
@@ -324,7 +325,7 @@ impl App {
     pub fn make_dir_dialog(self: &Rc<Self>) {
         let side = self.active.get();
         if self.location(side).is_archive() {
-            return self.not_in_archives();
+            return self.make_dir_packed(side);
         }
         let base = self.work_dir();
         let name = self.with_tab(side, |t| {
@@ -492,8 +493,8 @@ impl App {
             return self.toast(tr("No files are selected"));
         }
         let location = self.location(side);
-        if let Location::Archive { file, .. } = location.clone() {
-            if !archive::is_editable(&file) {
+        if let Location::Archive { file, inner } = location.clone() {
+            if !archive::is_changeable(&file, &inner) {
                 return self.info(
                     &tr("Not supported"),
                     tr("Files can be deleted only from zip archives."),
@@ -541,129 +542,6 @@ impl App {
 
     // ------------------------------------------------------------ Archives
 
-    pub fn pack_dialog(self: &Rc<Self>) {
-        let side = self.active.get();
-        let location = self.location(side);
-        if location.is_archive() {
-            return self.not_in_archives();
-        }
-        let targets = self.targets();
-        if targets.is_empty() {
-            return self.toast(tr("No files are selected"));
-        }
-        let name = match &targets[..] {
-            [one] => one.stem().to_string(),
-            _ => location.title().trim_end_matches([':', '\\', '/']).to_string(),
-        };
-        let name = if name.is_empty() { "archive".to_string() } else { name };
-        let target = fs::child(&self.location(1 - side).work_dir(), &format!("{name}.zip"));
-        let form = PackForm { name: fs::show(&target), format: 0, level: 2, password: String::new(), moving: false };
-        self.ask_pack(targets, location.work_dir(), form);
-    }
-
-    fn ask_pack(self: &Rc<Self>, targets: Vec<Entry>, base: PathBuf, form: PackForm) {
-        let formats: Vec<String> = PACK_FORMATS.iter().map(|s| s.to_string()).collect();
-        let levels = ["Store", "Fast", "Normal", "Best"].map(tr);
-        let folder = base.clone();
-        let result = move |name: &str, format: usize| {
-            let path = vfs::resolve_input(&folder, &archive::full_name(name, format));
-            format!("{} {}", tr("Will be created:"), fs::show(&path))
-        };
-        let same = Agreement::new(form.format);
-        let mut dialog = Dialog::new(tr("Pack files"))
-            .message(what(&targets))
-            .width(560.0)
-            .text(&tr("Archive"), form.name.as_str())
-            .combo(&tr("Format"), &formats, form.format)
-            .combo(&tr("Compression"), &levels, form.level)
-            .password(&tr("Password (zip and 7z)"))
-            .check(&tr("Delete the files after packing"), form.moving)
-            .note(result(&form.name, form.format))
-            .follow(move |f| {
-                let (name, format) = same.settle(&f[0].value, f[1].index.max(0) as usize);
-                f[5].label = result(&name, format).into();
-                f[0].value = name.into();
-                f[1].index = format as i32;
-            })
-            .buttons(&["Pack", "Cancel"]);
-        dialog.fields[3].value = form.password.into();
-        dialog.accept(self, move |app, r| {
-            let form = PackForm {
-                name: r.text(0),
-                format: r.index(1),
-                level: r.index(2),
-                password: r.text(3),
-                moving: r.checked(4),
-            };
-            let target = vfs::resolve_input(&base, &archive::full_name(&form.name, form.format));
-            if !form.password.is_empty() && !archive::can_encrypt(&target) {
-                app.error(tr("Only zip and 7z archives can have a password"));
-                // Nothing that has been typed is lost.
-                return app.ask_pack(targets, base, form);
-            }
-            let password = Some(form.password).filter(|p| !p.is_empty());
-            let job = Job::Pack {
-                sources: Self::sources(&targets),
-                target,
-                prefix: String::new(),
-                options: PackOptions { level: [0, 3, 6, 9][form.level], password },
-                moving: form.moving,
-            };
-            app.start_job(job, false);
-        });
-    }
-
-    pub fn extract_dialog(self: &Rc<Self>) {
-        let side = self.active.get();
-        // Inside an archive the usual copying does the same.
-        if self.location(side).is_archive() {
-            return self.copy_dialog(false, false);
-        }
-        let files: Vec<PathBuf> = self
-            .targets()
-            .into_iter()
-            .filter(|e| !e.is_dir() && archive::can_open(&e.path))
-            .map(|e| e.path)
-            .collect();
-        if files.is_empty() {
-            return self.info(&tr("Extract files"), tr("There are no archives among the selected files."));
-        }
-        let base = self.work_dir();
-        let dest = self.location(1 - side).work_dir();
-        let options: Vec<String> = EXISTS.iter().map(|e| tr(e.0)).collect();
-        let message = match &files[..] {
-            [one] => fs::show_name(one.file_name().unwrap_or_default()),
-            _ => format!("{}: {}", tr("Archives"), files.len()),
-        };
-        Dialog::new(tr("Extract files"))
-            .message(message)
-            .width(560.0)
-            .text(&tr("To"), fs::show(&dest))
-            .combo(&tr("If the file exists"), &options, 0)
-            .check(&tr("Each archive to its own folder"), files.len() > 1)
-            .buttons(&["Extract", "Cancel"])
-            .accept(self, move |app, r| {
-                let dest = vfs::resolve_input(&base, &r.text(0));
-                let many = files.len() > 1;
-                for file in files {
-                    let name = fs::show_name(file.file_name().unwrap_or_default());
-                    let stem = match archive::stem(&name) {
-                        s if s == name => commander_core::entry::split_ext(&name).0,
-                        s => s,
-                    };
-                    let dest = if r.checked(2) { fs::child(&dest, stem) } else { dest.clone() };
-                    let job = Job::Extract {
-                        file,
-                        base: String::new(),
-                        picks: Vec::new(),
-                        dest,
-                        exists: EXISTS[r.index(1)].1,
-                    };
-                    app.start_job(job, many);
-                }
-            });
-    }
-
     pub fn test_archives(self: &Rc<Self>) {
         let files: Vec<PathBuf> = match self.location(self.active.get()) {
             Location::Archive { file, .. } => vec![file],
@@ -690,11 +568,47 @@ impl App {
             self.go_parent(side);
         } else if e.is_dir() {
             self.go(side, Location::Local(e.path), None);
+        } else if archive::is_image(&e.path) && !fs::is_remote(&e.path) {
+            self.mount(side, e.path);
         } else if archive::can_open(&e.path) {
             self.go(side, Location::Archive { file: e.path, inner: String::new() }, None);
         } else {
             self.toast(tr("This is not an archive"));
         }
+    }
+
+    /// The system makes a drive of an image, and the panel goes there.
+    fn mount(self: &Rc<Self>, side: usize, image: PathBuf) {
+        self.toast(tr("The image becomes a drive…"));
+        let from = self.location(side);
+        let path = image.clone();
+        background(move || commander_core::image::mount(&path), move |app, root| match root {
+            Ok(root) => {
+                app.load_drives();
+                // The user may have gone somewhere else in the meantime.
+                if app.location(side) == from {
+                    app.go(side, Location::Local(root), None);
+                }
+            }
+            Err(e) => app.io_error(&image, &e),
+        });
+    }
+
+    /// Takes a disc out of its drive. The panels have to leave it first.
+    pub fn eject(self: &Rc<Self>, root: PathBuf) {
+        let home = vfs::resolve_input(Path::new("."), "~");
+        for side in 0..2 {
+            if self.location(side).work_dir().starts_with(&root) {
+                self.go(side, Location::Local(home.clone()), None);
+            }
+        }
+        let drive = root.clone();
+        background(move || commander_core::image::eject(&drive), move |app, done| {
+            if let Err(e) = done {
+                app.io_error(&root, &e);
+            }
+            app.load_drives();
+        });
     }
 
     // ------------------------------------------------------------ Checksums, parts
@@ -925,9 +839,8 @@ impl App {
     }
 
     fn archive_space(self: &Rc<Self>, targets: Vec<Entry>) {
-        let Location::Archive { file, .. } = self.location(self.active.get()) else { return };
-        if let Ok(index) = archive::index(&file) {
-            let (files, bytes) = index.stats(&Self::inner(&targets));
+        let Location::Archive { file, inner } = self.location(self.active.get()) else { return };
+        if let Ok((files, bytes)) = archive::stats(&file, &inner, &Self::inner(&targets)) {
             let text = format!(
                 "{}\n\n{}: {files}\n{}: {} {}",
                 what(&targets),
@@ -1053,10 +966,19 @@ impl App {
             }
             return;
         }
-        if self.location(side).is_archive() {
-            return self.unpack_temporarily(side, e.path, |app, p| crate::viewer::view(app, &p));
-        }
-        self.with_file(&e, |app, path| crate::viewer::view(app, &path));
+        // The next ones are those of the panel, or the marked ones if this is one of them.
+        let (items, at) = self.with_tab(side, |t| {
+            let marked = e.selected && t.targets().len() > 1;
+            let shown = t.rows.iter().map(|&i| &t.entries[i]).filter(|f| !f.is_dir() && (f.selected || !marked));
+            let shown: Vec<&Entry> = shown.collect();
+            let at = shown.iter().position(|f| f.path == e.path).unwrap_or(0);
+            let items = shown.iter().map(|f| match &t.location {
+                Location::Archive { file, .. } => Item::Packed(file.clone(), f.path.to_string_lossy().replace('\\', "/")),
+                _ => Item::File(f.path.clone()),
+            });
+            (items.collect::<Vec<_>>(), at)
+        });
+        Series::new(items, at).open(self);
     }
 
     pub fn edit_file(self: &Rc<Self>) {
@@ -1064,14 +986,14 @@ impl App {
         let current = self.with_tab(side, |t| t.current().filter(|e| !e.is_dir()).cloned());
         let Some(e) = current else { return };
         if self.location(side).is_archive() {
-            return self.not_in_archives();
+            return self.edit_packed(side, e);
         }
         crate::viewer::edit(self, &e.path);
     }
 
     pub fn edit_new_file(self: &Rc<Self>) {
         if self.location(self.active.get()).is_archive() {
-            return self.not_in_archives();
+            return self.new_packed_file(self.active.get());
         }
         let base = self.work_dir();
         Dialog::new(tr("New file"))

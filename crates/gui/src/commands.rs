@@ -64,6 +64,8 @@ commands! {
     "PackFiles", "Pack files", "Alt+F5";
     "ExtractFiles", "Extract files", "Alt+F9";
     "TestArchive", "Test archives", "Alt+Shift+F9";
+    "ArchiveNames", "Encoding of the names in the archive";
+    "EjectDrive", "Eject the disc or the image";
     "OpenArchive", "Open as an archive", "Ctrl+PgDn";
     "CheckSumCalc", "Calculate checksums";
     "CheckSumVerify", "Verify checksums";
@@ -171,7 +173,7 @@ pub fn about(name: &str) -> &'static str {
         "CopySamePanel" => "Makes a copy beside the file",
         "DeleteOther" => "If the recycle bin is off in the settings, it is used here",
         "Wipe" => "Overwrites the contents first, nothing can be restored",
-        "OpenArchive" => "Also for archives with an unusual extension",
+        "OpenArchive" => "Also for archives with an unusual extension; the image of a disc becomes a drive",
         "CountDirContent" => "Counts all folders of the panel",
         "OtherContextMenu" => "That of Windows, or that of Commander if the first one is usual",
         "CompareDirectories" => "Selects files that are only here or newer",
@@ -355,6 +357,7 @@ impl App {
                 self.sync_marks(side);
                 self.sync_cursor(side);
             }
+            "Space" if self.cfg.borrow().settings.space_view => self.toggle_quick_view(),
             "Space" => self.mark_and_measure(),
             "Enter" => {
                 let line = self.win.get_command_line();
@@ -921,6 +924,8 @@ impl App {
             "ExtractFiles" => self.extract_dialog(),
             "TestArchive" => self.test_archives(),
             "OpenArchive" => self.open_archive(),
+            "ArchiveNames" => self.names_menu(),
+            "EjectDrive" => self.eject_shown(),
             "CheckSumCalc" => self.checksum_dialog(),
             "CheckSumVerify" => self.verify_checksums(),
             "FileSpliter" => self.split_dialog(),

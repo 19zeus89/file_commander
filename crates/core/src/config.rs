@@ -86,6 +86,8 @@ pub struct Settings {
     /// "auto" or a code from [`crate::i18n::languages`].
     pub language: String,
     pub show_hidden: bool,
+    /// The space bar opens the quick view instead of marking a file.
+    pub space_view: bool,
     pub natural_sort: bool,
     pub case_sensitive_sort: bool,
     pub size_format: SizeFormat,
@@ -139,6 +141,8 @@ pub struct Settings {
     /// of them comes first.
     pub hex_group: usize,
     pub hex_big_endian: bool,
+    /// The editor shows the numbers of the lines.
+    pub line_numbers: bool,
     /// How many files are searched, copied, moved or deleted at once; 0 means
     /// as many as possible.
     pub threads: usize,
@@ -152,6 +156,7 @@ impl Default for Settings {
             theme: Theme::System,
             language: "auto".into(),
             show_hidden: false,
+            space_view: false,
             natural_sort: true,
             case_sensitive_sort: false,
             size_format: SizeFormat::Human,
@@ -184,6 +189,7 @@ impl Default for Settings {
             viewer_font_size: 0.0,
             hex_group: 1,
             hex_big_endian: false,
+            line_numbers: true,
             threads: 0,
             history_days: 30,
         }

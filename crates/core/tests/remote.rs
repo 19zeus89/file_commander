@@ -204,6 +204,7 @@ fn archives() {
             picks: vec![],
             dest,
             exists: Exists::Overwrite,
+            moving: false,
         });
         assert_eq!(t.there(&format!("out-{name}/src/a.txt")), "aaa");
         assert_eq!(t.there(&format!("out-{name}/src/sub/b.txt")).len(), 300_000);

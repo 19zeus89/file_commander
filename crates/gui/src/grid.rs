@@ -842,7 +842,7 @@ fn colour(tone: Tone) -> i32 {
     }
 }
 
-fn code_colour(tone: highlight::Tone) -> i32 {
+pub fn code_colour(tone: highlight::Tone) -> i32 {
     use highlight::Tone::*;
     match tone {
         Normal => tone::NORMAL,

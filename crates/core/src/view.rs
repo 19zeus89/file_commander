@@ -559,6 +559,57 @@ pub fn changed(e: &io::Error) -> Option<&Changed> {
     e.get_ref()?.downcast_ref()
 }
 
+/// Some letters of a text do not exist in the encoding of its file.
+#[derive(Debug)]
+pub struct Unfit {
+    pub encoding: &'static str,
+    /// The first of them and the number of the line with the first one.
+    pub letters: String,
+    pub line: usize,
+    /// The encodings that have all of them.
+    pub others: Vec<&'static str>,
+}
+
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let what = tr("These characters do not exist in the encoding");
+        write!(f, "{what} {}: {} ({} {})", self.encoding, self.letters, tr("the first one is in line"), self.line)
+    }
+}
+impl std::error::Error for Unfit {}
+
+/// Whether another encoding has to be chosen to write a file.
+pub fn unfit(e: &io::Error) -> Option<&Unfit> {
+    e.get_ref()?.downcast_ref()
+}
+
+fn fits(text: &str, encoding: &str) -> bool {
+    // All of Unicode is in these. The library would write UTF-8 instead of UTF-16.
+    encoding.starts_with("UTF") || encoding_by_name(encoding).is_some_and(|e| !e.encode(text).2)
+}
+
+impl Unfit {
+    fn of(text: &str, encoding: &'static str) -> Unfit {
+        let mut found: Vec<char> = Vec::new();
+        let mut line = 0;
+        let mut buf = [0; 4];
+        for (n, l) in text.lines().enumerate().filter(|(_, l)| !fits(l, encoding)) {
+            line = if found.is_empty() { n + 1 } else { line };
+            for c in l.chars().filter(|c| !c.is_ascii()) {
+                if found.len() < 10 && !found.contains(&c) && !fits(c.encode_utf8(&mut buf), encoding) {
+                    found.push(c);
+                }
+            }
+            if found.len() == 10 {
+                break;
+            }
+        }
+        let letters = found.iter().map(char::to_string).collect::<Vec<_>>().join(" ");
+        let others = ENCODINGS.into_iter().filter(|e| *e != encoding && *e != "UTF-16BE" && fits(text, e)).collect();
+        Unfit { encoding, letters, line, others }
+    }
+}
+
 fn sum(data: &[u8]) -> Sum {
     use sha2::Digest;
     sha2::Sha256::digest(data).into()
@@ -614,8 +665,15 @@ impl TextDoc {
         })
     }
 
+    /// The text is going to be written in another encoding.
+    pub fn recode(&mut self, encoding: &'static str) {
+        // Nobody would recognize UTF-16 without its mark.
+        self.bom |= encoding.starts_with("UTF-16") && !self.encoding.starts_with("UTF-16");
+        self.encoding = encoding;
+    }
+
     /// Refuses if another program has written to the file since it was read, see
-    /// [`changed`].
+    /// [`changed`], or if its encoding does not have all the letters, see [`unfit`].
     pub fn save(&mut self, path: &Path) -> io::Result<()> {
         self.write(path, false)
     }
@@ -669,10 +727,7 @@ impl TextDoc {
                 let enc = encoding_by_name(name).unwrap_or(encoding_rs::UTF_8);
                 let (bytes, _, failed) = enc.encode(&text);
                 if failed {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        tr("Some characters do not exist in this encoding; choose UTF-8"),
-                    ));
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, Unfit::of(&text, enc.name())));
                 }
                 out.extend_from_slice(&bytes);
             }
@@ -892,6 +947,51 @@ mod tests {
             assert_eq!(line((39_999, usize::MAX), false), Some(20_000));
             assert_eq!(line((39_999, 0), true), Some(20_000));
             assert_eq!(line((0, 0), true), Some(39_999));
+        }
+    }
+
+    /// What has not been changed is written as it was, and nothing gets lost when
+    /// the encoding does not have a letter.
+    #[test]
+    fn the_encoding_stays() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("f.txt");
+        let text = "Съешь ещё этих мягких французских булок, да выпей чаю.\r\nВторая строка\r\n";
+        let utf16 = |to: fn(u16) -> [u8; 2]| -> Vec<u8> {
+            std::iter::once(0xFEFF).chain(text.encode_utf16()).flat_map(to).collect()
+        };
+        let old = |name: &str| encoding_by_name(name).unwrap().encode(text).0.into_owned();
+        let files = [
+            ("UTF-8", text.as_bytes().to_vec()),
+            ("UTF-8", [b"\xEF\xBB\xBF", text.as_bytes()].concat()),
+            ("UTF-16LE", utf16(u16::to_le_bytes)),
+            ("UTF-16BE", utf16(u16::to_be_bytes)),
+            ("windows-1251", old("windows-1251")),
+            ("IBM866", old("IBM866")),
+        ];
+        for (name, bytes) in &files {
+            fs::write(&p, bytes).unwrap();
+            let mut d = TextDoc::load(&p, None).unwrap();
+            assert_eq!((d.encoding, d.crlf, d.lossy), (*name, true, false));
+            d.save(&p).unwrap();
+            assert_eq!(&fs::read(&p).unwrap(), bytes, "{name}");
+        }
+        for (name, bytes) in &files[4..] {
+            fs::write(&p, bytes).unwrap();
+            let mut d = TextDoc::load(&p, None).unwrap();
+            d.text = d.text.replace("Вторая", "\n中→");
+            let e = d.save(&p).unwrap_err();
+            let u = unfit(&e).unwrap();
+            assert_eq!((u.encoding, u.letters.as_str(), u.line), (*name, "中 →", 3));
+            assert_eq!(u.others[0], "UTF-8");
+            assert!(!u.others.contains(&"windows-1251") && u.others.contains(&"UTF-16LE"));
+            assert_eq!(&fs::read(&p).unwrap(), bytes);
+            for other in ["UTF-8", "UTF-16LE"] {
+                d.recode(other);
+                d.save(&p).unwrap();
+                let there = TextDoc::load(&p, None).unwrap();
+                assert_eq!((there.encoding, &there.text), (other, &d.text));
+            }
         }
     }
 

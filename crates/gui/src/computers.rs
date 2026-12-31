@@ -419,6 +419,9 @@ impl App {
             }));
             items.push(MenuItem::new(tr("Remove the drive…"), move |app| app.remove_computer(&name)));
         }
+        if drive.kind == DriveKind::Disc {
+            items.push(MenuItem::new(tr("Eject"), move |app| app.eject(drive.path.clone())));
+        }
         items.push(MenuItem::separator());
         items.push(MenuItem::new(tr("Connect a computer over SSH"), |app| app.add_computer()));
         self.show_menu(Menu { items, width: 280.0, ..Default::default() }, x, y, usize::MAX);

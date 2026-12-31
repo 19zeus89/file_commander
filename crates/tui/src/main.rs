@@ -9,6 +9,7 @@ mod files;
 mod find;
 mod keys;
 mod menu;
+mod packed;
 #[cfg(test)]
 mod tests;
 mod theme;

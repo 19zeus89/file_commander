@@ -635,7 +635,7 @@ impl App {
             .map(|d| DriveInfo {
                 label: d.label.as_str().into(),
                 tip: drive_tip(d).into(),
-                removable: d.kind == DriveKind::Removable,
+                removable: matches!(d.kind, DriveKind::Removable | DriveKind::Disc),
                 active: here.as_ref() == Some(&d.path),
                 computer: match d.kind {
                     DriveKind::Remote => crate::computers::status_number(&d.label),
@@ -746,6 +746,9 @@ impl App {
                         self.cfg.borrow_mut().remember_dir(dir);
                     }
                     self.bump();
+                    if let Location::Archive { file, .. } = &target {
+                        self.told_about_names(file);
+                    }
                     // Windows shows the others only in a private network.
                     let place = target.local().and_then(network::place);
                     if moved && place == Some(network::Place::Everything) && self.with_tab(side, |t| t.entries.len() < 2) {
@@ -762,7 +765,8 @@ impl App {
     fn load_failed(self: &Rc<Self>, side: usize, target: Location, e: std::io::Error) {
         if archive::needs_password(&e) {
             let Location::Archive { file, .. } = &target else { return };
-            let file = file.clone();
+            // It may be an archive inside of the one that is shown.
+            let file = archive::locked(&e).unwrap_or(file).to_path_buf();
             return Dialog::new(tr("Password required"))
                 .message(archive::password_request(&file))
                 .password(&tr("Password"))
@@ -869,7 +873,8 @@ impl App {
         }
         match location {
             Location::Archive { file, .. } => {
-                if entry.is_dir() {
+                // An archive in an archive is opened in the same way.
+                if entry.is_dir() || archive::is_archive(&entry.path) {
                     let inner = entry.path.to_string_lossy().replace('\\', "/");
                     return self.go(side, Location::Archive { file, inner }, None);
                 }
@@ -914,16 +919,20 @@ impl App {
         };
         let pick = inner.to_string_lossy().replace('\\', "/");
         let name = pick.rsplit('/').next().unwrap_or_default().to_string();
-        let result = dest.join(name);
+        // Some names are not possible on the disk.
+        let result = dest.join(archive::safe_path(&name).unwrap_or_else(|| name.into()));
+        let origin = (file.clone(), pick.clone());
         let job = Job::Extract {
             file,
             base,
             picks: vec![pick],
             dest,
             exists: Exists::Overwrite,
+            moving: false,
         };
         self.run_op(Op::spawn(job), Some(Box::new(move |app, p| {
             if !p.cancelled && result.exists() {
+                crate::packed::track(origin.0, origin.1, result.clone());
                 then(app, result);
             }
         })));

@@ -6,9 +6,10 @@ use crate::draw::{clip, key_bar, squeeze, width, Canvas};
 use crate::theme::*;
 use commander_core::lines::{search, Needle};
 use commander_core::view::{FileView, ENCODINGS};
-use commander_core::{format, fs, fsutil, tr};
+use commander_core::{format, fs, fsutil, ops, tr};
 use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -26,8 +27,26 @@ pub struct Viewer {
     columns: usize,
     needle: String,
     found: Option<usize>,
+    /// What is told instead of the name of the file until the next key.
+    status: String,
+    series: Series,
     /// Goes last, when the file is closed.
     _temporary: Option<Temporary>,
+}
+
+/// The files that follow one another, and how far those that have been left were
+/// scrolled.
+#[derive(Default)]
+pub struct Series {
+    pub files: Vec<PathBuf>,
+    pub at: usize,
+    places: HashMap<usize, (usize, usize)>,
+}
+
+impl Series {
+    pub fn new(files: Vec<PathBuf>, at: usize) -> Series {
+        Series { files, at, places: HashMap::new() }
+    }
 }
 
 /// A folder that is only needed as long as something in it is shown.
@@ -83,8 +102,45 @@ impl Viewer {
             columns: 80,
             needle: String::new(),
             found: None,
+            status: String::new(),
+            series: Series::default(),
             _temporary: None,
         }
+    }
+
+    pub fn one_of(self, series: Series) -> Viewer {
+        Viewer { series, ..self }
+    }
+
+    /// Shows the file before or behind this one.
+    fn step(&mut self, forward: bool) {
+        let at = self.series.at;
+        let to = if forward { Some(at + 1).filter(|i| *i < self.series.files.len()) } else { at.checked_sub(1) };
+        let Some(to) = to else {
+            self.status = tr(if forward { "This is the last file" } else { "This is the first file" });
+            return;
+        };
+        let mut series = std::mem::take(&mut self.series);
+        if self.file.path == series.files[at] {
+            series.places.insert(at, (self.top, self.part));
+        }
+        series.at = to;
+        let path = series.files[to].clone();
+        match FileView::open(&path) {
+            Ok(file) => {
+                let mut new = Viewer::new(file);
+                (new.wrap, new.rows, new.columns) = (self.wrap, self.rows, self.columns);
+                new.needle = std::mem::take(&mut self.needle);
+                (new.top, new.part) = series.places.get(&to).copied().unwrap_or_default();
+                *self = new;
+            }
+            // The next step goes on from there.
+            Err(e) => {
+                let name = fs::show_name(path.file_name().unwrap_or_default());
+                self.status = format!("{name}: {}", ops::describe(&e));
+            }
+        }
+        self.series = series;
     }
 
     /// Shows a text that is in no file.
@@ -202,7 +258,10 @@ impl Viewer {
 
     pub fn key(&mut self, app: &mut App, _: &KeyEvent, name: &str) -> bool {
         let page = self.rows.saturating_sub(1).max(1) as isize;
+        self.status.clear();
         match name {
+            "Ctrl+F" | "Ctrl+Right" if self.series.files.len() > 1 => self.step(true),
+            "Ctrl+B" | "Ctrl+Left" if self.series.files.len() > 1 => self.step(false),
             "Esc" | "F10" | "F3" | "Q" => return false,
             "Down" | "Enter" => self.scroll(1),
             "Up" => self.scroll(-1),
@@ -286,7 +345,11 @@ impl Viewer {
             tr("bytes")
         );
         let space = (a.width as usize).saturating_sub(width(&right) + 4);
-        c.text(1, 0, &squeeze(&fs::show(&self.file.path), space), VIEW_BAR);
+        let mut name = if self.status.is_empty() { fs::show(&self.file.path) } else { self.status.clone() };
+        if self.series.files.len() > 1 {
+            name = format!("[{}/{}] {name}", self.series.at + 1, self.series.files.len());
+        }
+        c.text(1, 0, &squeeze(&name, space), VIEW_BAR);
         c.text(a.width.saturating_sub(width(&right) as u16 + 1), 0, &right, VIEW_BAR);
 
         let mut y = 1;

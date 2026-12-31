@@ -371,6 +371,14 @@ export global View {
     in property <string> tally;
     in property <bool> failed;
     in-out property <float> zoom: 0;
+    // How large the picture really is on the screen.
+    in-out property <float> shown-zoom: 1;
+    // Something about what is shown has to be known; another program may do better.
+    in property <string> warning;
+    // "3 / 17" if there are more files to be looked at.
+    in property <string> place;
+    in property <bool> has-next;
+    in property <bool> has-previous;
 
     in property <[PageRun]> runs;
     in property <[PageBox]> boxes;
@@ -410,6 +418,13 @@ export global View {
     callback copy();
     callback select-all();
     callback edit();
+    // The next or the previous file.
+    callback step(bool);
+    callback turn-picture(bool);
+    // The picture has another size on the screen now.
+    callback zoomed();
+    // Another program opens the file.
+    callback open-outside();
     callback pointer(int, length, length, bool);
     callback wheel(length, length);
     // Pages: 1: larger, -1: smaller, 0: as wide as the window, 2: whole pages;
@@ -481,6 +496,7 @@ export component ViewPane inherits Rectangle {
     in property <length> room;
     private property <bool> short: root.compact || root.room < 800px;
     private property <bool> hex: root.ready && View.mode == 1;
+    private property <bool> image: root.ready && View.mode == 2;
     private property <bool> letters: root.ready && View.mode != 2 && !View.paged && !View.solid;
     callback focused();
     out property <length> page-width: page.view-width;
@@ -529,11 +545,15 @@ export component ViewPane inherits Rectangle {
                     icon: Icons.eye;
                     checked: View.mode == 0 && View.formatted;
                     tint: self.checked ? Theme.accent-text : Theme.text;
-                    tip: (View.preview == 5 ? (View.drawing ? @tr("Drawing") : @tr("Model")) : View.preview == 4 ? @tr("Table") : View.preview == 3 ? @tr("Pages of the document") : View.preview == 2 ? @tr("Formatted JSON") : @tr("Formatted Markdown")) + " (M)";
+                    tip: (View.preview == 6 ? @tr("About the file") : View.preview == 5 ? (View.drawing ? @tr("Drawing") : @tr("Model")) : View.preview == 4 ? @tr("Table") : View.preview == 3 ? @tr("Pages of the document") : View.preview == 2 ? @tr("Formatted JSON") : @tr("Formatted Markdown")) + " (M)";
                     clicked => { View.toggle-formatted(); }
                 }
-                if root.ready && (View.paged || View.solid): ToolButton { icon: Icons.zoomout; tip: @tr("Smaller") + " (-)"; clicked => { View.rescale(-1); } }
-                if root.ready && (View.paged || View.solid): ToolButton { icon: Icons.zoomin; tip: @tr("Larger") + " (+)"; clicked => { View.rescale(1); } }
+                if root.ready && (View.paged || View.solid || root.image): ToolButton { icon: Icons.zoomout; tip: @tr("Smaller") + " (-)"; clicked => { View.rescale(-1); } }
+                if root.ready && (View.paged || View.solid || root.image): ToolButton { icon: Icons.zoomin; tip: @tr("Larger") + " (+)"; clicked => { View.rescale(1); } }
+                if root.image: ToolButton { icon: Icons.fitall; tip: @tr("Fit into the window") + " (0)"; checked: View.zoom == 0; clicked => { View.rescale(0); } }
+                if root.image: ToolButton { icon: Icons.onetoone; icon-size: 18px; tip: @tr("Original size") + " (9)"; checked: View.zoom == 1; clicked => { View.rescale(2); } }
+                if root.image: ToolButton { icon: Icons.turnleft; tip: @tr("Turn left, the file stays as it is") + " (L)"; clicked => { View.turn-picture(false); } }
+                if root.image: ToolButton { icon: Icons.turnright; tip: @tr("Turn right, the file stays as it is") + " (R)"; clicked => { View.turn-picture(true); } }
                 if root.ready && View.solid: ToolButton { icon: Icons.fitall; tip: (View.drawing ? @tr("Show the whole drawing") : @tr("Show the whole model")) + " (0)"; clicked => { View.rescale(0); } }
                 if root.ready && View.solid && !View.flat: ToolButton {
                     icon: Icons.edges;
@@ -547,7 +567,7 @@ export component ViewPane inherits Rectangle {
                     tip: View.fit == 1 ? @tr("Fit the width of the page") + " (0)" : @tr("Fit the whole page") + " (9)";
                     clicked => { View.rescale(View.fit == 1 ? 0 : 2); }
                 }
-                if root.ready && View.mode == 0 && !View.paged && !View.tabular && !View.solid && !(View.preview == 1 && View.formatted): ToolButton { text: root.short ? "" : @tr("Wrap"); icon: Icons.flat; checked: View.wrap; tip: @tr("Wrap") + " (W)"; clicked => { View.toggle-wrap(); } }
+                if root.ready && View.mode == 0 && !View.paged && !View.tabular && !View.solid && !((View.preview == 1 || View.preview == 6) && View.formatted): ToolButton { text: root.short ? "" : @tr("Wrap"); icon: Icons.flat; checked: View.wrap; tip: @tr("Wrap") + " (W)"; clicked => { View.toggle-wrap(); } }
                 if root.hex && !root.short: Text { text: @tr("Bytes") + ":"; color: Theme.text-secondary; vertical-alignment: center; }
                 if root.hex && root.room > 530px: VerticalLayout {
                     alignment: center;
@@ -571,7 +591,7 @@ export component ViewPane inherits Rectangle {
                         chosen(i) => { View.set-big(i == 1); keys.focus(); }
                     }
                 }
-                if root.ready && !View.solid: ToolButton { icon: Icons.search; tip: @tr("Search") + " (Ctrl+F)"; clicked => { View.open-search(); } }
+                if root.ready && !View.solid && !root.image: ToolButton { icon: Icons.search; tip: @tr("Search") + " (Ctrl+F)"; clicked => { View.open-search(); } }
                 if root.ready && View.mode != 2 && !View.solid: ToolButton { icon: Icons.copy; tip: @tr("Copy the selection") + " (Ctrl+C)"; clicked => { View.copy(); } }
                 if root.ready: ToolButton { icon: Icons.edit; tip: @tr("Edit") + " (F4)"; clicked => { View.edit(); } }
                 if !root.compact: Rectangle { horizontal-stretch: 1; }
@@ -581,7 +601,7 @@ export component ViewPane inherits Rectangle {
                     current-index <=> View.side;
                     selected => { View.look(self.current-index); keys.focus(); }
                 }
-                if root.letters && (!View.tabular || View.plain-table) && root.room > (root.compact && root.hex ? 664px : 560px): ComboBox {
+                if root.letters && (!View.tabular || View.plain-table) && !(View.preview == 6 && View.formatted && View.mode == 0) && root.room > (root.compact && root.hex ? 664px : 560px): ComboBox {
                     width: root.compact ? 130px : 160px;
                     model: View.encodings;
                     current-index <=> View.encoding;
@@ -589,6 +609,18 @@ export component ViewPane inherits Rectangle {
                 }
                 if root.letters && root.room > 380px: ToolButton { icon: Icons.textsmaller; icon-size: 18px; tip: @tr("Smaller text") + " (-)"; clicked => { View.rescale(-1); keys.focus(); } }
                 if root.letters && root.room > 380px: ToolButton { icon: Icons.textlarger; icon-size: 18px; tip: @tr("Larger text") + " (+)"; clicked => { View.rescale(1); keys.focus(); } }
+                if View.place != "" && !root.compact: VerticalLayout { alignment: center; padding-left: 4px; padding-right: 4px; VLine { } }
+                if View.place != "" && !root.compact: ToolButton { icon: Icons.left; tip: @tr("Previous file") + " (P)"; enabled: View.has-previous; clicked => { View.step(false); keys.focus(); } }
+                if View.place != "" && !root.compact: Text { text: View.place; color: Theme.text-secondary; vertical-alignment: center; }
+                if View.place != "" && !root.compact: ToolButton { icon: Icons.right; tip: @tr("Next file") + " (N)"; enabled: View.has-next; clicked => { View.step(true); keys.focus(); } }
+            }
+            if root.ready && View.warning != "": HorizontalLayout {
+                padding: root.compact ? 6px : 8px;
+                padding-left: 14px;
+                spacing: 8px;
+                VerticalLayout { alignment: center; Icon { source: Icons.warning; tint: Theme.warning; } }
+                Text { text: View.warning; color: Theme.text; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; min-width: 100px; }
+                VerticalLayout { alignment: center; Button { text: @tr("Open in another program"); clicked => { View.open-outside(); keys.focus(); } } }
             }
             Rectangle {
                 vertical-stretch: 1;
@@ -640,8 +672,18 @@ export component ViewPane inherits Rectangle {
                 if View.mode == 2 && root.ready: ScrollView {
                     property <float> fit: min(1, min(self.visible-width / max(1, View.picture.width) / 1px, self.visible-height / max(1, View.picture.height) / 1px));
                     property <float> scale: View.zoom == 0 ? self.fit : View.zoom;
+                    changed scale => { View.shown-zoom = self.scale; View.zoomed(); }
+                    init => { View.shown-zoom = self.scale; View.zoomed(); }
                     content-width: max(self.visible-width, View.picture.width * self.scale * 1px);
                     content-height: max(self.visible-height, View.picture.height * self.scale * 1px);
+                    TouchArea {
+                        scroll-event(e) => {
+                            if (!e.modifiers.control) { return reject; }
+                            View.zoom-at(e.delta-y, 0px, 0px);
+                            return accept;
+                        }
+                        double-clicked => { View.rescale(View.zoom == 0 ? 2 : 0); }
+                    }
                     Image {
                         source: View.picture;
                         width: View.picture.width * parent.scale * 1px;
@@ -762,6 +804,18 @@ component CodeEdit inherits Rectangle {
     in-out property <string> text <=> input.text;
     in property <[PageBox]> marks;
     in property <length> text-size: Theme.font-size;
+    // The visible part of the text in colours. The field itself draws only what is
+    // selected then, and what is being composed for other scripts.
+    in property <[PageRun]> runs;
+    in property <bool> coloured;
+    in property <PageBox> caret;
+    private property <bool> painted: root.coloured && input.preedit-text == "";
+    private property <bool> blink: true;
+    private property <int> at: input.cursor-position-byte-offset;
+    changed at => { root.blink = true; }
+    // The numbers of the lines and the room for them.
+    in property <[PageRun]> numbers;
+    in property <length> gutter;
     out property <int> anchor: input.anchor-position-byte-offset;
     out property <int> cursor: input.cursor-position-byte-offset;
     out property <bool> has-focus: input.has-focus;
@@ -807,6 +861,25 @@ component CodeEdit inherits Rectangle {
     border-width: 1px;
     border-color: Theme.control-border;
     background: input.has-focus ? Theme.field : Theme.card;
+    Timer {
+        interval: 530ms;
+        running: root.painted && input.has-focus;
+        triggered => { root.blink = !root.blink; }
+    }
+    if root.gutter > 0px: Rectangle {
+        x: 6px;
+        y: 12px;
+        width: root.gutter;
+        height: scroll.visible-height;
+        clip: true;
+        Rectangle {
+            x: 0px;
+            y: scroll.content-y;
+            width: 100%;
+            height: 100%;
+            for number in root.numbers: RunText { run: number; }
+        }
+    }
     ContextMenuArea {
         Menu {
             MenuItem { title: @tr("Cut"); activated => { input.cut(); } }
@@ -815,9 +888,9 @@ component CodeEdit inherits Rectangle {
             MenuItem { title: @tr("Select all"); activated => { input.select-all(); } }
         }
         scroll := ScrollView {
-            x: 12px;
+            x: 12px + root.gutter;
             y: 12px;
-            width: parent.width - 24px;
+            width: parent.width - 24px - root.gutter;
             height: parent.height - 24px;
             content-width: max(self.visible-width, input.preferred-width);
             content-height: max(self.visible-height, input.preferred-height);
@@ -835,10 +908,24 @@ component CodeEdit inherits Rectangle {
                 height: box.height;
                 background: box.kind == 13 ? Theme.code : Theme.found;
             }
+            if root.painted: Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                for run in root.runs: RunText { run: run; }
+            }
+            if root.painted && input.has-focus && root.blink && root.anchor == root.cursor: Rectangle {
+                x: root.caret.x;
+                y: root.caret.y;
+                width: 1.5px;
+                height: root.caret.height;
+                background: Theme.text;
+            }
             input := TextInput {
                 single-line: false;
                 wrap: no-wrap;
-                color: Theme.text;
+                color: root.painted ? transparent : Theme.text;
                 font-family: Theme.mono;
                 font-size: root.text-size;
                 selection-background-color: Palette.selection-background;
@@ -908,6 +995,14 @@ export component EditorWindow inherits Window {
     in property <string> tally;
     in property <bool> failed;
     in property <[PageBox]> marks;
+    in property <[PageRun]> runs;
+    in property <bool> coloured;
+    in property <PageBox> caret;
+    in property <[PageRun]> line-numbers;
+    in property <length> gutter;
+    // Some letters are not in the encoding of the file; these have all of them.
+    in property <string> unfit;
+    in property <[string]> others;
     in property <length> text-size: Theme.font-size;
     private property <int> asked;
     out property <int> anchor: edit.anchor;
@@ -935,6 +1030,9 @@ export component EditorWindow inherits Window {
     callback answer(int);
     // 0: compare, 1: save as a copy, 2: read again, 3: overwrite, 4: nothing
     callback resolve(int);
+    // Save in this one of `others`; -1: not now.
+    callback fit(int);
+    callback toggle-numbers();
 
     public function select-range(a: int, b: int) { edit.set-selection-offsets(a, b); }
     public function focus-text() { edit.focus(); }
@@ -985,6 +1083,7 @@ export component EditorWindow inherits Window {
             if (e.text == Key.F3) { root.find(e.modifiers.shift); return accept; }
             if (e.text == Key.Escape && root.finding) { root.finding = false; return accept; }
             if (e.text == Key.Escape && root.versions != "") { root.resolve(4); return accept; }
+            if (e.text == Key.Escape && root.unfit != "") { root.fit(-1); return accept; }
             if (e.text == Key.Escape && root.asking) { root.answer(2); return accept; }
             if (e.text == Key.Escape || e.text == Key.F10) { root.leave(); return accept; }
             return reject;
@@ -997,6 +1096,13 @@ export component EditorWindow inherits Window {
                 ToolButton { icon: Icons.save; text: @tr("Save"); tip: "Ctrl+S"; clicked => { root.save(); } }
                 ToolButton { icon: Icons.search; tip: @tr("Search") + " (Ctrl+F)"; clicked => { root.open-search(false); } }
                 ToolButton { icon: Icons.replace; icon-size: 18px; tip: @tr("Replace") + " (Ctrl+H)"; clicked => { root.open-search(true); } }
+                ToolButton {
+                    icon: Icons.hash;
+                    checked: root.gutter > 0px;
+                    tint: self.checked ? Theme.accent-text : Theme.text;
+                    tip: @tr("Numbers of the lines");
+                    clicked => { root.toggle-numbers(); edit.focus(); }
+                }
                 Rectangle { horizontal-stretch: 1; }
                 ComboBox {
                     width: 160px;
@@ -1038,6 +1144,28 @@ export component EditorWindow inherits Window {
                     }
                 }
             }
+            if root.unfit != "": HorizontalLayout {
+                padding: 8px;
+                padding-left: 14px;
+                spacing: 8px;
+                VerticalLayout { Icon { source: Icons.warning; tint: Theme.warning; } Rectangle { } }
+                VerticalLayout {
+                    spacing: 8px;
+                    horizontal-stretch: 1;
+                    Text { text: root.unfit; color: Theme.text; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        for name[i] in root.others: Button {
+                            text: @tr("Save as {}", name);
+                            primary: i == 0;
+                            clicked => { root.fit(i); }
+                            init => { if (i == 0) { self.focus(); } }
+                        }
+                        Button { text: @tr("Cancel"); clicked => { root.fit(-1); } }
+                    }
+                }
+            }
             if root.message != "": HorizontalLayout {
                 padding: 8px;
                 padding-left: 14px;
@@ -1051,6 +1179,11 @@ export component EditorWindow inherits Window {
                 Rectangle {
                     edit := CodeEdit {
                         marks: root.marks;
+                        runs: root.runs;
+                        coloured: root.coloured;
+                        caret: root.caret;
+                        numbers: root.line-numbers;
+                        gutter: root.gutter;
                         text-size: root.text-size;
                         zoom(delta) => { root.zoom(delta); }
                         edited => { root.edited(); }

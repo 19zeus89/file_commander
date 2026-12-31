@@ -24,6 +24,7 @@ export struct SettingsForm {
     language: int,
     size-format: int,
     show-hidden: bool,
+    space-view: bool,
     natural-sort: bool,
     case-sensitive: bool,
     trash: bool,
@@ -290,6 +291,11 @@ export component SettingsWindow inherits Window {
                             SettingRow {
                                 title: @tr("Open with a single click");
                                 Switch { checked <=> root.form.single-click; toggled => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("The space bar opens the quick view");
+                                description: @tr("Otherwise it marks a file and counts the size of a folder; Ins marks files in any case");
+                                Switch { checked <=> root.form.space-view; toggled => { root.changed(); } }
                             }
                         }
                         if root.page == 4: VerticalLayout {

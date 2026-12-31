@@ -21,6 +21,7 @@ mod keys;
 mod marks;
 mod office;
 mod page;
+mod packed;
 mod pages;
 mod palette;
 mod place;

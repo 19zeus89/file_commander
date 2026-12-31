@@ -6,7 +6,7 @@ use crate::draw::{clip, key_bar, squeeze, width, Canvas};
 use crate::keys;
 use crate::theme::*;
 use crate::viewer::Viewer;
-use commander_core::view::{changed, TextDoc};
+use commander_core::view::{changed, unfit, TextDoc, Unfit};
 use commander_core::{clip as clipboard, compare, fs, ops, tr};
 use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
@@ -204,6 +204,10 @@ impl Editor {
             self.ask_about_versions(app, &c.to_string(), c.gone, closing);
             return false;
         }
+        if let Some(u) = res.as_ref().err().and_then(unfit) {
+            self.ask_about_encoding(app, u, closing);
+            return false;
+        }
         self.saved(res)
     }
 
@@ -214,6 +218,22 @@ impl Editor {
         };
         self.dirty &= res.is_err();
         res.is_ok()
+    }
+
+    /// Offers the encodings that have all the letters.
+    fn ask_about_encoding(&mut self, app: &mut App, u: &Unfit, closing: bool) {
+        let others = u.others.clone();
+        let names = others.iter().map(|o| o.to_string()).collect();
+        let d = Dialog::new(tr("Encoding"))
+            .message(format!("{u}. {}", tr("Nothing has been saved. Another encoding has them:")))
+            .list(names, 0)
+            .buttons(&["Save", "Cancel"]);
+        Self::ask(app, d, move |e, r| {
+            let Some(name) = others.get(r.index(0)).filter(|_| r.button == 0) else { return true };
+            e.doc.recode(name);
+            let res = e.doc.save(&e.path);
+            !(e.saved(res) && closing)
+        });
     }
 
     fn ask_about_versions(&mut self, app: &mut App, what: &str, gone: bool, closing: bool) {

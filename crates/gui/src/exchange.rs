@@ -205,14 +205,15 @@ impl App {
         if of_files && (!on_file || targets.is_empty()) {
             return Some("no file is chosen");
         }
-        if let Location::Archive { file, .. } = &location {
+        if let Location::Archive { file, inner } = &location {
             match name {
-                "Edit" | "Rename" | "RenameOnly" | "CutToClipboard" | "CopyToClipboard" | "PackFiles"
-                | "ExtractFiles" | "CheckSumCalc" | "CompareContents" | "SetFileProperties" | "MakeDir" | "EditNew"
-                | "MultiRename" => {
+                "CutToClipboard" | "CopyToClipboard" | "PackFiles" | "CheckSumCalc" | "CompareContents"
+                | "SetFileProperties" | "MultiRename" => {
                     return Some("not inside an archive");
                 }
-                "Delete" | "PasteFromClipboard" if !archive::is_editable(file) => {
+                "Edit" | "Rename" | "RenameOnly" | "MakeDir" | "EditNew" | "Delete" | "PasteFromClipboard"
+                    if !archive::is_changeable(file, inner) =>
+                {
                     return Some("the archive cannot be changed");
                 }
                 _ => {}
@@ -226,7 +227,7 @@ impl App {
             "Edit" if self.with_tab(self.active.get(), |t| t.current().is_some_and(|e| e.is_dir())) => {
                 Some("this is a folder")
             }
-            "ExtractFiles" if !targets.iter().any(|e| archive::is_archive(&e.path)) => {
+            "ExtractFiles" if !location.is_archive() && !targets.iter().any(|e| archive::is_archive(&e.path)) => {
                 Some("this is not an archive")
             }
             _ => None,

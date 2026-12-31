@@ -5,7 +5,7 @@ use crate::draw::{Canvas, Layout};
 use crate::editor::Editor;
 use crate::find::Find;
 use crate::menu::{self, Menu, MENUS};
-use crate::viewer::Viewer;
+use crate::viewer::{Series, Viewer};
 use crate::{keys, Screen};
 use commander_core::config::{Config, SavedPanel, SavedTab, ViewMode};
 use commander_core::drives::Drive;
@@ -71,6 +71,8 @@ pub struct App {
     shell: Option<Shell>,
     redraw: bool,
     quit: bool,
+    /// Files of archives that are edited.
+    pub working: Vec<crate::packed::Working>,
     /// Only the viewer or the editor was asked for.
     single: bool,
 }
@@ -138,6 +140,7 @@ impl App {
             shell: None,
             redraw: true,
             quit: false,
+            working: Vec::new(),
             single: false,
         };
         ssh::set_servers(&app.cfg.servers);
@@ -691,7 +694,8 @@ impl App {
     fn load_failed(&mut self, side: usize, target: Location, e: io::Error) {
         if archive::needs_password(&e) {
             let Location::Archive { file, .. } = &target else { return };
-            let file = file.clone();
+            // It may be an archive inside of the one that is shown.
+            let file = archive::locked(&e).unwrap_or(file).to_path_buf();
             return Dialog::new(tr("Password required"))
                 .message(archive::password_request(&file))
                 .password(&tr("Password"))
@@ -833,7 +837,8 @@ impl App {
         }
         match self.tab(side).location.clone() {
             Location::Archive { file, .. } => {
-                if e.is_dir() {
+                // An archive in an archive is opened in the same way.
+                if e.is_dir() || archive::is_archive(&e.path) {
                     let inner = e.path.to_string_lossy().replace('\\', "/");
                     return self.go(side, Location::Archive { file, inner }, None);
                 }
@@ -1017,13 +1022,16 @@ impl App {
             Err(e) => return self.error(commander_core::ops::describe(&e)),
         };
         let pick = inner.to_string_lossy().replace('\\', "/");
-        let result = dest.join(pick.rsplit('/').next().unwrap_or_default());
+        let name = pick.rsplit('/').next().unwrap_or_default();
+        // Some names are not possible on the disk.
+        let result = dest.join(archive::safe_path(name).unwrap_or_else(|| name.into()));
         let job = Job::Extract {
             file,
             base,
             picks: vec![pick],
             dest,
             exists: Exists::Overwrite,
+            moving: false,
         };
         let after: After = Box::new(move |app, p| {
             if !p.cancelled && result.exists() {
@@ -1034,6 +1042,7 @@ impl App {
     }
 
     pub fn poll_ops(&mut self) {
+        self.put_back_saved();
         let mut i = 0;
         while i < self.ops.len() {
             let p = self.ops[i].op.snapshot();
@@ -1124,6 +1133,22 @@ impl App {
         match FileView::open(path) {
             Ok(f) => self.pages.push(Page::View(Viewer::new(f))),
             Err(e) => self.io_error(path, &e),
+        }
+    }
+
+    /// The next ones are those of the panel, or the marked ones if this is one of them.
+    pub fn view_in_order(&mut self, e: &Entry) {
+        if fs::is_remote(&e.path) {
+            return self.view(&e.path);
+        }
+        let t = self.panels[self.active].tab();
+        let marked = e.selected && t.targets().len() > 1;
+        let shown = t.rows.iter().map(|&i| &t.entries[i]).filter(|f| !f.is_dir() && (f.selected || !marked));
+        let files: Vec<PathBuf> = shown.map(|f| f.path.clone()).collect();
+        let at = files.iter().position(|f| *f == e.path).unwrap_or(0);
+        match FileView::open(&e.path) {
+            Ok(f) => self.pages.push(Page::View(Viewer::new(f).one_of(Series::new(files, at)))),
+            Err(err) => self.io_error(&e.path, &err),
         }
     }
 

@@ -1,6 +1,7 @@
 //! Shared engine of the file manager: everything that does not depend on
 //! whether the program runs in a window or in a terminal.
 
+pub mod about;
 pub mod archive;
 mod busy;
 pub mod checksum;
@@ -17,10 +18,12 @@ pub mod fsutil;
 pub mod hex;
 pub mod highlight;
 pub mod i18n;
+pub mod image;
 pub mod journal;
 pub mod json;
 pub mod keyboard;
 pub mod launch;
+mod libarchive;
 pub mod lines;
 pub mod links;
 pub mod listing;
@@ -28,11 +31,13 @@ pub mod markdown;
 pub mod mask;
 pub mod network;
 pub mod ops;
+pub mod packing;
 pub mod panel;
 pub mod phone;
 pub mod profile;
 pub mod programs;
 pub mod question;
+mod rar;
 pub mod rename;
 pub mod replace;
 pub mod search;
@@ -40,6 +45,7 @@ pub mod selection;
 pub mod sort;
 pub mod sync;
 pub mod threads;
+mod udf;
 pub mod vfs;
 pub mod view;
 pub mod watch;

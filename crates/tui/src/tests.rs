@@ -256,6 +256,101 @@ fn walking_and_archives() {
     r.wait("viewer", |r| r.app.pages.len() == 1 && r.screen().contains("deep"));
 }
 
+/// F7, Shift+F6, F4 and F6 work in a zip archive as in a folder.
+#[test]
+fn changes_in_an_archive() {
+    use commander_core::archive;
+    let mut r = Run::new();
+    r.cursor_on("a.txt");
+    r.keys("Ins Ins Alt+F5");
+    r.wait_for("In the archive: a.txt, b.txt");
+    r.keys("Enter");
+    let zip = r.right().join("left.zip");
+    r.wait_file(&zip);
+    let inside = |path: &Path| -> Vec<String> {
+        archive::index(path).map(|i| i.items.iter().map(|i| i.path.clone()).collect()).unwrap_or_default()
+    };
+    r.keys("Tab");
+    r.wait("left.zip", |r| r.app.panels[1].tab_mut().focus("left.zip"));
+    r.keys("Enter");
+    r.wait("inside", |r| r.app.tab(1).location.is_archive() && r.app.panels[1].tab_mut().focus("a.txt"));
+
+    r.keys("Shift+F6");
+    r.text("z.txt");
+    r.keys("Enter");
+    r.wait("the new name", |r| r.app.current().is_some_and(|e| e.name == "z.txt"));
+    r.keys("F7");
+    r.text("new/deep");
+    r.keys("Enter");
+    r.wait("the new folder", |r| r.app.current().is_some_and(|e| e.name == "new"));
+    let mut names = inside(&zip);
+    names.sort();
+    assert_eq!(names, ["b.txt", "new/deep", "z.txt"]);
+
+    r.cursor_on("z.txt");
+    r.keys("F4");
+    r.wait("the editor", |r| r.app.pages.len() == 1);
+    r.text("new ");
+    r.keys("F2 Esc");
+    let done = |path: &Path| archive::sum(path, "z.txt").ok().flatten().map(|s| s.0);
+    r.wait("the changed file", |r| r.app.ops.is_empty() && done(&zip) == Some(9));
+
+    // Out of the archive, and there it is gone.
+    r.wait("the list", |r| r.app.panels[1].tab_mut().focus("z.txt"));
+    r.keys("F6");
+    r.wait_for("safely on the disk");
+    r.keys("Enter");
+    let out = r.left().join("z.txt");
+    r.wait_file(&out);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "new alpha");
+    assert!(!inside(&zip).contains(&"z.txt".into()));
+}
+
+/// An archive in an archive is opened like a folder, and nothing can be changed there.
+#[test]
+fn an_archive_in_an_archive() {
+    let mut r = Run::new();
+    r.cursor_on("sub");
+    r.keys("Alt+F5 Enter");
+    let zip = r.right().join("sub.zip");
+    r.wait_file(&zip);
+    r.keys("Tab");
+    r.wait("sub.zip", |r| r.app.panels[1].tab_mut().focus("sub.zip"));
+    r.keys("Alt+F5");
+    r.wait_for("Pack files");
+    let outer = r.left().join("outer.zip");
+    r.text(&outer.display().to_string());
+    r.keys("Enter");
+    r.wait_file(&outer);
+    r.keys("Tab");
+    r.wait("outer.zip", |r| r.app.panels[0].tab_mut().focus("outer.zip"));
+    r.keys("Enter");
+    r.wait("inside", |r| r.app.tab(0).location.is_archive() && r.app.panels[0].tab_mut().focus("sub.zip"));
+    r.keys("Enter");
+    r.wait("the inner one", |r| r.app.panels[0].tab_mut().focus("sub"));
+    r.keys("F7");
+    r.wait_for("Only zip archives can be changed");
+    r.keys("Esc Enter");
+    r.wait("deep.txt", |r| r.app.panels[0].tab_mut().focus("deep.txt"));
+    r.keys("F3");
+    r.wait("viewer", |r| r.app.pages.len() == 1 && r.screen().contains("deep"));
+}
+
+/// Two archives at once.
+#[test]
+fn an_archive_for_each_item() {
+    let mut r = Run::new();
+    r.cursor_on("a.txt");
+    r.keys("Ins Ins Alt+F5");
+    r.wait_for("Each item to its own archive");
+    r.keys("Tab Tab Tab Tab Tab Tab Space");
+    r.wait_for("Will be created: a.zip, b.zip");
+    r.keys("Enter");
+    let b = r.right().join("b.zip");
+    r.wait_file(&b);
+    assert!(r.right().join("a.zip").exists() && !r.right().join("left.zip").exists());
+}
+
 #[test]
 fn name_of_an_archive_follows_its_format() {
     let mut r = Run::new();
@@ -323,6 +418,67 @@ fn a_wrong_password_is_told() {
     let file = r.left().join("sub/deep.txt");
     r.wait_file(&file);
     assert_eq!(std::fs::read_to_string(file).unwrap(), "deep");
+}
+
+#[test]
+fn files_one_after_another() {
+    let mut r = Run::new();
+    r.cursor_on("b.txt");
+    let place = |r: &mut Run| {
+        let bar = r.screen().lines().next().unwrap().trim().to_string();
+        bar.split(']').next().unwrap().trim_start_matches('[').to_string()
+    };
+    r.keys("F3");
+    r.wait_for("line two");
+    let first = place(&mut r);
+    let (at, count) = first.split_once('/').unwrap();
+    let (at, count): (usize, usize) = (at.parse().unwrap(), count.parse().unwrap());
+    assert!(count > 1);
+    // To the last one, and not any further.
+    for _ in at..count {
+        r.keys("Ctrl+f");
+    }
+    assert_eq!(place(&mut r), format!("{count}/{count}"));
+    r.keys("Ctrl+f");
+    r.wait_for("This is the last file");
+    for _ in at..count {
+        r.keys("Ctrl+b");
+    }
+    r.wait_for("line two");
+    // One that is not there any more is only told about.
+    std::fs::remove_file(r.left().join("b.txt")).unwrap();
+    let away = if at > 1 { ("Ctrl+b", "Ctrl+f") } else { ("Ctrl+f", "Ctrl+b") };
+    r.keys(away.0);
+    r.keys(away.1);
+    assert_eq!(place(&mut r), first);
+    assert!(r.screen().lines().next().unwrap().contains("b.txt: "));
+    r.keys("Esc");
+    assert!(r.app.pages.is_empty());
+}
+
+#[test]
+fn letters_that_the_encoding_does_not_have() {
+    let mut r = Run::new();
+    let file = r.left().join("b.txt");
+    // "Привет, как дела?" in the encoding 1251.
+    let old = b"\xcf\xf0\xe8\xe2\xe5\xf2, \xea\xe0\xea \xe4\xe5\xeb\xe0?\r\n";
+    std::fs::write(&file, old).unwrap();
+    r.cursor_on("b.txt");
+    r.keys("F4");
+    r.wait_for("windows-1251");
+    r.keys("F2");
+    r.wait_for("Saved");
+    assert_eq!(std::fs::read(&file).unwrap(), old);
+    r.text("→");
+    r.keys("F2");
+    r.wait_for("These characters do not exist");
+    r.keys("Esc");
+    assert_eq!(std::fs::read(&file).unwrap(), old);
+    r.keys("F2 Enter");
+    r.wait_for("Saved");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "→Привет, как дела?\r\n");
+    r.keys("F10");
+    assert!(r.app.pages.is_empty());
 }
 
 #[test]

@@ -1,10 +1,10 @@
 //! Windows of the viewer and the editor.
 
-use crate::app::{background, later, App, Child};
+use crate::app::{background, later, post, App, Child};
 use crate::article::Article;
 use crate::commands::key_name;
 use crate::grid::{is_plain, Grid, Source};
-use crate::office::{document, has_tabs, office, Office};
+use crate::office::{document, has_tabs, office, Guessed, Office};
 use crate::page::{self, kind, Content, Face, Fonts, Marks, Pos, Scene, Sheets};
 use crate::pages::{self, Fit, Pages};
 use crate::solid::{Grip, Solid};
@@ -12,12 +12,12 @@ use crate::table::Table;
 use crate::tabs::Tabs;
 use commander_core::config::Settings;
 use commander_core::hex::Memory;
-use commander_core::highlight::Highlight;
+use commander_core::highlight::{Colours, Highlight};
 use commander_core::json::{self, is_json, Json};
 use commander_core::lines::{places, search, Hit, Lines, Needle, Place, Rules};
 use commander_core::markdown::{is_markdown, Doc, Target};
 use commander_core::replace::Change;
-use commander_core::view::{changed, FileView, TextDoc, ENCODINGS};
+use commander_core::view::{changed, unfit, FileView, TextDoc, ENCODINGS};
 use commander_core::{clip, format, fs, fsutil, ops, programs, tr};
 use commander_pdf::{is_pdf, Document, Trouble};
 use commander_ui::{EditorWindow, FindRules, MainWindow, PageBox, PagePicture, PageRun, View, ViewerWindow};
@@ -75,7 +75,94 @@ pub fn forget(app: &Rc<App>, child: &Rc<impl Child + 'static>) {
     });
 }
 
+/// Files that are looked at one after another.
+pub struct Series {
+    items: Vec<Item>,
+    at: Cell<usize>,
+    /// How far the ones that have been left were scrolled.
+    places: RefCell<HashMap<usize, f32>>,
+    /// Only the last file that has been asked for is shown.
+    asked: Cell<usize>,
+    viewer: RefCell<Weak<Viewer>>,
+}
+
+pub enum Item {
+    File(PathBuf),
+    /// The archive and the path in it.
+    Packed(PathBuf, String),
+}
+
+impl Series {
+    pub fn new(items: Vec<Item>, at: usize) -> Rc<Series> {
+        let (at, viewer) = (Cell::new(at), RefCell::new(Weak::new()));
+        Rc::new(Series { items, at, places: Default::default(), asked: Cell::new(0), viewer })
+    }
+
+    /// Gives the current file. Those of other computers and of archives are
+    /// fetched first.
+    fn fetch(&self, app: &Rc<App>, then: impl FnOnce(&Rc<App>, PathBuf) + 'static) {
+        match &self.items[self.at.get()] {
+            Item::File(path) if fs::is_remote(path) => {
+                let path = path.clone();
+                let p = path.clone();
+                background(move || commander_core::Entry::from_path(&p), move |app, e| match e {
+                    Ok(e) => app.with_file(&e, then),
+                    Err(e) => app.io_error(&path, &e),
+                });
+            }
+            Item::File(path) => then(app, path.clone()),
+            Item::Packed(file, inner) => {
+                let base = inner.rsplit_once('/').map_or("", |i| i.0).to_string();
+                app.unpack_from(file.clone(), base, inner.into(), then);
+            }
+        }
+    }
+
+    fn title(&self) -> String {
+        match &self.items[self.at.get()] {
+            Item::File(path) => fs::show(path),
+            Item::Packed(file, inner) => {
+                format!("{}/{inner}", commander_core::archive::shown(file)).replace('/', std::path::MAIN_SEPARATOR_STR)
+            }
+        }
+    }
+
+    /// Opens the viewer with the current file.
+    pub fn open(self: Rc<Self>, app: &Rc<App>) {
+        self.clone().fetch(app, move |app, path| view_as(app, &path, Some(self)));
+    }
+
+    /// Shows the file before or behind the current one in the same window.
+    fn step(self: &Rc<Self>, app: &Rc<App>, forward: bool) {
+        let Some(v) = self.viewer.borrow().upgrade() else { return };
+        let at = self.at.get();
+        let to = if forward { Some(at + 1).filter(|i| *i < self.items.len()) } else { at.checked_sub(1) };
+        let Some(to) = to else {
+            return v.say(tr(if forward { "This is the last file" } else { "This is the first file" }));
+        };
+        if v.is_ready() {
+            self.places.borrow_mut().insert(at, v.place());
+        }
+        self.at.set(to);
+        self.asked.set(self.asked.get() + 1);
+        let (me, asked) = (self.clone(), self.asked.get());
+        self.fetch(app, move |app, path| {
+            // Another one may have been asked for meanwhile, or the window is closed.
+            if me.asked.get() == asked {
+                if let Some(v) = me.viewer.borrow().upgrade() {
+                    // The callback that has led here has to end first.
+                    later(app, move |app| v.turn_to(app, &path));
+                }
+            }
+        });
+    }
+}
+
 pub fn view(app: &Rc<App>, path: &Path) {
+    view_as(app, path, None);
+}
+
+fn view_as(app: &Rc<App>, path: &Path, series: Option<Rc<Series>>) {
     let external = app.cfg.borrow().settings.viewer.trim().to_string();
     if !external.is_empty() {
         if let Err(e) = fsutil::run_with_file(&external, path) {
@@ -84,7 +171,7 @@ pub fn view(app: &Rc<App>, path: &Path) {
         return;
     }
     match FileView::open(path) {
-        Ok(v) => Viewer::open(app, v),
+        Ok(v) => Viewer::open(app, v, series),
         Err(e) => app.io_error(path, &e),
     }
 }
@@ -103,6 +190,7 @@ pub fn edit(app: &Rc<App>, path: &Path) {
         });
     }
     let external = app.cfg.borrow().settings.editor.trim().to_string();
+    app.editing(path, !external.is_empty());
     if !external.is_empty() {
         let started = match external.as_str() {
             programs::SYSTEM => programs::edit(path),
@@ -275,6 +363,8 @@ const JSON: i32 = 2;
 const PAGES: i32 = 3;
 const TABLE: i32 = 4;
 const MODEL: i32 = 5;
+/// What is written in a program, a song or a film about itself.
+const ABOUT: i32 = 6;
 
 enum Preview {
     Markdown(Article),
@@ -392,18 +482,74 @@ pub struct Viewer {
     colours: Timer,
     /// Looks for pages that have been drawn.
     shots: Timer,
+    /// The other files that can be looked at.
+    series: RefCell<Option<Rc<Series>>>,
+    /// The picture as it is in the file, and how it is turned.
+    picture: RefCell<Option<Image>>,
+    turns: Cell<Turn>,
+    /// What is known about a photo.
+    photo: RefCell<String>,
+    guessed: RefCell<Guessed>,
+}
+
+/// Clockwise quarters, and whether it is like in a mirror before that.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Turn {
+    quarters: u8,
+    mirror: bool,
+}
+
+impl Turn {
+    /// From the number in a photo.
+    fn of(orientation: u8) -> Turn {
+        let (quarters, mirror) = match orientation {
+            2 => (0, true),
+            3 => (2, false),
+            4 => (2, true),
+            5 => (3, true),
+            6 => (1, false),
+            7 => (1, true),
+            8 => (3, false),
+            _ => (0, false),
+        };
+        Turn { quarters, mirror }
+    }
+}
+
+/// Turns pixels; gives them with the new width.
+fn turned_pixels<T: Copy>(pixels: &[T], width: usize, turn: Turn) -> (Vec<T>, usize) {
+    let height = pixels.len() / width.max(1);
+    let (w, h) = if turn.quarters % 2 == 1 { (height, width) } else { (width, height) };
+    let mut out = Vec::with_capacity(pixels.len());
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = match turn.quarters {
+                0 => (x, y),
+                1 => (y, height - 1 - x),
+                2 => (width - 1 - x, height - 1 - y),
+                _ => (width - 1 - y, x),
+            };
+            out.push(pixels[sy * width + if turn.mirror { width - 1 - sx } else { sx }]);
+        }
+    }
+    (out, w)
+}
+
+fn turned_image(image: &Image, turn: Turn) -> Image {
+    if turn == Turn::default() {
+        return image.clone();
+    }
+    let Some(old) = image.to_rgba8() else { return image.clone() };
+    let (pixels, width) = turned_pixels(old.as_slice(), old.width() as usize, turn);
+    let height = pixels.len() / width.max(1);
+    let mut new = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width as u32, height as u32);
+    new.make_mut_slice().copy_from_slice(&pixels);
+    Image::from_rgba8(new)
 }
 
 impl Child for Viewer {
     fn close(&self) {
-        self.searching.borrow().store(true, Ordering::Relaxed);
-        self.counted.borrow().stop.store(true, Ordering::Relaxed);
-        self.counting.stop();
-        self.typing.stop();
-        self.timer.stop();
-        self.drag.stop();
-        self.colours.stop();
-        self.shots.stop();
+        self.halt();
         if let Host::Window(w) = &self.host {
             let _ = w.hide();
         }
@@ -425,13 +571,26 @@ impl Child for Viewer {
 }
 
 impl Viewer {
-    fn open(app: &Rc<App>, file: FileView) {
+    /// Ends everything that is still being done for the file.
+    fn halt(&self) {
+        self.searching.borrow().store(true, Ordering::Relaxed);
+        self.counted.borrow().stop.store(true, Ordering::Relaxed);
+        self.counting.stop();
+        self.typing.stop();
+        self.timer.stop();
+        self.drag.stop();
+        self.colours.stop();
+        self.shots.stop();
+    }
+
+    fn open(app: &Rc<App>, file: FileView, series: Option<Rc<Series>>) {
         let win = match ViewerWindow::new() {
             Ok(w) => w,
             Err(e) => return app.error(e.to_string()),
         };
-        let title = format!("{} — {}", fs::show(&app.origin(&file.path)), tr("View"));
+        let title = format!("{} — {}", crate::packed::shown(&app.origin(&file.path)), tr("View"));
         let v = Viewer::new(app, file, Host::Window(win.clone_strong()), &title);
+        v.join(series);
         crate::dress!(app, win);
         crate::place::place(win.window(), Some(app.win.window()), (920, 680));
         let _ = win.show();
@@ -440,9 +599,62 @@ impl Viewer {
         keep(app, v);
     }
 
+    /// The file is one of several.
+    fn join(self: &Rc<Self>, series: Option<Rc<Series>>) {
+        let ui = self.ui();
+        let many = series.as_ref().filter(|s| s.items.len() > 1);
+        let (at, count) = many.map_or((0, 0), |s| (s.at.get(), s.items.len()));
+        let place = if count > 0 { format!("{} / {}", at + 1, count) } else { String::new() };
+        ui.set_place(place.into());
+        ui.set_has_previous(at > 0);
+        ui.set_has_next(at + 1 < count);
+        if let Some(s) = &series {
+            *s.viewer.borrow_mut() = Rc::downgrade(self);
+        }
+        *self.series.borrow_mut() = series;
+    }
+
+    /// Another file comes into the same window.
+    fn turn_to(self: &Rc<Self>, app: &Rc<App>, path: &Path) {
+        let Host::Window(win) = &self.host else { return };
+        let Some(series) = self.series.borrow().clone() else { return };
+        let title = format!("{} — {}", series.title(), tr("View"));
+        let file = match FileView::open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                // The way to the other files stays open.
+                self.halt();
+                self.ui().set_title(title.into());
+                self.ui().set_empty(ops::describe_fully(path, &e).into());
+                return self.join(Some(series));
+            }
+        };
+        self.halt();
+        let v = Viewer::new(app, file, Host::Window(win.clone_strong()), &title);
+        let place = series.places.borrow().get(&series.at.get()).copied();
+        v.join(Some(series));
+        let old = Rc::as_ptr(self) as *const ();
+        for w in app.windows.borrow_mut().iter_mut().filter(|w| Rc::as_ptr(w) as *const () == old) {
+            *w = v.clone();
+        }
+        v.resize();
+        if let Some(at) = place.filter(|at| *at > 0.0) {
+            v.go_to(at);
+        }
+        if v.ui().get_finding() {
+            v.count();
+        }
+    }
+
+    /// Whether a file is shown and not only a message.
+    fn is_ready(&self) -> bool {
+        self.ui().get_empty().is_empty()
+    }
+
     /// Shows a file in the main window.
     pub fn open_pane(app: &Rc<App>, file: FileView, name: &str) -> Rc<Viewer> {
         let v = Viewer::new(app, file, Host::Pane(app.win.clone_strong()), name);
+        v.join(None);
         v.resize();
         // The search panel stays open while files are walked through.
         v.count();
@@ -465,6 +677,8 @@ impl Viewer {
             (TABLE, settings.csv)
         } else if commander_model::kind_as(&typed, &path).is_some() {
             (MODEL, true)
+        } else if file.binary && commander_core::about::is_known(&typed) {
+            (ABOUT, true)
         } else if file.binary {
             (NO_PREVIEW, false)
         } else if is_markdown(&typed) && file.size <= MARKDOWN_LIMIT {
@@ -475,7 +689,7 @@ impl Viewer {
             (NO_PREVIEW, false)
         };
         // These are opened in the background.
-        let heavy = matches!(preview, PAGES | TABLE | MODEL);
+        let heavy = matches!(preview, PAGES | TABLE | MODEL | ABOUT);
         let mode = match (&picture, file.binary && !heavy) {
             (Some(_), _) => 2,
             // Intel HEX is a text about the bytes of a memory.
@@ -497,7 +711,9 @@ impl Viewer {
         ui.set_preview(preview);
         ui.set_formatted(formatted);
         ui.set_plain_table(known == Some(Office::Text));
-        ui.set_picture(picture.unwrap_or_default());
+        let turn = if picture.is_some() { Turn::of(commander_core::about::orientation(&path)) } else { Turn::default() };
+        ui.set_picture(picture.as_ref().map(|p| turned_image(p, turn)).unwrap_or_default());
+        ui.set_warning(SharedString::new());
         ui.set_zoom(0.0);
         ui.set_over_link(false);
         ui.set_mode(mode);
@@ -554,6 +770,11 @@ impl Viewer {
             drag: Timer::default(),
             colours: Timer::default(),
             shots: Timer::default(),
+            series: Default::default(),
+            picture: RefCell::new(picture),
+            turns: Cell::new(turn),
+            photo: Default::default(),
+            guessed: Default::default(),
             host,
         });
         let ui = v.ui();
@@ -570,13 +791,80 @@ impl Viewer {
         v.connect(app);
         v.watch_index();
         v.colour();
-        if heavy {
+        if preview == ABOUT || mode == 2 {
+            v.look_up(preview == ABOUT);
+        } else if heavy {
             v.follow_pages();
         }
         if known == Some(Office::Old) && mode == 1 {
-            v.say(pages::describe(Trouble::Unsupported));
+            v.warn(pages::describe(Trouble::Unsupported));
         }
         v
+    }
+
+    /// Finds out what the file tells about itself.
+    fn look_up(self: &Rc<Self>, page: bool) {
+        let (v, path) = (Rc::downgrade(self), self.path.clone());
+        if !page {
+            return background(move || commander_core::about::photo(&path), move |_, facts| {
+                if let Some(v) = v.upgrade().filter(|_| !facts.is_empty()) {
+                    *v.photo.borrow_mut() = facts.join(" · ");
+                    v.status();
+                }
+            });
+        }
+        background(move || commander_core::about::read(&path), move |_, facts| {
+            let Some(v) = v.upgrade() else { return };
+            if facts.is_empty() {
+                v.ui().set_preview(NO_PREVIEW);
+                *v.preview.borrow_mut() = None;
+                // Somebody may have chosen something else already.
+                return v.set_mode(v.ui().get_mode().max(1));
+            }
+            let origin = v.series.borrow().as_ref().map(|s| s.title());
+            let name = origin.map_or_else(|| v.path.clone(), PathBuf::from);
+            let name = fs::show_name(name.file_name().unwrap_or_default());
+            let doc = Doc::parse(&commander_core::about::page(&name, &facts));
+            *v.preview.borrow_mut() = Some(Preview::Markdown(Article::new(doc, |_| None)));
+            if v.is_formatted() {
+                v.resize();
+            }
+        });
+    }
+
+    /// Says something that stays on the screen, with a way to another program.
+    fn warn(&self, text: String) {
+        self.ui().set_warning(text.into());
+    }
+
+    fn turn_picture(&self, right: bool) {
+        let mut turn = self.turns.get();
+        turn.quarters = (turn.quarters + if right { 1 } else { 3 }) % 4;
+        self.turns.set(turn);
+        if let Some(p) = self.picture.borrow().as_ref() {
+            self.ui().set_picture(turned_image(p, turn));
+        }
+        self.status();
+    }
+
+    /// From the size that it has on the screen now.
+    fn zoom_picture(&self, times: f32) {
+        let now = self.ui().get_shown_zoom().max(0.01);
+        self.ui().set_zoom((now * times).clamp(0.02, 32.0));
+    }
+
+    /// Tells about slides that may look different than they should.
+    fn warn_about_guesses(&self) {
+        let list = match self.guessed.borrow().get() {
+            Some(l) if !l.is_empty() && self.ui().get_warning().is_empty() => l.clone(),
+            _ => return,
+        };
+        let mut numbers: Vec<String> = list.iter().take(12).map(|n| n.to_string()).collect();
+        if list.len() > numbers.len() {
+            numbers.push("…".into());
+        }
+        let text = tr("The file does not tell where some things on these slides belong, so they may look different:");
+        self.warn(format!("{text} {}", numbers.join(", ")));
     }
 
     fn ui(&self) -> View<'_> {
@@ -638,7 +926,12 @@ impl Viewer {
             }
             match trouble {
                 Some(t) => v.give_up(t),
-                None if new && v.is_formatted() => v.paint(),
+                None if new => {
+                    v.warn_about_guesses();
+                    if v.is_formatted() {
+                        v.paint();
+                    }
+                }
                 None => {}
             }
         });
@@ -650,7 +943,7 @@ impl Viewer {
         *self.preview.borrow_mut() = None;
         let mode = if self.file.borrow().binary { 1 } else { 0 };
         self.set_mode(if self.ui().get_mode() == 0 { mode } else { self.ui().get_mode() });
-        self.say(trouble);
+        self.warn(trouble);
     }
 
     /// Does something with the pages if they are on the screen.
@@ -739,7 +1032,17 @@ impl Viewer {
 
     fn make_preview(&self) -> Option<Preview> {
         match (self.ui().get_preview(), office(&self.typed)) {
-            (PAGES, Some(Office::Pages(kind))) => return Some(Preview::Pages(Pages::new(document(&self.path, kind)))),
+            (PAGES, Some(Office::Pages(kind))) => {
+                let (document, guessed) = document(&self.path, kind);
+                *self.guessed.borrow_mut() = guessed;
+                return Some(Preview::Pages(Pages::new(document)));
+            }
+            // It is replaced as soon as something is known.
+            (ABOUT, _) => {
+                let name = fs::show_name(self.path.file_name().unwrap_or_default());
+                let doc = Doc::parse(&commander_core::about::page(&name, &[]));
+                return Some(Preview::Markdown(Article::new(doc, |_| None)));
+            }
             (PAGES, _) => return Some(Preview::Pages(Pages::new(Document::open(&self.path)))),
             (TABLE, Some(Office::Text)) => {
                 let encoding = self.file.borrow().encoding();
@@ -991,6 +1294,9 @@ impl Viewer {
         if self.ui().get_mode() == 2 {
             let s = self.ui().get_picture().size();
             parts.push(format!("{} × {}", s.width, s.height));
+            parts.push(format!("{:.0} %", self.ui().get_shown_zoom() * 100.0));
+            parts.push(self.photo.borrow().clone());
+            parts.retain(|p| !p.is_empty());
         } else if let Some((open, page, count, zoom)) =
             self.pages(|p| (p.is_open(), p.page() + 1, p.count(), p.zoom()))
         {
@@ -1020,6 +1326,8 @@ impl Viewer {
             }
             match &f.memory {
                 Some(m) if self.ui().get_mode() == 1 => parts.extend(about(m)),
+                // The page about a program or a film has no lines of the file.
+                _ if self.ui().get_mode() == 0 && self.ui().get_preview() == ABOUT && self.ui().get_formatted() => {}
                 _ => {
                     parts.push(lines);
                     parts.push(f.encoding().to_string());
@@ -1170,6 +1478,14 @@ impl Viewer {
     }
 
     fn rescale(&self, app: &App, kind: i32) {
+        if self.ui().get_mode() == 2 {
+            match kind {
+                1 => self.zoom_picture(1.25),
+                -1 => self.zoom_picture(0.8),
+                _ => self.ui().set_zoom(if kind == 2 { 1.0 } else { 0.0 }),
+            }
+            return;
+        }
         if self.is_text() {
             return self.resize_text(app, kind);
         }
@@ -1189,6 +1505,9 @@ impl Viewer {
 
     /// Zooms with the wheel; the place under the pointer stays there.
     fn zoom_at(&self, app: &App, delta: f32, x: f32, y: f32) {
+        if self.ui().get_mode() == 2 {
+            return self.zoom_picture(1.2f32.powf(delta / 60.0));
+        }
         if self.is_text() {
             if let Some(by) = turned(&self.turned, delta) {
                 self.resize_text(app, by);
@@ -1216,7 +1535,21 @@ impl Viewer {
     }
 
     fn key(&self, app: &Rc<App>, name: &str) -> bool {
-        let zoom = self.ui().get_zoom();
+        let series = self.series.borrow().clone().filter(|s| s.items.len() > 1);
+        if let Some(s) = &series {
+            let image = self.ui().get_mode() == 2 || !self.is_ready();
+            match name {
+                "N" | "Ctrl+Right" => return { s.step(app, true); true },
+                "P" | "Ctrl+Left" => return { s.step(app, false); true },
+                // There is nothing to be scrolled through.
+                "PgDn" | "Space" if image => return { s.step(app, true); true },
+                "PgUp" | "Backspace" if image => return { s.step(app, false); true },
+                _ => {}
+            }
+        }
+        if !self.is_ready() {
+            return false;
+        }
         let is_image = self.ui().get_mode() == 2;
         let is_paged = self.pages(|_| ()).is_some();
         let is_solid = self.solid(|_| ()).is_some();
@@ -1239,17 +1572,12 @@ impl Viewer {
             "6" => self.set_mode(2),
             "M" => self.toggle_formatted(app),
             "W" => self.toggle_wrap(),
-            "+" | "=" if is_image => {
-                self.ui().set_zoom(if zoom == 0.0 { 1.25 } else { (zoom * 1.25).min(16.0) });
-            }
-            "-" if is_image => {
-                self.ui().set_zoom(if zoom == 0.0 { 0.8 } else { (zoom * 0.8).max(0.05) });
-            }
-            "0" if is_image => self.ui().set_zoom(0.0),
+            "R" if is_image => self.turn_picture(true),
+            "L" if is_image => self.turn_picture(false),
             "+" | "=" => self.rescale(app, 1),
             "-" => self.rescale(app, -1),
             "0" => self.rescale(app, 0),
-            "9" if is_paged => self.rescale(app, 2),
+            "9" if is_paged || is_image => self.rescale(app, 2),
             "G" if is_hex => self.set_order(app, if group == 8 { 1 } else { group * 2 }, big),
             "B" if is_hex && group > 1 => self.set_order(app, group, !big),
             "Ctrl+PgDn" | "Ctrl+PgUp" => {
@@ -1502,6 +1830,23 @@ impl Viewer {
         on!(on_copy, |v, app| v.copy());
         on!(on_select_all, |v, app| v.select_all());
         on!(on_edit, |v, app| edit(&app, &v.path));
+        on!(on_step, |v, app, forward| {
+            let series = v.series.borrow().clone();
+            if let Some(s) = series {
+                s.step(&app, forward);
+            }
+        });
+        on!(on_turn_picture, |v, app, right| v.turn_picture(right));
+        on!(on_zoomed, |v, app| {
+            if v.ui().get_mode() == 2 {
+                v.status();
+            }
+        });
+        on!(on_open_outside, |v, app| {
+            if let Err(e) = fsutil::open_default(&v.path) {
+                v.say(ops::describe(&e));
+            }
+        });
         on!(on_resized, |v, app, _w, _h| v.resize());
         on!(on_wheel, |v, app, x, y| v.scroll(x, y));
         on!(on_rescale, |v, app, kind| v.rescale(&app, kind));
@@ -1749,10 +2094,71 @@ struct Editor {
     turned: Cell<f32>,
     /// What follows when the user has decided about another version of the file.
     after: RefCell<Option<Then>>,
+    sight: RefCell<Sight>,
+    runs: Rc<VecModel<PageRun>>,
+    numbers: Rc<VecModel<PageRun>>,
+    /// Finds the colours, a little at a time.
+    painting: Timer,
+}
+
+/// What is needed to draw the visible part of the text.
+#[derive(Default)]
+struct Sight {
+    /// The shown text after the last change and where its lines begin.
+    text: SharedString,
+    lines: Vec<usize>,
+    colours: Option<Colours>,
+    /// The width of a usual letter and of the font that it was measured for.
+    cell: (f32, f32),
+}
+
+/// Longer texts stay without colours while they are being edited.
+const COLOUR_LIMIT: usize = 1 << 20;
+
+fn starts(text: &str) -> Vec<usize> {
+    let ends = text.bytes().enumerate().filter(|(_, b)| *b == b'\n');
+    std::iter::once(0).chain(ends.map(|(i, _)| i + 1)).collect()
+}
+
+/// The line without its end.
+fn line_at<'t>(text: &'t str, lines: &[usize], n: usize) -> &'t str {
+    let end = lines.get(n + 1).map_or(text.len(), |e| e - 1);
+    lines.get(n).and_then(|from| text.get(*from..end)).unwrap_or_default()
+}
+
+impl Sight {
+    /// Takes the text after a change. Tells the colours which lines are new.
+    fn learn(&mut self, text: SharedString) {
+        let (old, new) = (self.text.as_bytes(), text.as_bytes());
+        let lines = starts(&text);
+        if let Some(c) = &mut self.colours {
+            let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+            let room = old.len().min(new.len()) - head;
+            let tail = old.iter().rev().zip(new.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
+            // The lines with the first and with the last changed byte.
+            let line = |lines: &[usize], at: usize| lines.partition_point(|l| *l <= at) - 1;
+            let first = line(&self.lines, head);
+            let (before, after) = (line(&self.lines, old.len() - tail), line(&lines, new.len() - tail));
+            c.change(first, before + 1 - first, after + 1 - first);
+        }
+        (self.text, self.lines) = (text, lines);
+    }
+
+    /// Another text, or the same one under another name.
+    fn start(&mut self, name: &Path, text: SharedString, tabs: Tabs) {
+        self.lines = starts(&text);
+        let long = self.lines.windows(2).any(|l| l[1] - l[0] > 4000);
+        self.colours = None;
+        if text.len() <= COLOUR_LIMIT && !long {
+            self.colours = Colours::new(name, &tabs.hide(line_at(&text, &self.lines, 0)), self.lines.len());
+        }
+        self.text = text;
+    }
 }
 
 impl Child for Editor {
     fn close(&self) {
+        self.painting.stop();
         let _ = self.win.hide();
     }
 
@@ -1775,6 +2181,7 @@ impl Editor {
         win.set_encodings(encodings());
         win.set_encoding(encoding_index(doc.encoding));
         win.set_text_size(text_size(&app.cfg.borrow().settings));
+        win.set_gutter(if app.cfg.borrow().settings.line_numbers { 1.0 } else { 0.0 });
         let tabs = Tabs::new(&doc.text);
         win.set_text(tabs.show(&doc.text).into());
         if doc.lossy {
@@ -1794,28 +2201,191 @@ impl Editor {
             now: Default::default(),
             turned: Default::default(),
             after: Default::default(),
+            sight: Default::default(),
+            runs: Default::default(),
+            numbers: Default::default(),
+            painting: Timer::default(),
         });
         e.now.set((0, e.win.get_text().len()));
         e.win.set_marks(e.marks.clone().into());
+        e.win.set_runs(e.runs.clone().into());
+        e.win.set_line_numbers(e.numbers.clone().into());
+        e.sight.borrow_mut().lines = starts(&e.win.get_text());
+        e.sight.borrow_mut().text = e.win.get_text();
         e.connect(app);
         e.title();
         crate::dress!(app, e.win);
         crate::place::place(e.win.window(), Some(app.win.window()), (920, 680));
         let _ = e.win.show();
         crate::dress!(app, e.win);
-        keep(app, e);
+        e.paint();
+        keep(app, e.clone());
+        // The languages are loaded only once.
+        background(commander_core::highlight::prepare, move |_, ()| e.colour());
+    }
+
+    /// Finds the colours of the whole text again.
+    fn colour(self: &Rc<Self>) {
+        self.sight.borrow_mut().start(&self.path.borrow(), self.win.get_text(), self.tabs.get());
+        self.win.set_coloured(self.sight.borrow().colours.is_some());
+        self.look_at_colours();
+    }
+
+    /// Finds colours for a moment, then lets the window work and goes on.
+    fn look_at_colours(self: &Rc<Self>) {
+        if self.sight.borrow().colours.is_none() {
+            return self.paint();
+        }
+        let more = {
+            let sight = &mut *self.sight.borrow_mut();
+            let (text, lines, tabs) = (&sight.text, &sight.lines, self.tabs.get());
+            let start = Instant::now();
+            let line = |n: usize| tabs.hide(line_at(text, lines, n));
+            let colours = sight.colours.as_mut();
+            colours.is_some_and(|c| c.work(line, || start.elapsed() > Duration::from_millis(7)))
+        };
+        self.paint();
+        if !more {
+            return self.painting.stop();
+        }
+        if !self.painting.running() {
+            let e = Rc::downgrade(self);
+            self.painting.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+                if let Some(e) = e.upgrade() {
+                    e.look_at_colours();
+                }
+            });
+        }
+    }
+
+    /// The width of a usual letter.
+    fn cell(&self) -> f32 {
+        let size = self.win.get_text_size();
+        let mut sight = self.sight.borrow_mut();
+        if sight.cell.1 != size {
+            sight.cell = (self.measure(&"0".repeat(64)) / 64.0, size);
+        }
+        sight.cell.0
+    }
+
+    fn measure(&self, text: &str) -> f32 {
+        let size = self.win.get_text_size();
+        self.win.invoke_measure(text.into(), size * WindowFonts::SCALE) / WindowFonts::SCALE
+    }
+
+    /// Letters that every font has are as wide as all the others.
+    fn width(&self, text: &str, cell: f32) -> f32 {
+        match text.chars().all(is_plain) {
+            true => text.chars().count() as f32 * cell,
+            false => self.measure(text),
+        }
+    }
+
+    /// Draws the numbers of the visible lines, and their text if it is coloured.
+    fn paint(&self) {
+        let cell = self.cell();
+        let sight = self.sight.borrow();
+        let count = sight.lines.len();
+        let height = self.win.get_text_height() / count.max(1) as f32;
+        if height < 1.0 {
+            return;
+        }
+        let (left, top) = (self.win.get_left(), self.win.get_top());
+        let right = left + self.win.get_seen_width();
+        // A little more than is seen, so that nothing is missing while it moves.
+        let first = ((top / height).max(0.0) as usize).saturating_sub(8);
+        let last = (((top + self.win.get_seen_height()) / height) as usize + 9).min(count);
+        let cursor = self.win.get_cursor().max(0) as usize;
+        let here = sight.lines.partition_point(|l| *l <= cursor).saturating_sub(1);
+        let size = self.win.get_text_size();
+        let run = |text: &str, x: f32, n: usize, tone: i32| PageRun {
+            text: text.into(),
+            x,
+            y: n as f32 * height,
+            size,
+            weight: 400,
+            italic: false,
+            mono: true,
+            tone,
+        };
+        let mut numbers = Vec::new();
+        if self.win.get_gutter() > 0.0 {
+            let digits = count.to_string().len().max(3);
+            let gutter = (digits + 2) as f32 * cell;
+            if self.win.get_gutter() != gutter {
+                self.win.set_gutter(gutter);
+            }
+            for n in first..last {
+                let text = (n + 1).to_string();
+                let x = (digits + 1 - text.len()) as f32 * cell;
+                numbers.push(run(&text, x, n, if n == here { page::tone::SECONDARY } else { page::tone::FAINT }));
+            }
+        }
+        page::update(&self.numbers, numbers);
+        let Some(colours) = &sight.colours else { return page::update(&self.runs, Vec::new()) };
+        let tabs = self.tabs.get();
+        let sign = tabs.sign();
+        let mut runs = Vec::new();
+        for n in first..last {
+            let line = line_at(&sight.text, &sight.lines, n);
+            let mut x = 0.0;
+            let mut draw = |text: &str, tone: i32| {
+                // The signs for tabulators are only a help.
+                for (i, part) in text.split(sign.as_str()).enumerate() {
+                    if i > 0 {
+                        if x < right {
+                            runs.push(run(&sign, x, n, page::tone::FAINT));
+                        }
+                        x += self.width(&sign, cell);
+                    }
+                    if part.is_empty() || x > right {
+                        continue;
+                    }
+                    let to = x + self.width(part, cell);
+                    let blank = part.len() - part.trim_start_matches(' ').len();
+                    if to > left && blank < part.len() {
+                        runs.push(run(&part[blank..], x + blank as f32 * cell, n, tone));
+                    }
+                    x = to;
+                }
+            };
+            // The colours are those of the text with its real tabulators.
+            let own = tabs.hide(line);
+            let (mut from, mut now) = (0, page::tone::NORMAL);
+            for (at, tone) in colours.tones(n) {
+                let at = (*at).min(own.len());
+                if at > from && own.is_char_boundary(at) {
+                    draw(&tabs.show(&own[from..at]), now);
+                    from = at;
+                }
+                now = crate::grid::code_colour(*tone);
+            }
+            draw(&tabs.show(&own[from..]), now);
+        }
+        page::update(&self.runs, runs);
+        let before = &line_at(&sight.text, &sight.lines, here);
+        let before = before.get(..cursor - sight.lines[here]).unwrap_or(before);
+        self.win.set_caret(PageBox { x: self.width(before, cell), y: here as f32 * height, width: 0.0, height, kind: 0 });
+    }
+
+    fn toggle_numbers(&self, app: &App) {
+        let on = self.win.get_gutter() == 0.0;
+        app.cfg.borrow_mut().settings.line_numbers = on;
+        // The right width is found when they are drawn.
+        self.win.set_gutter(if on { 1.0 } else { 0.0 });
+        self.paint();
     }
 
     fn title(&self) {
         let mark = if self.dirty.get() { "● " } else { "" };
-        self.win.set_caption(format!("{mark}{} — {}", fs::show(&self.path.borrow()), tr("Edit")).into());
+        self.win.set_caption(format!("{mark}{} — {}", crate::packed::shown(&self.path.borrow()), tr("Edit")).into());
         let d = self.doc.borrow();
         let bom = if d.bom { " BOM" } else { "" };
         self.win.set_status(format!("{}{bom}   {}", d.encoding, d.ends()).into());
     }
 
     /// The same file in another encoding.
-    fn reread(&self, doc: std::io::Result<TextDoc>) {
+    fn reread(self: &Rc<Self>, doc: std::io::Result<TextDoc>) {
         match doc {
             // Something has been typed since then.
             Ok(_) if self.dirty.get() => {}
@@ -1830,6 +2400,7 @@ impl Editor {
                 self.title();
                 self.swaps.borrow_mut().clear();
                 self.now.set((0, self.win.get_text().len()));
+                self.colour();
                 self.limit(false);
                 self.look();
             }
@@ -1847,6 +2418,7 @@ impl Editor {
     fn write(self: &Rc<Self>, to: PathBuf, how: fn(&mut TextDoc, &Path) -> std::io::Result<()>, then: Then) {
         self.win.set_asking(false);
         self.win.set_versions(SharedString::new());
+        self.win.set_unfit(SharedString::new());
         let shown = self.win.get_text();
         let mut doc = {
             let mut d = self.doc.borrow_mut();
@@ -1877,9 +2449,17 @@ impl Editor {
 
     fn written(&self, shown: SharedString, to: PathBuf, mut doc: TextDoc, res: std::io::Result<()>, then: Then) {
         // Another one may have been chosen meanwhile.
-        doc.encoding = self.doc.borrow().encoding;
+        (doc.encoding, doc.bom) = (self.doc.borrow().encoding, self.doc.borrow().bom);
         *self.doc.borrow_mut() = doc;
         if let Err(e) = res {
+            if let Some(u) = unfit(&e) {
+                self.win.set_message(SharedString::new());
+                let others = u.others.iter().take(3).map(|o| SharedString::from(*o)).collect::<Vec<_>>();
+                self.win.set_others(ModelRc::new(VecModel::from(others)));
+                self.win.set_unfit(format!("{u}. {}", tr("Nothing has been saved. Another encoding has them:")).into());
+                *self.after.borrow_mut() = Some(then);
+                return;
+            }
             let Some(c) = changed(&e) else { return self.win.set_message(ops::describe(&e).into()) };
             let own = tr("Your version is only in the editor yet. Nothing has been saved.");
             self.win.set_message(SharedString::new());
@@ -1897,6 +2477,8 @@ impl Editor {
         if moved {
             self.win.set_status(format!("{}: {name}", tr("Saved as")).into());
         }
+        // It may be a copy of a file in an archive.
+        post(move |app| app.put_back(&to));
         if !self.dirty.get() {
             then();
         }
@@ -1928,9 +2510,25 @@ impl Editor {
         self.win.invoke_focus_text();
     }
 
+    /// Saves in one of the encodings that have all the letters.
+    fn fit(self: &Rc<Self>, i: i32) {
+        self.win.set_unfit(SharedString::new());
+        self.win.invoke_focus_text();
+        let then = self.after.take().unwrap_or_else(|| Box::new(|| {}));
+        let name = usize::try_from(i).ok().and_then(|i| self.win.get_others().row_data(i));
+        let Some(name) = name.and_then(|n| ENCODINGS.into_iter().find(|e| *e == n.as_str())) else { return };
+        self.doc.borrow_mut().recode(name);
+        self.win.set_encoding(encoding_index(name));
+        self.title();
+        let path = self.path.borrow().clone();
+        self.write(path, TextDoc::save, then);
+    }
+
     /// The text has been changed.
     fn changed(self: &Rc<Self>, app: &Weak<App>) {
         let text = self.win.get_text();
+        self.sight.borrow_mut().learn(text.clone());
+        self.look_at_colours();
         let (before, length) = self.now.get();
         let print = if self.swaps.borrow().is_empty() { 0 } else { print(&text) };
         self.now.set((print, text.len()));
@@ -2024,8 +2622,7 @@ impl Editor {
             new.places = all.take(COUNT_LIMIT).collect();
             new.shown = tabs.shown(&new.text, &new.places);
         }
-        let ends = shown.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i + 1);
-        new.lines = std::iter::once(0).chain(ends).collect();
+        new.lines = starts(&shown);
         new.needle = needle;
         *hunt = new;
         drop(hunt);
@@ -2057,6 +2654,7 @@ impl Editor {
             self.win.set_text_size(size);
             self.win.invoke_keep_place(size / before);
             self.mark();
+            self.paint();
         }
     }
 
@@ -2069,18 +2667,13 @@ impl Editor {
 
     /// The visible places and the part that is looked through.
     fn boxes(&self, hunt: &Hunt) -> Vec<PageBox> {
-        let (shown, size) = (self.win.get_text(), self.win.get_text_size());
+        let shown = self.win.get_text();
         let height = self.win.get_text_height() / hunt.lines.len().max(1) as f32;
         if height < 1.0 {
             return Vec::new();
         }
-        let measure = |text: &str| self.win.invoke_measure(text.into(), size * WindowFonts::SCALE) / WindowFonts::SCALE;
-        let cell = measure(&"0".repeat(64)) / 64.0;
-        // Letters that every font has are as wide as all the others.
-        let width = |text: &str| match text.chars().all(is_plain) {
-            true => text.chars().count() as f32 * cell,
-            false => measure(text),
-        };
+        let cell = self.cell();
+        let width = |text: &str| self.width(text, cell);
         let (left, top) = (self.win.get_left(), self.win.get_top());
         let right = left + self.win.get_seen_width();
         let first = (top / height).max(0.0) as usize;
@@ -2262,7 +2855,7 @@ impl Editor {
             let Some(name) = ENCODINGS.get(i as usize) else { return };
             if e.dirty.get() {
                 // The text stays; it will be saved in the new encoding.
-                e.doc.borrow_mut().encoding = name;
+                e.doc.borrow_mut().recode(name);
                 e.title();
                 return;
             }
@@ -2283,6 +2876,7 @@ impl Editor {
         self.win.on_moved(move || {
             if let Some(e) = e.upgrade() {
                 e.mark();
+                e.paint();
             }
         });
         let e = Rc::downgrade(self);
@@ -2357,6 +2951,22 @@ impl Editor {
             });
         });
         let (e, a) = (Rc::downgrade(self), Rc::downgrade(app));
+        self.win.on_toggle_numbers(move || {
+            if let (Some(e), Some(app)) = (e.upgrade(), a.upgrade()) {
+                e.toggle_numbers(&app);
+            }
+        });
+        let (e, a) = (Rc::downgrade(self), Rc::downgrade(app));
+        self.win.on_fit(move |i| {
+            // The button goes with its bar.
+            let e = e.clone();
+            later(&a.upgrade().unwrap(), move |_| {
+                if let Some(e) = e.upgrade() {
+                    e.fit(i);
+                }
+            });
+        });
+        let (e, a) = (Rc::downgrade(self), Rc::downgrade(app));
         self.win.on_resolve(move |i| {
             let e = e.clone();
             later(&a.upgrade().unwrap(), move |_| {
@@ -2384,6 +2994,61 @@ mod tests {
             assert_eq!(wanted("word", plain.clone(), odd), None);
         }
         assert_eq!(wanted("w+", FindRules { regex: true, ..plain }, "word"), None);
+    }
+
+    #[test]
+    fn pictures_are_turned() {
+        // 1 2 3
+        // 4 5 6
+        let old = [1, 2, 3, 4, 5, 6];
+        let turned = |n| turned_pixels(&old, 3, Turn::of(n));
+        assert_eq!(turned(1), (vec![1, 2, 3, 4, 5, 6], 3));
+        assert_eq!(turned(2), (vec![3, 2, 1, 6, 5, 4], 3));
+        assert_eq!(turned(3), (vec![6, 5, 4, 3, 2, 1], 3));
+        assert_eq!(turned(4), (vec![4, 5, 6, 1, 2, 3], 3));
+        assert_eq!(turned(5), (vec![1, 4, 2, 5, 3, 6], 2));
+        assert_eq!(turned(6), (vec![4, 1, 5, 2, 6, 3], 2));
+        assert_eq!(turned(7), (vec![6, 3, 5, 2, 4, 1], 2));
+        assert_eq!(turned(8), (vec![3, 6, 2, 5, 1, 4], 2));
+    }
+
+    /// The colours in the editor stay those of the text, whatever is changed in it.
+    #[test]
+    fn colours_follow_the_changes() {
+        let tabs = Tabs::new("");
+        let all = |s: &mut Sight| {
+            let Sight { text, lines, colours, .. } = s;
+            let c = colours.as_mut().unwrap();
+            assert!(!c.work(|n| tabs.hide(line_at(text, lines, n)), || false));
+            (0..lines.len()).map(|n| c.tones(n).to_vec()).collect::<Vec<_>>()
+        };
+        let mut s = Sight::default();
+        let name = Path::new("a.rs");
+        s.start(name, "fn a() {}\nlet b = 1;\n".into(), tabs);
+        all(&mut s);
+        let texts = [
+            "fn a() {}\nlet b = 12;\n",
+            "fn a() {}\n/*let b = 12;\n",
+            "fn a() {}\n/*let b = 12;\n\nx */ let",
+            "fn a() {}\n/*let b = 12;\n\n\nx */ let",
+            "x */ let",
+            "",
+            "\n",
+            "\n\n",
+            "\n",
+            "/*\nlet\nlet\nlet\n",
+            "/*\nlet\nlet\n",
+            "\nlet\nlet\n",
+            "let\nпривет\n// при",
+            "let\nпривит\n// при",
+        ];
+        for text in texts {
+            s.learn(text.into());
+            let mut new = Sight::default();
+            new.start(name, text.into(), tabs);
+            assert_eq!(s.lines, new.lines);
+            assert_eq!(all(&mut s), all(&mut new), "{text:?}");
+        }
     }
 
     #[test]

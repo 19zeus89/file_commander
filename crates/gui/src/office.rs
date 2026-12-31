@@ -4,7 +4,7 @@ use commander_office::{load, pages, Kind, Picture};
 use commander_pdf::{set_loader, Document, Made, Outside, Trouble};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Once;
+use std::sync::{Arc, Once, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Office {
@@ -32,8 +32,12 @@ pub fn has_tabs(path: &Path) -> bool {
     path.extension().is_some_and(|e| !e.eq_ignore_ascii_case("csv"))
 }
 
+/// The pages with something whose place is not known. They are there when the document
+/// is open.
+pub type Guessed = Arc<OnceLock<Vec<usize>>>;
+
 /// Makes pages of a text document or a presentation in the background.
-pub fn document(path: &Path, kind: Kind) -> Document {
+pub fn document(path: &Path, kind: Kind) -> (Document, Guessed) {
     static LOADER: Once = Once::new();
     LOADER.call_once(|| {
         set_loader(|key| {
@@ -44,10 +48,14 @@ pub fn document(path: &Path, kind: Kind) -> Document {
         });
     });
     let path: PathBuf = path.into();
-    Document::make(move |stop| {
+    let guessed = Guessed::default();
+    let g = guessed.clone();
+    let document = Document::make(move |stop| {
         let paper = pages(&path, kind, &|| stop.load(Ordering::Relaxed)).map_err(trouble)?;
+        let _ = g.set(paper.guessed);
         Ok(Made { data: paper.pdf, keep: paper.media })
-    })
+    });
+    (document, guessed)
 }
 
 pub fn trouble(t: commander_office::Trouble) -> Trouble {

@@ -6,6 +6,8 @@ use sysinfo::{DiskKind, DiskRefreshKind, Disks};
 pub enum DriveKind {
     Fixed,
     Removable,
+    /// A disc in its drive, or an image that the system shows as one.
+    Disc,
     /// A letter or a folder that leads to another computer.
     Share,
     Home,
@@ -136,7 +138,8 @@ fn disks() -> Vec<Drive> {
         let path = wide(&root);
         let ty = unsafe { GetDriveTypeW(path.as_ptr()) };
         let kind = match ty {
-            REMOVABLE | CD => DriveKind::Removable,
+            REMOVABLE => DriveKind::Removable,
+            CD => DriveKind::Disc,
             REMOTE => DriveKind::Share,
             _ => DriveKind::Fixed,
         };
@@ -159,7 +162,7 @@ fn disks() -> Vec<Drive> {
         if ready {
             drive.volume = text(&name);
             unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut drive.free, &mut drive.total, std::ptr::null_mut()) };
-        } else if kind == DriveKind::Removable {
+        } else if matches!(kind, DriveKind::Removable | DriveKind::Disc) {
             continue;
         }
         out.push(drive);
@@ -190,6 +193,7 @@ fn disks() -> Vec<Drive> {
             free: d.available_space(),
             kind: match d.kind() {
                 _ if is_share(&d.file_system().to_string_lossy()) => DriveKind::Share,
+                _ if ["iso9660", "udf", "cd9660"].iter().any(|s| d.file_system() == *s) => DriveKind::Disc,
                 DiskKind::HDD | DiskKind::SSD if !d.is_removable() => DriveKind::Fixed,
                 _ if d.is_removable() => DriveKind::Removable,
                 _ => DriveKind::Fixed,

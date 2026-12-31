@@ -336,13 +336,13 @@ fn unpacking_asks_the_same() {
     let d = Dir::new();
     d.put("s/x/a", "new");
     d.put("s/y/b", "new");
-    let options = commander_core::archive::PackOptions { level: 0, password: None };
+    let options = commander_core::archive::PackOptions { level: 0, password: None, ..Default::default() };
     let sources = vec![d.p("s/x"), d.p("s/y")];
     for ext in ["zip", "7z", "tar.gz"] {
         let file = d.p(&format!("a.{ext}"));
         let (p, _) = talk(Job::Pack { sources: sources.clone(), target: file.clone(), prefix: String::new(), options: options.clone(), moving: false }, &[]);
         clean(&p);
-        let job = |exists| Job::Extract { file: file.clone(), base: String::new(), picks: vec![], dest: d.p("t"), exists };
+        let job = |exists| Job::Extract { file: file.clone(), base: String::new(), picks: vec![], dest: d.p("t"), exists, moving: false };
         d.put("t/x/a", "old");
         d.put("t/x/own", "old");
         d.put("t/y", "a file");

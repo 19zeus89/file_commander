@@ -274,7 +274,8 @@ pub enum Job {
     /// Takes an operation back.
     Undo(journal::Undo),
     Delete { paths: Vec<PathBuf>, mode: DeleteMode },
-    Extract { file: PathBuf, base: String, picks: Vec<String>, dest: PathBuf, exists: Exists },
+    /// `moving`: what has been extracted leaves the archive, which has to be a zip.
+    Extract { file: PathBuf, base: String, picks: Vec<String>, dest: PathBuf, exists: Exists, moving: bool },
     Pack {
         sources: Vec<PathBuf>,
         target: PathBuf,
@@ -282,7 +283,10 @@ pub enum Job {
         options: PackOptions,
         moving: bool,
     },
+    /// Each thing goes into an archive of its own.
+    PackEach { pairs: Vec<(PathBuf, PathBuf)>, options: PackOptions, moving: bool },
     DeleteInArchive { file: PathBuf, picks: Vec<String> },
+    ChangeArchive { file: PathBuf, change: archive::Change },
     TestArchives(Vec<PathBuf>),
     DirSizes(Vec<PathBuf>),
     Checksum { sources: Vec<PathBuf>, algo: checksum::Algo, output: PathBuf },
@@ -317,7 +321,9 @@ impl Job {
             Job::Delete { mode: DeleteMode::Wipe, .. } => "Wiping",
             Job::Delete { .. } | Job::DeleteInArchive { .. } => "Deleting",
             Job::Extract { .. } => "Extracting",
-            Job::Pack { .. } => "Packing",
+            Job::Pack { .. } | Job::PackEach { .. } => "Packing",
+            Job::ChangeArchive { change, .. } if change.rename.is_empty() => "Creating a folder",
+            Job::ChangeArchive { .. } => "Renaming",
             Job::TestArchives(_) => "Testing archives",
             Job::DirSizes(_) => "Calculating sizes",
             Job::Checksum { .. } => "Calculating checksums",
@@ -512,15 +518,22 @@ pub struct Ctx {
     file_done: u64,
     /// What is copied now, and where to.
     doing: (PathBuf, PathBuf),
+    /// The new file cannot be added to an old one.
+    whole: bool,
 }
 
 impl Ctx {
     fn new(shared: Arc<Shared>) -> Ctx {
-        Ctx { shared, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), file_done: 0, doing: Default::default() }
+        Ctx { shared, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), file_done: 0, doing: Default::default(), whole: false }
     }
 
     fn state(&self) -> MutexGuard<'_, Progress> {
         lock(&self.shared.state)
+    }
+
+    /// Something has been left out.
+    pub fn partial(&self) {
+        self.state().partial = true;
     }
 
     fn phase(&self, p: Phase) {
@@ -847,6 +860,14 @@ impl Ctx {
         }
     }
 
+    /// The same for a file that cannot be added to another one.
+    pub fn resolve_whole(&mut self, source: &FileInfo, target: PathBuf) -> Result<ExistsChoice, Cancelled> {
+        self.whole = true;
+        let choice = self.resolve_exists(source, target);
+        self.whole = false;
+        choice
+    }
+
     /// Decides what to do when the target may already exist.
     pub fn resolve_exists(&mut self, source: &FileInfo, target: PathBuf) -> Result<ExistsChoice, Cancelled> {
         let mut target = target;
@@ -928,7 +949,7 @@ impl Ctx {
         let free = fs::show_name(free_name(&old.path).file_name().unwrap_or_default());
         let (source, many) = (source.clone().complete(), self.shared.many.load(Ordering::Relaxed));
         if source.thing == old.thing {
-            let append = !self.renaming();
+            let append = !self.renaming() && !self.whole;
             return Ok(Question::FileExists { source, target: old.complete(), verdict, free, many, append });
         }
         if old.thing == Thing::Folder {
@@ -1248,12 +1269,12 @@ fn run(ctx: &mut Ctx, job: Job) -> Result<(), Cancelled> {
             }
             res
         }
-        Job::Extract { file, base, picks, dest, exists } => {
+        Job::Extract { file, base, picks, dest, exists, moving } => {
             ctx.set_exists(exists);
-            archive::extract(ctx, &file, &base, &picks, &dest)
+            archive::extract(ctx, &file, &base, &picks, &dest, moving)
         }
         Job::Pack { sources, target, prefix, options, moving } => {
-            archive::pack(ctx, &sources, &target, &prefix, &options)?;
+            archive::pack(ctx, &sources, &target, &prefix, &options, moving)?;
             // Never delete the originals unless every file got in.
             if moving {
                 let complete = ctx.state().errors.is_empty() && !ctx.state().partial;
@@ -1265,7 +1286,18 @@ fn run(ctx: &mut Ctx, job: Job) -> Result<(), Cancelled> {
             }
             Ok(())
         }
+        Job::PackEach { pairs, options, moving } => {
+            let done = archive::pack_each(ctx, &pairs, &options, moving)?;
+            if moving {
+                if done.len() < pairs.len() {
+                    ctx.note(tr("The originals stay: not all of them are in the archive"));
+                }
+                delete_all(ctx, &done, DeleteMode::Permanent)?;
+            }
+            Ok(())
+        }
         Job::DeleteInArchive { file, picks } => archive::delete(ctx, &file, &picks),
+        Job::ChangeArchive { file, change } => archive::change(ctx, &file, &change),
         Job::TestArchives(files) => {
             for f in &files {
                 archive::test(ctx, f)?;

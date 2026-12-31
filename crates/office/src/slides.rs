@@ -8,6 +8,7 @@ use crate::geometry::text_area;
 use crate::package::{of_kind, Links, Package};
 use crate::xml::Node;
 use crate::{chart, Page, Paper, Trouble};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -68,17 +69,21 @@ pub fn read(package: Package, stop: &dyn Fn() -> bool) -> Result<Paper, Trouble>
     };
     let mut masters: HashMap<String, Rc<Master>> = HashMap::new();
     let mut layouts: HashMap<String, Rc<Layer>> = HashMap::new();
-    let mut pages = Vec::new();
+    let (mut pages, mut guessed) = (Vec::new(), Vec::new());
     for (i, part) in slides.into_iter().enumerate() {
         if stop() {
             return Err(Trouble::Unreadable);
         }
         // A broken slide must not hide the others.
-        let ops = show.slide(part, first + i as i32, (width, height), &mut masters, &mut layouts);
+        let guess = Guess::new(width, height);
+        let ops = show.slide(part, first + i as i32, &guess, &mut masters, &mut layouts);
+        if guess.needed.get() {
+            guessed.push(i + 1);
+        }
         pages.push(Page { width, height, ops: ops.unwrap_or_default() });
     }
     drop(show);
-    Ok(Paper::new(pages, package))
+    Ok(Paper { guessed, ..Paper::new(pages, package) })
 }
 
 impl Show<'_> {
@@ -90,10 +95,11 @@ impl Show<'_> {
         &self,
         part: &str,
         number: i32,
-        (width, height): (f32, f32),
+        guess: &Guess,
         masters: &mut HashMap<String, Rc<Master>>,
         layouts: &mut HashMap<String, Rc<Layer>>,
     ) -> Option<Vec<Op>> {
+        let (width, height) = guess.page;
         let slide = self.layer(part)?;
         let layout = of_kind(&slide.links, "slideLayout").and_then(|part| {
             if !layouts.contains_key(part) {
@@ -146,7 +152,7 @@ impl Show<'_> {
             _ => layers.len(),
         };
         for n in (0..count).rev() {
-            let page = Slide { show: self, master: &master, map: &map, layers: &layers[n..], number: &number, own: n == 0 };
+            let page = Slide { show: self, master: &master, map: &map, layers: &layers[n..], number: &number, own: n == 0, guess };
             if let Some(tree) = layers[n].root.at(&["cSld", "spTree"]) {
                 ops.extend(art::tree(&page, &mut tree.children.iter(), &Space::PAGE, None));
             }
@@ -164,12 +170,50 @@ struct Slide<'s> {
     number: &'s str,
     /// It is the slide itself and not its layout or master.
     own: bool,
+    guess: &'s Guess,
+}
+
+/// Finds places for texts and tables of a slide that have none in the file, nor in
+/// what the slide is based on.
+struct Guess {
+    page: (f32, f32),
+    needed: Cell<bool>,
+    /// From where to where something is on the slide already.
+    taken: RefCell<Option<Vec<(f32, f32)>>>,
+}
+
+impl Guess {
+    fn new(width: f32, height: f32) -> Guess {
+        Guess { page: (width, height), needed: Cell::new(false), taken: Default::default() }
+    }
+
+    /// The highest free strip, as wide as the slide. `there` tells what has a place.
+    fn find(&self, height: f32, there: impl FnOnce() -> Vec<(f32, f32)>) -> Place {
+        self.needed.set(true);
+        let (w, h) = self.page;
+        let (edge, gap) = (h * 0.05, h * 0.02);
+        let height = height.min(h - 2.0 * edge);
+        let mut taken = self.taken.borrow_mut();
+        let taken = taken.get_or_insert_with(there);
+        let mut y = edge;
+        while let Some(t) = taken.iter().filter(|t| t.0 < y + height && t.1 > y).max_by(|a, b| a.1.total_cmp(&b.1)) {
+            y = t.1 + gap;
+        }
+        // Over something else is better than not at all.
+        let y = y.min(h - edge - height);
+        taken.push((y, y + height));
+        Place { x: w * 0.05, y, w: w * 0.9, h: height, turn: 0.0, flip_h: false, flip_v: false }
+    }
 }
 
 /// The kind and the number of a placeholder.
 fn placeholder(shape: &Node) -> Option<(&str, Option<&str>)> {
     let ph = shape.children.iter().find_map(|c| c.at(&["nvPr", "ph"]))?;
     Some((ph.attr("type").unwrap_or("obj"), ph.attr("idx")))
+}
+
+fn has_text(body: &Node) -> bool {
+    body.is("t") && !body.text.trim().is_empty() || body.children.iter().any(has_text)
 }
 
 /// Titles and bodies have several names.
@@ -206,6 +250,34 @@ impl Slide<'_> {
             }
         }
         out
+    }
+
+    fn known_place(&self, shape: &Node) -> Option<Place> {
+        let own = |s: &Node| s.child("xfrm").or_else(|| s.child("spPr")?.child("xfrm")).and_then(Place::read);
+        own(shape).or_else(|| self.bases(shape).into_iter().find_map(own))
+    }
+
+    /// Only for what would be missed: texts and tables of the slide itself.
+    fn guess_place(&self, shape: &Node) -> Option<Place> {
+        let (w, h) = self.guess.page;
+        let need = match &*shape.name {
+            _ if !self.own => return None,
+            "sp" => self.body(shape, &self.bases(shape), shape.child("txBody").filter(|t| has_text(t))?).height(w * 0.9),
+            "graphicFrame" => h * 0.4,
+            "pic" => {
+                self.guess.needed.set(true);
+                return None;
+            }
+            _ => return None,
+        };
+        let tree = self.layers[0].root.at(&["cSld", "spTree"]);
+        let there = || {
+            let shapes = tree.into_iter().flat_map(|t| &t.children);
+            let places = shapes.filter_map(|s| self.known_place(s)).map(|p| (p.y, p.y + p.h));
+            // A picture behind everything leaves room for text.
+            places.filter(|p| p.1 - p.0 < h * 0.8).collect()
+        };
+        Some(self.guess.find(need, there))
     }
 
     fn body<'b>(&'b self, shape: &'b Node, bases: &[&'b Node], body: &'b Node) -> Body<'b> {
@@ -442,8 +514,7 @@ impl Host for Slide<'_> {
         if !self.own && placeholder(shape).is_some() {
             return None;
         }
-        let own = |s: &Node| s.child("xfrm").or_else(|| s.child("spPr")?.child("xfrm")).and_then(Place::read);
-        own(shape).or_else(|| self.bases(shape).into_iter().find_map(own))
+        self.known_place(shape).or_else(|| self.guess_place(shape))
     }
 
     fn props<'n>(&'n self, shape: &'n Node) -> Vec<&'n Node> {

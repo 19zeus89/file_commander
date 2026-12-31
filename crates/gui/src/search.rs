@@ -1,12 +1,12 @@
 //! The window of the search for files.
 
-use crate::app::{background, App, Child};
+use crate::app::{App, Child};
 use crate::tools::{new_window, window};
-use crate::viewer::forget;
+use crate::viewer::{forget, Item, Series};
 use commander_core::config::Template;
 use commander_core::drives::DriveKind;
 use commander_core::search::{self, Found, Query, Search, Sieve};
-use commander_core::{format, fs, tr, vfs, Entry, Location};
+use commander_core::{format, fs, tr, vfs, Location};
 use commander_ui::{SearchAttribute, SearchCard, SearchForm, SearchPlace, SearchRow, SearchSkip, SearchWindow};
 use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
@@ -761,21 +761,25 @@ impl SearchTool {
 
     fn view(&self, i: i32) {
         let (Some(f), Some(app)) = (self.at(i).filter(|f| !f.is_dir), self.app.upgrade()) else { return };
-        if let Some(inner) = f.inner {
-            let base = inner.rsplit_once('/').map_or("", |i| i.0).to_string();
-            return app.unpack_from(f.path, base, inner.into(), |app, p| crate::viewer::view(app, &p));
-        }
-        background(move || Entry::from_path(&f.path).ok(), |app, e| {
-            if let Some(e) = e.filter(|e| !e.is_dir()) {
-                app.with_file(&e, |app, path| crate::viewer::view(app, &path));
-            }
+        // The other files that have been found are not far, unless there are too many.
+        let count = self.rows.shown.borrow().len();
+        let (all, i) = if count <= 50_000 { (self.rows.all(), i as usize) } else { (vec![f], 0) };
+        let at = all[..i].iter().filter(|f| !f.is_dir).count();
+        let items = all.into_iter().filter(|f| !f.is_dir).map(|f| match f.inner {
+            Some(inner) => Item::Packed(f.path, inner),
+            None => Item::File(f.path),
         });
+        Series::new(items.collect(), at).open(&app);
     }
 
     fn edit(&self, i: i32) {
         let (Some(f), Some(app)) = (self.at(i).filter(|f| !f.is_dir), self.app.upgrade()) else { return };
-        if f.inner.is_some() {
-            return self.fail(tr("This does not work inside an archive."));
+        if let Some(inner) = f.inner {
+            if !commander_core::archive::is_changeable(&f.path, &inner) {
+                return self.fail(tr("Only zip archives can be changed, and only if they are not in another archive."));
+            }
+            let base = inner.rsplit_once('/').map_or("", |i| i.0).to_string();
+            return app.unpack_from(f.path, base, inner.into(), |app, p| crate::viewer::edit(app, &p));
         }
         crate::viewer::edit(&app, &f.path);
     }

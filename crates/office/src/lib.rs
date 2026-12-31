@@ -59,6 +59,8 @@ pub struct Paper {
     pub pdf: Vec<u8>,
     /// Has to be kept as long as the pictures may be needed.
     pub media: Arc<Media>,
+    /// The numbers of the pages with something whose place is not in the file.
+    pub guessed: Vec<usize>,
 }
 
 impl Paper {
@@ -69,7 +71,7 @@ impl Paper {
         for page in &pages {
             writer.page(page.width, page.height, &page.ops);
         }
-        Paper { pdf: writer.finish(), media }
+        Paper { pdf: writer.finish(), media, guessed: Vec::new() }
     }
 }
 

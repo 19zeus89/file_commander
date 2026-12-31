@@ -191,9 +191,12 @@ impl App {
         if self.dialog.borrow().is_some() {
             return;
         }
-        let Some(d) = self.dialogs.borrow_mut().pop_front() else { return };
+        let Some(mut d) = self.dialogs.borrow_mut().pop_front() else { return };
         self.close_menu();
         self.generation.set(self.generation.get() + 1);
+        if let Some(follow) = d.follow.clone() {
+            follow(&mut d.fields);
+        }
         self.win.set_dialog_fields(ModelRc::new(VecModel::from(d.fields.clone())));
         let message = whole_path(&d.message);
         self.win.set_dialog(DialogState {

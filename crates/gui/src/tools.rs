@@ -108,6 +108,7 @@ fn form(s: &Settings) -> SettingsForm {
         context_menu: s.context_menu as i32,
         letters_search: s.letters_search,
         single_click: s.single_click_open,
+        space_view: s.space_view,
         command_line: s.show_command_line,
         function_keys: s.show_function_keys,
         drive_bar: s.show_drive_bar,
@@ -320,6 +321,7 @@ impl SettingsTool {
             };
             s.letters_search = f.letters_search;
             s.single_click_open = f.single_click;
+            s.space_view = f.space_view;
             s.show_command_line = f.command_line;
             s.show_function_keys = f.function_keys;
             s.show_drive_bar = f.drive_bar;

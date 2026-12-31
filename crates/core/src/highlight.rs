@@ -224,9 +224,175 @@ fn paint(file: &FileView, shared: &Shared) {
     }
 }
 
+/// Loads the languages, which takes a moment the first time.
+pub fn prepare() {
+    LazyLock::force(&SYNTAXES);
+}
+
+/// The state of the parser before a line, and up to where the colours of the lines
+/// below would be right if it came to the same state again.
+struct Mark {
+    line: usize,
+    end: usize,
+    state: ParseState,
+    stack: ScopeStack,
+}
+
+/// So many lines are between two marks.
+const APART: usize = 32;
+
+/// The colours of a text that is being changed. After a change only the lines whose
+/// colours may be others are looked at again.
+pub struct Colours {
+    lines: Vec<Tones>,
+    /// In the order of the lines; the first one is that of the line 0.
+    marks: Vec<Mark>,
+    /// The colours of so many lines are right, and the parser is before the next one.
+    valid: usize,
+    painter: Painter,
+}
+
+impl Colours {
+    /// Nothing if the language is not known. `count`: how many lines there are.
+    pub fn new(name: &Path, first: &str, count: usize) -> Option<Colours> {
+        let painter = Painter::new(syntax(name, first)?);
+        let start = Mark { line: 0, end: 0, state: painter.state.clone(), stack: painter.stack.clone() };
+        Some(Colours { lines: vec![Tones::new(); count], marks: vec![start], valid: 0, painter })
+    }
+
+    pub fn tones(&self, n: usize) -> &[(usize, Tone)] {
+        self.lines.get(n).map_or(&[], Vec::as_slice)
+    }
+
+    /// `old` lines from `first` on have been replaced by `new` others.
+    pub fn change(&mut self, first: usize, old: usize, new: usize) {
+        let first = first.min(self.lines.len());
+        let old = old.min(self.lines.len() - first);
+        let behind = first + old;
+        for m in self.marks.iter_mut().filter(|m| m.line <= self.valid) {
+            m.end = self.valid;
+        }
+        // The old colours of the same line are better than none until it is its turn.
+        let mut lines: Vec<Tones> = self.lines[first..behind].iter().take(new).cloned().collect();
+        lines.resize(new, Tones::new());
+        self.lines.splice(first..behind, lines);
+        self.marks.retain(|m| m.line <= first || m.line >= behind);
+        for m in &mut self.marks {
+            if m.line > first || m.line >= behind && m.line > 0 && old > 0 {
+                m.line = m.line - old + new;
+                m.end = (m.end.max(behind) - old + new).max(m.line);
+            } else {
+                m.end = m.end.min(first);
+            }
+        }
+        if self.valid > first {
+            self.go_to(first);
+        }
+    }
+
+    /// Puts the parser to the last mark that is not behind a line.
+    fn go_to(&mut self, line: usize) {
+        let mark = self.marks.iter().rev().find(|m| m.line <= line).unwrap_or(&self.marks[0]);
+        self.painter.state = mark.state.clone();
+        self.painter.stack = mark.stack.clone();
+        self.valid = mark.line;
+    }
+
+    /// Goes on until `stop`; tells whether there is more to do.
+    pub fn work(&mut self, line: impl Fn(usize) -> String, stop: impl Fn() -> bool) -> bool {
+        while self.valid < self.lines.len() {
+            let n = self.valid;
+            // The first of the marks that are not before this line.
+            let i = self.marks.partition_point(|m| m.line < n);
+            match self.marks.get(i).filter(|m| m.line == n) {
+                Some(m) if m.end > n && m.state == self.painter.state && m.stack == self.painter.stack => {
+                    // Everything is as before from here on.
+                    let end = m.end.min(self.lines.len());
+                    let before = self.marks.iter().rev().find(|m| m.line <= end).map_or(0, |m| m.line);
+                    if end == self.lines.len() || before > n {
+                        self.go_to(end);
+                        if end == self.lines.len() {
+                            self.valid = end;
+                            return false;
+                        }
+                        self.marks.iter_mut().filter(|m| m.line <= end).for_each(|m| m.end = 0);
+                        continue;
+                    }
+                }
+                Some(_) => {
+                    let m = &mut self.marks[i];
+                    (m.state, m.stack, m.end) = (self.painter.state.clone(), self.painter.stack.clone(), 0);
+                }
+                None if n - self.marks[i.max(1) - 1].line >= APART => {
+                    let (state, stack) = (self.painter.state.clone(), self.painter.stack.clone());
+                    self.marks.insert(i, Mark { line: n, end: 0, state, stack });
+                }
+                None => {}
+            }
+            let text = line(n);
+            self.lines[n] = if text.len() > LONG { Tones::new() } else { self.painter.line(&text) };
+            self.valid += 1;
+            if stop() {
+                break;
+            }
+        }
+        self.valid < self.lines.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After any changes the colours are those of a text that has just been opened.
+    #[test]
+    fn a_text_that_is_being_changed() {
+        let source: Vec<String> = include_str!("fsutil.rs").lines().take(700).map(str::to_string).collect();
+        let name = Path::new("a.rs");
+        let whole = |lines: &[String]| {
+            let mut c = Colours::new(name, &lines[0], lines.len()).unwrap();
+            assert!(!c.work(|n| lines[n].clone(), || false));
+            c.lines
+        };
+        let mut lines = source.clone();
+        let mut c = Colours::new(name, &lines[0], lines.len()).unwrap();
+        let mut seed = 7u32;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize % n.max(1)
+        };
+        for step in 0..60 {
+            let first = random(lines.len());
+            let old = random(4).min(lines.len() - first);
+            let kinds = ["/*", "*/", "let a = \"b\";", "\"", "fn x() {", "", "// c"];
+            let new: Vec<String> = (0..random(4)).map(|_| kinds[random(kinds.len())].to_string()).collect();
+            c.change(first, old, new.len());
+            lines.splice(first..first + old, new);
+            // Often another change comes before everything has been looked at.
+            let some = std::cell::Cell::new(random(500));
+            let stop = || some.replace(some.get().saturating_sub(1)) == 0;
+            if c.work(|n| lines[n].clone(), stop) && step % 3 == 0 {
+                assert!(!c.work(|n| lines[n].clone(), || false));
+            }
+            if step % 3 == 0 || step == 59 {
+                c.work(|n| lines[n].clone(), || false);
+                let right = whole(&lines);
+                let wrong = (0..lines.len()).find(|n| c.lines[*n] != right[*n]);
+                assert_eq!((c.lines.len(), wrong), (right.len(), None), "step {step}");
+            }
+        }
+        // A letter in the middle costs only a few lines.
+        let mut c = Colours::new(name, &source[0], source.len()).unwrap();
+        c.work(|n| source[n].clone(), || false);
+        c.change(300, 1, 1);
+        let seen = std::cell::Cell::new(0);
+        let count = |n: usize| {
+            seen.set(seen.get() + 1);
+            source[n].clone()
+        };
+        assert!(!c.work(count, || false));
+        assert!(seen.get() <= 3 * APART, "{}", seen.get());
+    }
 
     fn colours(name: &str, text: &str) -> Vec<Vec<(String, Tone)>> {
         let dir = tempfile::tempdir().unwrap();

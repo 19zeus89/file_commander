@@ -61,12 +61,12 @@ fn copy(from: PathBuf, to: PathBuf, exists: Exists, moving: bool) -> Job {
 }
 
 fn pack(from: PathBuf, to: PathBuf, moving: bool) -> Job {
-    let options = PackOptions { level: 0, password: None };
+    let options = PackOptions { level: 0, password: None, ..Default::default() };
     Job::Pack { sources: vec![from], target: to, prefix: String::new(), options, moving }
 }
 
 fn unpack(file: PathBuf, to: PathBuf, exists: Exists) -> Job {
-    Job::Extract { file, base: String::new(), picks: vec![], dest: to, exists }
+    Job::Extract { file, base: String::new(), picks: vec![], dest: to, exists, moving: false }
 }
 
 /// Runs a job; the function answers its questions.

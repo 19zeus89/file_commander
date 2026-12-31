@@ -9,6 +9,7 @@ use commander_core::checksum::Algo;
 use commander_core::config::{Bookmark, Config, SizeFormat, ViewMode};
 use commander_core::filter::{self, CopyOptions};
 use commander_core::journal;
+use commander_core::packing::{Plan, FOLDERS};
 use commander_core::ops::{self, AttrChange, DeleteMode, Exists, Job, Op};
 use commander_core::sort::SortKey;
 use commander_core::drives::DriveKind;
@@ -41,11 +42,14 @@ struct CopyForm {
 }
 
 /// What the dialog of packing shows.
+#[derive(Default)]
 struct PackForm {
     name: String,
     format: usize,
     level: usize,
     password: String,
+    folders: usize,
+    each: bool,
     moving: bool,
 }
 
@@ -82,13 +86,14 @@ impl App {
                 } else if self.tab(side).location.is_archive() {
                     self.unpack_temporarily(e.path, |app, p| app.view(&p));
                 } else {
-                    self.view(&e.path);
+                    self.view_in_order(&e);
                 }
             }
             "Edit" => {
                 let Some(e) = self.current().filter(|e| !e.is_dir()).cloned() else { return };
-                if self.outside_archives() {
-                    self.edit(&e.path);
+                match self.tab(side).location.is_archive() {
+                    true => self.edit_packed(e.path),
+                    false => self.edit(&e.path),
                 }
             }
             "EditNew" => self.new_file(),
@@ -122,6 +127,8 @@ impl App {
 
             "Pack" => self.pack_dialog(),
             "Extract" => self.extract_dialog(),
+            "ArchiveNames" => self.archive_names(),
+            "Eject" => self.eject(),
             "TestArchive" => {
                 let files = match &self.tab(side).location {
                     Location::Archive { file, .. } => vec![file.clone()],
@@ -255,6 +262,8 @@ impl App {
                     self.go_parent(side);
                 } else if e.is_dir() {
                     self.go(side, Location::Local(e.path), None);
+                } else if archive::is_image(&e.path) && !fs::is_remote(&e.path) {
+                    self.mount(side, e.path);
                 } else if archive::can_open(&e.path) {
                     self.go(side, Location::Archive { file: e.path, inner: String::new() }, None);
                 }
@@ -479,7 +488,7 @@ impl App {
             if !self.outside_archives() {
                 return;
             }
-            if !archive::is_editable(&file) {
+            if !archive::is_changeable(&file, &prefix) {
                 return self.info(
                     &tr("Not supported"),
                     tr("Files can be added only to existing zip archives."),
@@ -498,8 +507,11 @@ impl App {
                     });
                 });
         }
-        if moving && !self.outside_archives() {
-            return;
+        if let Location::Archive { file, inner } = &from {
+            if moving && !archive::is_changeable(file, inner) {
+                let text = tr("Files can be moved only out of zip archives. Copying works with every archive.");
+                return self.info(&tr("Not supported"), text);
+            }
         }
         let mut text = fs::show(&to.work_dir());
         if !text.ends_with(['/', '\\']) {
@@ -525,6 +537,9 @@ impl App {
         }
         let action = if form.moving { "Move" } else { "Copy" };
         let archived = form.from.is_archive();
+        if archived && form.moving {
+            message += &format!("\n{}", tr("The files leave the archive only when they are safely on the disk."));
+        }
         let names: &[&str] = if archived { &[action, "Cancel"] } else { &[action, "More options", "Cancel"] };
         Dialog::new(tr(action))
             .message(message)
@@ -558,6 +573,7 @@ impl App {
                 picks: inner(&targets),
                 dest: rename.map_or(dest.clone(), |n| fs::child(&dest, &n)),
                 exists,
+                moving,
             },
             _ => Job::Copy { sources: paths(&targets), dest, rename, exists, moving, options },
         });
@@ -639,8 +655,8 @@ impl App {
     fn rename_dialog(&mut self) {
         let side = self.active;
         let Some(e) = self.current().filter(|e| !e.is_parent()).cloned() else { return };
-        if !self.outside_archives() {
-            return;
+        if self.tab(side).location.is_archive() {
+            return self.rename_packed(e);
         }
         // The flat view shows a part of the path as well.
         let old = e.path.file_name().map_or_else(|| e.name.clone(), fs::show_name);
@@ -663,10 +679,10 @@ impl App {
     }
 
     fn make_dir(&mut self) {
-        if !self.outside_archives() {
-            return;
-        }
         let side = self.active;
+        if self.tab(side).location.is_archive() {
+            return self.make_dir_packed();
+        }
         let base = self.work_dir();
         Dialog::new(tr("New folder"))
             .text(&tr("Name"), "")
@@ -704,8 +720,8 @@ impl App {
     }
 
     fn new_file(&mut self) {
-        if !self.outside_archives() {
-            return;
+        if self.tab(self.active).location.is_archive() {
+            return self.new_packed_file();
         }
         let base = self.work_dir();
         Dialog::new(tr("New file"))
@@ -739,8 +755,8 @@ impl App {
             text = format!("{}\n\n{text}", what(&targets));
         }
         let (title, job) = match self.tab(self.active).location.clone() {
-            Location::Archive { file, .. } => {
-                if !archive::is_editable(&file) {
+            Location::Archive { file, inner: here } => {
+                if !archive::is_changeable(&file, &here) {
                     return self.info(
                         &tr("Not supported"),
                         tr("Files can be deleted only from zip archives."),
@@ -796,7 +812,7 @@ impl App {
         let name = if name.is_empty() { "archive".to_string() } else { name };
         let target = self.tab(1 - self.active).location.work_dir();
         let target = fs::child(&target, &format!("{name}.zip"));
-        let form = PackForm { name: fs::show(&target), format: 0, level: 2, password: String::new(), moving: false };
+        let form = PackForm { name: fs::show(&target), level: 2, ..Default::default() };
         self.ask_pack(targets, self.work_dir(), form);
     }
 
@@ -804,13 +820,21 @@ impl App {
         let formats = PACK_FORMATS.iter().map(|s| s.to_string()).collect();
         let levels = ["Store", "Fast", "Normal", "Best"].map(tr).to_vec();
         let (folder, title, same) = (base.clone(), what(&targets), Agreement::new(form.format));
+        let (plan, many) = (Plan::new(paths(&targets)), targets.len() > 1);
         let mut dialog = Dialog::new(tr("Pack files"))
             .text(&tr("Archive"), &form.name)
             .choice(&tr("Format"), formats, form.format)
             .choice(&tr("Compression"), levels, form.level)
             .password(&tr("Password (zip and 7z)"))
-            .check(&tr("Delete the files after packing"), form.moving)
+            .choice(&tr("Folders in the archive"), FOLDERS.map(|f| tr(f.0)).to_vec(), form.folders)
+            .check(&tr("Delete the files after packing"), form.moving);
+        if many {
+            dialog = dialog.check(&tr("Each item to its own archive"), form.each);
+        }
+        let mut dialog = dialog
             .follow(move |d| {
+                let each = matches!(d.fields.get(6), Some((_, Control::Check(true))));
+                let folders = if let Control::Choice(_, i) = d.fields[4].1 { i } else { 0 };
                 let [(_, Control::Text(name)), (_, Control::Choice(_, format)), ..] = &mut d.fields[..] else {
                     return;
                 };
@@ -821,7 +845,11 @@ impl App {
                 if new != old {
                     *name = Line::new(&new);
                 }
-                d.message = format!("{title}\n{} {}", tr("Will be created:"), fs::show(&path));
+                let text = match each {
+                    true => plan.each(fs::parent(&path).unwrap_or(&folder), now),
+                    false => plan.one(&path, folders),
+                };
+                d.message = format!("{title}\n{text}");
             })
             .buttons(&["Pack", "Cancel"]);
         dialog.fields[3].1 = Control::Password(Line::new(&form.password));
@@ -831,7 +859,9 @@ impl App {
                 format: r.index(1),
                 level: r.index(2),
                 password: r.text(3),
-                moving: r.checked(4),
+                folders: r.index(4),
+                moving: r.checked(5),
+                each: many && r.checked(6),
             };
             let target = vfs::resolve_input(&base, &archive::full_name(&form.name, form.format));
             if !form.password.is_empty() && !archive::can_encrypt(&target) {
@@ -840,12 +870,15 @@ impl App {
                 return app.ask_pack(targets, base, form);
             }
             let password = Some(form.password).filter(|p| !p.is_empty());
-            app.start_job(Job::Pack {
-                sources: paths(&targets),
-                target,
-                prefix: String::new(),
-                options: PackOptions { level: [0, 3, 6, 9][form.level], password },
-                moving: form.moving,
+            let options = PackOptions { level: [0, 3, 6, 9][form.level], password, folders: FOLDERS[form.folders].1 };
+            let (sources, moving) = (paths(&targets), form.moving);
+            app.start_job(match form.each {
+                true => {
+                    // The folder of the name counts; each item has its own name.
+                    let folder = fs::parent(&target).unwrap_or(&base).to_path_buf();
+                    Job::PackEach { pairs: Plan::new(sources).pairs(&folder, form.format), options, moving }
+                }
+                false => Job::Pack { sources, target, prefix: String::new(), options, moving },
             });
         });
     }
@@ -887,6 +920,7 @@ impl App {
                         base: String::new(),
                         picks: Vec::new(),
                         exists: EXISTS[r.index(1)].1,
+                        moving: false,
                     };
                     app.run_op(if many { Op::enqueue(job) } else { Op::spawn(job) }, None);
                 }
@@ -984,9 +1018,8 @@ impl App {
             app.info(&tr("Occupied space"), text);
         };
         let targets = self.targets();
-        if let Location::Archive { file, .. } = &self.tab(self.active).location {
-            if let Ok(index) = archive::index(file) {
-                let (files, bytes) = index.stats(&inner(&targets));
+        if let Location::Archive { file, inner: here } = &self.tab(self.active).location {
+            if let Ok((files, bytes)) = archive::stats(file, here, &inner(&targets)) {
                 show(self, files, bytes);
             }
             return;

@@ -10,12 +10,12 @@ use chrono::{Local, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Time
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
-use std::io::{self, BufReader, Cursor, Read, Seek};
+use std::io::{self, BufReader, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// The attributes in the order of [`Query::attributes`].
 pub const ATTRIBUTES: [&str; 7] =
@@ -151,6 +151,7 @@ impl Query {
             min_size: None,
             max_size: None,
             attributes: self.attributes,
+            limits: Limits::default(),
             same: self.duplicates.then_some(Same {
                 name: self.same_name || !self.same_size && !self.same_content,
                 size: self.same_size || self.same_content,
@@ -331,6 +332,7 @@ pub struct Params {
     max_size: Option<u64>,
     attributes: [Option<bool>; 7],
     same: Option<Same>,
+    pub limits: Limits,
 }
 
 impl Params {
@@ -340,6 +342,44 @@ impl Params {
         self.archives = false;
         self.among = Some(found);
         self
+    }
+}
+
+/// How much is done for archives inside of archives. A small file can hide a very
+/// large one.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// How many archives may be inside of each other, without the first one.
+    pub depth: usize,
+    pub files: usize,
+    /// Unpacked bytes.
+    pub bytes: u64,
+    pub time: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { depth: 3, files: 100_000, bytes: 2 << 30, time: Duration::from_secs(300) }
+    }
+}
+
+/// An archive that is searched, and where it is in the first one.
+struct Inside<'a> {
+    file: &'a Path,
+    root: &'a Path,
+    way: &'a str,
+    level: usize,
+    since: Instant,
+}
+
+impl Inside<'_> {
+    fn full(&self, path: &str) -> String {
+        if self.way.is_empty() { path.into() } else { format!("{}/{path}", self.way) }
+    }
+
+    fn show(&self, path: &str) -> String {
+        let text = format!("{}/{}", fs::show(self.root), self.full(path));
+        text.trim_end_matches('/').replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR)
     }
 }
 
@@ -490,6 +530,7 @@ impl Search {
             status: status.clone(),
             cancel: cancel.clone(),
             large: Mutex::default(),
+            nested: Default::default(),
         };
         std::thread::spawn(move || {
             w.walk();
@@ -568,6 +609,8 @@ struct Worker {
     cancel: Arc<AtomicBool>,
     /// Belongs to the thread that reads a large file.
     large: Mutex<()>,
+    /// Files, bytes and milliseconds that archives inside of archives have taken.
+    nested: [AtomicU64; 3],
 }
 
 impl Worker {
@@ -833,58 +876,157 @@ impl Worker {
 
     /// `only`: just these of its files.
     fn archive(&self, file: &Path, only: Option<&HashSet<&str>>) {
-        self.status.lock().unwrap().current = fs::show(file);
-        let index = match archive::index(file) {
-            Ok(i) => i,
-            Err(e) => return self.skip(fs::show(file), crate::ops::describe(&e)),
+        self.archive_at(&Inside { file, root: file, way: "", level: 0, since: Instant::now() }, only);
+    }
+
+    /// Why no more is done for archives inside of archives.
+    fn too_much(&self, at: &Inside) -> Option<String> {
+        let l = &self.params.limits;
+        let [files, bytes, time] = [0, 1, 2].map(|i| self.nested[i].load(Ordering::Relaxed));
+        let time = time + if at.level > 0 { at.since.elapsed().as_millis() as u64 } else { 0 };
+        let what = if files > l.files as u64 {
+            format!("{} {}", crate::format::grouped(l.files as u64), tr("files"))
+        } else if bytes > l.bytes {
+            crate::format::human(l.bytes)
+        } else if time > l.time.as_millis() as u64 {
+            crate::format::duration(l.time)
+        } else {
+            return None;
         };
-        let inside = |path: &str| format!("{}/{path}", fs::show(file)).replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR);
+        Some(tr("The limit for archives inside of archives is reached: {}").replace("{}", &what))
+    }
+
+    fn archive_at(&self, at: &Inside, only: Option<&HashSet<&str>>) {
+        self.status.lock().unwrap().current = at.show("");
+        let index = match archive::index(at.file) {
+            Ok(i) => i,
+            Err(e) => return self.skip(at.show(""), crate::ops::describe(&e)),
+        };
+        if at.level > 0 {
+            self.nested[0].fetch_add(index.items.len() as u64, Ordering::Relaxed);
+            if let Some(why) = self.too_much(at) {
+                return self.skip(at.show(""), why);
+            }
+        }
         let mut wanted = Vec::new();
-        for i in index.items.iter().filter(|i| only.is_none_or(|o| o.contains(&*i.path))) {
-            if only.is_none() && !i.is_dir && archive::is_archive(Path::new(&i.path)) {
-                self.skip(inside(&i.path), tr("An archive inside of an archive is not searched"));
+        let mut archives: HashSet<String> = HashSet::new();
+        for i in &index.items {
+            let full = at.full(&i.path);
+            if !i.is_dir && archive::is_archive(Path::new(&i.path)) {
+                let start = format!("{full}/");
+                if only.is_none_or(|o| o.iter().any(|p| p.starts_with(&start))) {
+                    if at.level >= self.params.limits.depth {
+                        let text = tr("Archives inside of archives are searched only {} levels deep");
+                        self.skip(at.show(&i.path), text.replace("{}", &self.params.limits.depth.to_string()));
+                    } else {
+                        archives.insert(i.path.clone());
+                    }
+                }
+            }
+            if only.is_some_and(|o| !o.contains(&*full)) {
+                continue;
             }
             let name = i.path.rsplit('/').next().unwrap_or(&i.path);
-            let mut e = Entry::parent(PathBuf::from(&i.path));
+            let mut e = Entry::parent(PathBuf::from(&full));
             e.kind = if i.is_dir { crate::entry::Kind::Dir } else { crate::entry::Kind::File };
             (e.name, e.size, e.modified) = (name.to_string(), i.size, i.modified);
             self.status.lock().unwrap().scanned += 1;
             if self.fits(&e, true) {
-                wanted.push(e);
+                wanted.push((i.path.clone(), e));
             }
         }
-        let Some(content) = self.params.content.clone() else {
-            return wanted.iter().for_each(|e| self.add(e, Some(file)));
-        };
-        let wanted: HashMap<String, Entry> =
-            wanted.into_iter().map(|e| (e.path.to_string_lossy().into_owned(), e)).collect();
-        if wanted.is_empty() {
+        let content = self.params.content.clone();
+        if content.is_none() {
+            wanted.drain(..).for_each(|(_, e)| self.add(&e, Some(at.root)));
+        }
+        let wanted: HashMap<String, Entry> = wanted.into_iter().collect();
+        if wanted.is_empty() && archives.is_empty() {
             return;
         }
-        let read = archive::read_each(file, &|path| wanted.contains_key(path), &mut |path, data| {
+        // Files with an unknown password are left out without an error.
+        let mut read_so_far: HashSet<String> = HashSet::new();
+        let mut stop = None;
+        let fits = |path: &str| wanted.contains_key(path) || archives.contains(path);
+        let read = archive::read_each(at.file, &fits, &mut |path, data| {
+            read_so_far.insert(path.into());
             if self.stopped() {
                 return false;
             }
-            let Some(e) = wanted.get(path) else { return true };
-            let cancel = self.cancel.clone();
-            let mut test = || -> io::Result<bool> {
-                if content.office.is_some() && is_office(&e.name) && e.size <= IN_MEMORY {
-                    let mut whole = Vec::new();
-                    data.take(IN_MEMORY).read_to_end(&mut whole)?;
-                    let inside = content.in_office(Cursor::new(&whole), &cancel).unwrap_or(false);
-                    return Ok(inside || content.is_in(&mut &whole[..], &cancel)?);
+            let mut metered = Metered { data, worker: self, at, count: at.level > 0 || archives.contains(path), trouble: None };
+            let test = |data: &mut dyn Read, e: &Entry| {
+                let Some(content) = &content else { return };
+                match self.has_packed_text(content, e, data) {
+                    Ok(found) if found != content.without => self.add(e, Some(at.root)),
+                    Ok(_) => {}
+                    Err(e) => self.skip(at.show(path), crate::ops::describe(&e)),
                 }
-                content.is_in(data, &cancel)
             };
-            match test() {
-                Ok(found) if found != content.without => self.add(e, Some(file)),
-                Ok(_) => {}
-                Err(e) => self.skip(inside(path), crate::ops::describe(&e)),
+            if archives.contains(path) {
+                self.nested_archive(at, path, &mut metered, only, wanted.get(path), &test);
+            } else if let Some(e) = wanted.get(path) {
+                test(&mut metered, e);
             }
-            true
+            stop = metered.trouble.take();
+            stop.is_none()
         });
         if let Err(e) = read {
-            self.skip(fs::show(file), crate::ops::describe(&e));
+            return self.skip(at.show(""), crate::ops::describe(&e));
+        }
+        if self.stopped() {
+            return;
+        }
+        let mut left: Vec<&String> = wanted.keys().chain(&archives).filter(|p| !read_so_far.contains(*p)).collect();
+        left.sort();
+        left.dedup();
+        for path in left {
+            let why = stop.clone().unwrap_or_else(|| archive::NeedPassword(None).to_string());
+            self.skip(at.show(path), why);
+        }
+    }
+
+    fn has_packed_text(&self, content: &Content, e: &Entry, data: &mut dyn Read) -> io::Result<bool> {
+        if content.office.is_some() && is_office(&e.name) && e.size <= IN_MEMORY {
+            let mut whole = Vec::new();
+            data.take(IN_MEMORY).read_to_end(&mut whole)?;
+            let inside = content.in_office(Cursor::new(&whole), &self.cancel).unwrap_or(false);
+            return Ok(inside || content.is_in(&mut &whole[..], &self.cancel)?);
+        }
+        content.is_in(data, &self.cancel)
+    }
+
+    /// Unpacks an archive that is inside of another one, searches it and deletes it.
+    fn nested_archive(
+        &self,
+        at: &Inside,
+        path: &str,
+        data: &mut dyn Read,
+        only: Option<&HashSet<&str>>,
+        entry: Option<&Entry>,
+        test: &dyn Fn(&mut dyn Read, &Entry),
+    ) {
+        let since = if at.level == 0 { Instant::now() } else { at.since };
+        let mut work = || -> io::Result<()> {
+            let dir = Unpacked(crate::fsutil::temp_dir()?);
+            // The name tells the format.
+            let last = path.rsplit('/').next().unwrap_or(path);
+            let name = archive::safe_path(last).unwrap_or_else(|| "archive".into());
+            let file = dir.0.join(name);
+            let mut out = File::create(&file)?;
+            io::copy(data, &mut out)?;
+            out.flush()?;
+            drop(out);
+            if let Some(e) = entry {
+                test(&mut File::open(&file)?, e);
+            }
+            let way = at.full(path);
+            self.archive_at(&Inside { file: &file, root: at.root, way: &way, level: at.level + 1, since }, only);
+            Ok(())
+        };
+        if let Err(e) = work() {
+            self.skip(at.show(path), crate::ops::describe(&e));
+        }
+        if at.level == 0 {
+            self.nested[2].fetch_add(since.elapsed().as_millis() as u64, Ordering::Relaxed);
         }
     }
 
@@ -976,6 +1118,41 @@ impl Worker {
                 n => sum.update(&buf[..n]),
             }
         }
+    }
+}
+
+/// Data of archives inside of archives, until there are too many.
+struct Metered<'a> {
+    data: &'a mut dyn Read,
+    worker: &'a Worker,
+    at: &'a Inside<'a>,
+    count: bool,
+    trouble: Option<String>,
+}
+
+impl Read for Metered<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.worker.stopped() {
+            return Err(io::Error::other(crate::ops::Cancelled));
+        }
+        let n = self.data.read(buf)?;
+        if self.count {
+            self.worker.nested[1].fetch_add(n as u64, Ordering::Relaxed);
+            if let Some(why) = self.worker.too_much(self.at) {
+                self.trouble = Some(why.clone());
+                return Err(io::Error::other(why));
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// A folder that goes away with what is in it.
+struct Unpacked(PathBuf);
+
+impl Drop for Unpacked {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -1711,6 +1888,61 @@ mod tests {
         }
         let f = s.poll(0).found.remove(0);
         assert_eq!((f.path, f.inner.as_deref()), (t.path().join("pack.zip"), Some("in/one.txt")));
+    }
+
+    fn finished(p: Params) -> (Vec<String>, Vec<Skipped>) {
+        let s = Search::start(p);
+        while !s.poll(0).finished {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let found = s.poll(0).found.iter().filter_map(|f| f.inner.clone()).collect();
+        let skipped = s.skipped.lock().unwrap().clone();
+        (found, skipped)
+    }
+
+    #[test]
+    fn archives_in_archives() {
+        let t = tempfile::tempdir().unwrap();
+        let mut inner = zipped(&[("deep/needle.txt", b"needle")]);
+        for level in ["d", "c", "b", "a"] {
+            let name = format!("{level}.zip");
+            inner = zipped(&[(&name, &inner), (&format!("{level}.txt"), b"needle")]);
+        }
+        put(t.path(), "all.zip", &inner);
+        let params = |q: Query| Query { archives: true, ..q }.params(vec![t.path().into()]).unwrap();
+        // Four archives are inside of each other, and only three are looked into.
+        let names = Query { masks: "*.txt".into(), ..Default::default() };
+        let way = ["a.txt", "a.zip/b.txt", "a.zip/b.zip/c.txt", "a.zip/b.zip/c.zip/d.txt"];
+        for q in [names.clone(), Query { masks: "*.txt".into(), ..text("needle") }] {
+            let (mut found, skipped) = finished(params(q));
+            found.sort_by_key(|f| f.len());
+            assert_eq!(found, way);
+            assert_eq!(skipped.len(), 1);
+            assert!(skipped[0].path.ends_with("d.zip") && skipped[0].why.contains('3'), "{skipped:?}");
+        }
+        let mut p = params(names.clone());
+        p.limits.depth = 9;
+        let (found, skipped) = finished(p);
+        assert!(found.len() == 5 && skipped.is_empty() && found.iter().any(|f| f.ends_with("d.zip/deep/needle.txt")));
+        // What was found before the limit stays.
+        for limit in 0..3 {
+            let mut p = params(names.clone());
+            match limit {
+                0 => p.limits.files = 3,
+                1 => p.limits.bytes = 700,
+                _ => p.limits.time = Duration::ZERO,
+            }
+            let (found, skipped) = finished(p);
+            assert!((1..4).contains(&found.len()) && found.contains(&"a.txt".to_string()), "{limit}: {found:?}");
+            assert_eq!(skipped.len(), 1, "{limit}: {skipped:?}");
+        }
+        // A panel can show such a place, and a file in it can be unpacked.
+        let file = t.path().join("all.zip");
+        let place = Location::Archive { file: file.clone(), inner: "a.zip/b.zip".into() };
+        let list = crate::vfs::list(&place, false, &AtomicBool::new(false)).unwrap();
+        assert!(list.iter().any(|e| e.path == Path::new("a.zip/b.zip/c.txt")), "{list:?}");
+        assert_eq!(archive::stats(&file, "a.zip", &["a.zip/b.txt".into()]).unwrap(), (1, 6));
+        assert!(archive::is_nested(&file, "a.zip") && !archive::is_nested(&file, "a.txt"));
     }
 
     #[test]

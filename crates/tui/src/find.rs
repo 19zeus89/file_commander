@@ -188,7 +188,15 @@ impl Find {
                         let base = inner.rsplit_once('/').map_or("", |i| i.0).to_string();
                         app.unpack_from(f.path, base, inner.into(), |app, p| app.view(&p));
                     }
-                    Some(_) => app.info(&tr("Not supported"), tr("This does not work inside an archive.")),
+                    Some(inner) if commander_core::archive::is_changeable(&f.path, &inner) => {
+                        let base = inner.rsplit_once('/').map_or("", |i| i.0).to_string();
+                        let file = f.path.clone();
+                        app.unpack_from(f.path, base, inner.clone().into(), |app, p| app.edit_copy(file, inner, p));
+                    }
+                    Some(_) => app.info(
+                        &tr("Not supported"),
+                        tr("Only zip archives can be changed, and only if they are not in another archive."),
+                    ),
                     None if name == "F3" => app.view(&f.path),
                     None => app.edit(&f.path),
                 }

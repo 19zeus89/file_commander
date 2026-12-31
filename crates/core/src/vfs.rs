@@ -158,7 +158,10 @@ pub fn list(loc: &Location, flat: bool, cancel: &AtomicBool) -> io::Result<Vec<E
             }
         }
         Location::Archive { file, inner } => {
-            out.extend(archive::index(file)?.list(inner));
+            // Another archive may be on the way.
+            let (last, way, rest) = archive::reach(file, inner, cancel)?;
+            let list = archive::index(&last)?.list(&rest).into_iter();
+            out.extend(list.map(|e| if way.is_empty() { e } else { Entry { path: Path::new(&way).join(e.path), ..e } }));
         }
         Location::Results { items, .. } => {
             // The user has looked for them, so they are always shown.
@@ -167,6 +170,11 @@ pub fn list(loc: &Location, flat: bool, cancel: &AtomicBool) -> io::Result<Vec<E
         }
     }
     Ok(out)
+}
+
+/// The archive that is shown in a place: `inner` may lead into others.
+pub fn last_archive(file: &Path, inner: &str) -> io::Result<PathBuf> {
+    archive::reach(file, inner, &AtomicBool::new(false)).map(|r| r.0)
 }
 
 fn list_flat(

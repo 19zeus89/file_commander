@@ -389,6 +389,7 @@ fn unpack(file: &Path, picks: &[&str], base: &str, dest: PathBuf) -> Job {
         picks: picks.iter().map(|s| s.to_string()).collect(),
         dest,
         exists: Exists::Ask,
+        moving: false,
     }
 }
 
@@ -397,7 +398,7 @@ fn archives_round_trip() {
     for ext in archive::PACK_FORMATS.iter().chain(&["tar.bz2"]) {
         let d = Dir::new();
         let sources = tree(&d);
-        let file = pack(&d, &sources, &format!("a.{ext}"), PackOptions { level: 1, password: None });
+        let file = pack(&d, &sources, &format!("a.{ext}"), PackOptions { level: 1, password: None, ..Default::default() });
         let idx = archive::index(&file).unwrap();
         let names: Vec<String> = idx.list("dir").iter().map(|e| e.name.clone()).collect();
         assert_eq!(names, ["sub", "имя.txt"], "{ext}");
@@ -435,12 +436,257 @@ fn zip_is_edited_in_place() {
     assert!(!d.has("out/dir/sub"));
 }
 
+fn listed(file: &Path) -> Vec<String> {
+    let mut all: Vec<String> = archive::index(file).unwrap().items.iter().map(|i| i.path.clone()).collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn folders_and_names_in_a_zip() {
+    let d = Dir::new();
+    let sources = tree(&d);
+    let file = pack(&d, &sources, "a.zip", PackOptions::default());
+    let before = listed(&file);
+    let change = |change: archive::Change| Op::spawn(Job::ChangeArchive { file: file.clone(), change }).wait();
+    let folder = |p: &str| archive::Change { folders: vec![p.into()], ..Default::default() };
+    let rename = |a: &str, b: &str| archive::Change { rename: vec![(a.into(), b.into())], ..Default::default() };
+    ok(change(folder("dir/новая")));
+    // A folder with all that is in it.
+    ok(change(rename("dir/sub", "dir/other")));
+    ok(change(rename("dir/имя.txt", "dir/Имя.txt")));
+    let new: Vec<String> = before.iter().map(|p| p.replace("dir/sub", "dir/other").replace("имя", "Имя")).chain(["dir/новая".into()]).collect();
+    let now = listed(&file);
+    assert!(new.iter().all(|p| now.contains(p)) && now.len() == new.len(), "{now:?}");
+    ok(Op::spawn(unpack(&file, &[], "", d.p("out"))).wait());
+    assert_eq!((d.get("out/dir/Имя.txt"), d.get("out/dir/other/b.bin").len()), ("text".into(), 1_000_000));
+    assert!(d.p("out/dir/новая").is_dir());
+    // What cannot be done changes nothing.
+    let bytes = fs::read(&file).unwrap();
+    for bad in [folder("DIR/Other"), folder("dir/other/B.bin"), rename("dir/other", "dir/имя.txt"), rename("dir/other", "../x"), folder("")] {
+        let p = change(bad.clone());
+        assert_eq!(p.errors.len(), 1, "{bad:?}");
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
+    assert_eq!(fs::read_dir(d.p("")).unwrap().count(), 3, "nothing is left over");
+}
+
+#[test]
+fn moving_out_of_a_zip() {
+    let d = Dir::new();
+    let sources = tree(&d);
+    let file = pack(&d, &sources, "a.zip", PackOptions::default());
+    let out = |exists, to: &str| Job::Extract {
+        file: file.clone(),
+        base: String::new(),
+        picks: vec!["dir".into()],
+        dest: d.p(to),
+        exists,
+        moving: true,
+    };
+    let before = listed(&file);
+    // One name is taken there and is skipped, so it stays in the archive.
+    d.put("out/dir/имя.txt", "own");
+    let p = Op::spawn(out(Exists::Skip, "out")).wait();
+    assert!(p.errors.is_empty() && !p.notes.is_empty(), "{p:?}");
+    assert_eq!((d.get("out/dir/имя.txt"), d.get("out/dir/sub/b.bin").len()), ("own".into(), 1_000_000));
+    let now = listed(&file);
+    assert!(now.contains(&"dir/имя.txt".into()) && !now.iter().any(|p| p.starts_with("dir/sub")), "{now:?}");
+    ok(Op::spawn(out(Exists::Ask, "rest")).wait());
+    assert_eq!(d.get("rest/dir/имя.txt"), "text");
+    let left: Vec<String> = before.into_iter().filter(|p| !p.starts_with("dir")).collect();
+    assert_eq!(listed(&file), left);
+}
+
+#[test]
+fn a_secret_file_stays_secret() {
+    let d = Dir::new();
+    let src = d.put("s/secret.txt", "secret");
+    let file = pack(&d, &[src], "a.zip", PackOptions { level: 1, password: Some("пароль".into()), ..Default::default() });
+    // The archive knows the password only when the user has told it.
+    let new = d.put("n/secret.txt", "changed");
+    let job = |options| Job::Pack { sources: vec![new.clone()], target: file.clone(), prefix: String::new(), options, moving: false };
+    let p = Op::spawn(job(PackOptions::default())).wait();
+    assert_eq!(p.errors.len(), 1);
+    archive::set_password(&file, "пароль");
+    ok(Op::spawn(job(PackOptions::default())).wait());
+    ok(Op::spawn(unpack(&file, &[], "", d.p("out"))).wait());
+    assert_eq!(d.get("out/secret.txt"), "changed");
+    let copy = d.p("copy.zip");
+    fs::copy(&file, &copy).unwrap();
+    let p = talk(unpack(&copy, &[], "", d.p("out2")), &[Answer::Cancel]);
+    assert!(p.cancelled && !d.has("out2/secret.txt"));
+}
+
+#[test]
+fn what_an_archive_will_have() {
+    let d = Dir::new();
+    tree(&d);
+    let a = d.put("x/one/same.txt", "1");
+    let b = d.put("x/two/same.txt", "2");
+    let c = d.put("x/two/deep/Same.txt", "3");
+    let all = [a.clone(), b.clone(), d.p("x/two/deep")];
+    use archive::Folders;
+    // From different folders: the way from the common one is kept.
+    assert_eq!(archive::names_inside(&all, Folders::Kept), ["one/same.txt", "two/same.txt", "two/deep"]);
+    assert_eq!(archive::names_inside(&[b.clone(), d.p("x/two/deep")], Folders::Kept), ["same.txt", "deep"]);
+    let full = archive::names_inside(&all[..1], Folders::All).remove(0);
+    assert!(full.ends_with("/x/one/same.txt") && !full.contains(':') && !full.starts_with('/'), "{full}");
+    let (names, more, changed) = archive::preview(&all, Folders::None, 2);
+    assert_eq!((names.len(), more, changed), (2, 1, 2));
+    let with = |folders| PackOptions { folders, ..Default::default() };
+    let kept = pack(&d, &all, "kept.zip", with(Folders::Kept));
+    assert_eq!(listed(&kept), ["one/same.txt", "two/deep", "two/deep/Same.txt", "two/same.txt"]);
+    let flat = d.p("flat.zip");
+    let job = Job::Pack { sources: all.to_vec(), target: flat.clone(), prefix: String::new(), options: with(Folders::None), moving: false };
+    let p = Op::spawn(job).wait();
+    assert!(p.errors.is_empty() && p.notes.len() == 2);
+    assert_eq!(listed(&flat).len(), 3);
+    assert!(listed(&flat).contains(&"same.txt".into()) && c.exists());
+}
+
+#[test]
+fn an_archive_for_each() {
+    let d = Dir::new();
+    let sources = vec![d.put("s/a.txt", "a"), d.put("s/a.doc", "b"), d.put("s/dir/x", "c").parent().unwrap().to_path_buf()];
+    let names = archive::names_of_each(&sources, 0);
+    assert_eq!(names, ["a.zip", "a (2).zip", "dir.zip"]);
+    let pairs: Vec<_> = sources.iter().cloned().zip(names.iter().map(|n| d.p(n))).collect();
+    let job = |moving| Job::PackEach { pairs: pairs.clone(), options: PackOptions::default(), moving };
+    ok(Op::spawn(job(false)).wait());
+    assert_eq!((listed(&d.p("a.zip")), listed(&d.p("a (2).zip"))), (vec!["a.txt".into()], vec!["a.doc".into()]));
+    assert_eq!(listed(&d.p("dir.zip")), ["dir", "dir/x"]);
+    // The archives are there now: nothing happens to them without an answer.
+    let old = fs::read(d.p("a.zip")).unwrap();
+    d.put("s/a.txt", "new");
+    let p = talk(job(true), &[Answer::Exists(Exists::Skip, false), Answer::Exists(Exists::Overwrite, false), Answer::Append]);
+    assert!(p.errors.is_empty(), "{:?}", p.errors);
+    assert_eq!(fs::read(d.p("a.zip")).unwrap(), old);
+    // Only what has got into an archive is deleted.
+    assert!(d.has("s/a.txt") && !d.has("s/a.doc") && !d.has("s/dir"));
+    // Another format cannot grow, so it is asked about as a whole.
+    d.put("b.7z", "old");
+    let one = Job::Pack { sources: vec![d.p("s/a.txt")], target: d.p("b.7z"), prefix: String::new(), options: PackOptions::default(), moving: false };
+    ok(talk(one, &[Answer::Exists(Exists::Overwrite, false)]));
+    assert_eq!(listed(&d.p("b.7z")), ["a.txt"]);
+}
+
+#[test]
+fn names_in_old_encodings() {
+    let d = Dir::new();
+    // A list and a file named by the DOS of the time.
+    let (name, _, _) = encoding_rs::IBM866.encode("Привет.txt");
+    let mut w = zip::ZipWriter::new(fs::File::create(d.p("old.zip")).unwrap());
+    let plain = "x".repeat(name.len());
+    w.start_file(plain.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+    std::io::Write::write_all(&mut w, b"data").unwrap();
+    w.finish().unwrap();
+    let bytes = fs::read(d.p("old.zip")).unwrap();
+    let at: Vec<usize> = (0..bytes.len() - plain.len()).filter(|i| bytes[*i..].starts_with(plain.as_bytes())).collect();
+    let mut bytes = bytes;
+    at.iter().for_each(|i| bytes[*i..*i + name.len()].copy_from_slice(&name));
+    fs::write(d.p("old.zip"), &bytes).unwrap();
+    let file = d.p("old.zip");
+    let choose = |name: &str| archive::set_names(&file, archive::NAME_ENCODINGS.iter().position(|e| *e == name).unwrap());
+    assert!(archive::index(&file).unwrap().unsure);
+    choose("IBM866");
+    assert_eq!(listed(&file), ["Привет.txt"]);
+    choose("windows-1251");
+    assert_ne!(listed(&file), ["Привет.txt"]);
+    choose("IBM866");
+    ok(Op::spawn(unpack(&file, &[], "", d.p("out"))).wait());
+    assert_eq!(d.get("out/Привет.txt"), "data");
+    // A change of another file leaves the name as it was stored.
+    ok(Op::spawn(Job::ChangeArchive { file: file.clone(), change: archive::Change { folders: vec!["new".into()], ..Default::default() } }).wait());
+    let now = fs::read(&file).unwrap();
+    assert!(now.windows(name.len()).any(|w| w == &name[..]));
+    assert_eq!(listed(&file), ["new", "Привет.txt"]);
+}
+
+/// Names that differ only in the letters are one file on Windows.
+#[test]
+fn two_names_for_one_file() {
+    let d = Dir::new();
+    let mut w = zip::ZipWriter::new(fs::File::create(d.p("a.zip")).unwrap());
+    for (name, text) in [("a.txt", "one"), ("A.txt", "two")] {
+        w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut w, text.as_bytes()).unwrap();
+    }
+    w.finish().unwrap();
+    let job = Job::Extract { file: d.p("a.zip"), base: String::new(), picks: vec![], dest: d.p("out"), exists: Exists::Overwrite, moving: false };
+    let p = Op::spawn(job).wait();
+    assert!(p.errors.is_empty());
+    let mut all: Vec<String> = fs::read_dir(d.p("out")).unwrap().map(|e| fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+    all.sort();
+    assert_eq!(all, ["one", "two"]);
+}
+
+/// The images are packed, and unpacking them is a test, too. Only that of UDF is read
+/// without the library of the system.
+#[test]
+fn images_of_discs() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let long = "папка/Длинное имя файла с пробелами, которое не вошло бы.txt";
+    let all = ["empty.txt", "readme.txt", "папка", "папка/copy.txt", "папка/deep", "папка/deep/big.txt", long];
+    let mut kinds = vec!["udf102", "udf250", "bridge"];
+    if cfg!(any(windows, target_os = "macos")) {
+        kinds.push("joliet");
+    }
+    for kind in kinds {
+        let d = Dir::new();
+        ok(Op::spawn(unpack(&data.join(format!("{kind}.iso.xz")), &[], "", d.p(""))).wait());
+        let file = d.p(&format!("{kind}.iso"));
+        let mut expected = all.map(String::from);
+        expected.sort();
+        // The older system has room for 64 letters.
+        assert_eq!(listed(&file), expected, "{kind}");
+        ok(Op::spawn(unpack(&file, &[], "", d.p("out"))).wait());
+        assert_eq!((d.get("out/readme.txt"), d.get("out/папка/copy.txt")), ("hello".into(), "hello".into()), "{kind}");
+        assert_eq!((d.get(&format!("out/{long}")), d.get("out/empty.txt")), ("text".into(), String::new()), "{kind}");
+        assert_eq!(d.get("out/папка/deep/big.txt"), "0123456789abcdef".repeat(20000), "{kind}");
+        assert_eq!(archive::index(&file).unwrap().stats(&[]), (5, 320_014), "{kind}");
+        assert!(ok(Op::spawn(Job::TestArchives(vec![file.clone()])).wait()).report.is_some());
+        // Without the end it cannot be read, and nothing stops the program.
+        let bytes = fs::read(&file).unwrap();
+        for cut in [40_000, 200_000, bytes.len() / 2] {
+            fs::write(d.p("cut.iso"), &bytes[..cut]).unwrap();
+            let p = Op::spawn(Job::TestArchives(vec![d.p("cut.iso")])).wait();
+            assert!(!p.errors.is_empty(), "{kind} {cut}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn cabinets() {
+    let d = Dir::new();
+    d.put("s/one.txt", &"text ".repeat(5000));
+    d.put("s/two.bin", "2");
+    let list = format!(".Set CabinetNameTemplate=a.cab\n.Set DiskDirectoryTemplate={0}\n.Set Cabinet=on\n.Set Compress=on\n.Set DestinationDir=in\n\"{0}\\s\\one.txt\"\n\"{0}\\s\\two.bin\"\n", d.p("").display());
+    let list = d.put("list.ddf", &list);
+    let made = std::process::Command::new("makecab").arg("/F").arg(&list).current_dir(d.p("")).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stdout));
+    let file = d.p("a.cab");
+    assert_eq!(listed(&file), ["in/one.txt", "in/two.bin"]);
+    ok(Op::spawn(unpack(&file, &["in/one.txt"], "in", d.p("out"))).wait());
+    assert_eq!(d.get("out/one.txt"), "text ".repeat(5000));
+    assert!(!d.has("out/two.bin"));
+    assert!(ok(Op::spawn(Job::TestArchives(vec![file.clone()])).wait()).report.is_some());
+    // It is damaged, but it was a cabinet.
+    let mut bytes = fs::read(&file).unwrap();
+    let end = bytes.len() - 20;
+    bytes[end] ^= 0xff;
+    fs::write(d.p("bad.cab"), bytes).unwrap();
+    let p = Op::spawn(Job::TestArchives(vec![d.p("bad.cab")])).wait();
+    assert!(p.errors.len() == 1 && p.errors[0].contains("CAB"), "{:?}", p.errors);
+}
+
 #[test]
 fn passwords() {
     for ext in ["zip", "7z"] {
         let d = Dir::new();
         let src = d.put("secret.txt", "secret");
-        let opt = PackOptions { level: 1, password: Some("пароль".into()) };
+        let opt = PackOptions { level: 1, password: Some("пароль".into()), ..Default::default() };
         let file = pack(&d, &[src], &format!("a.{ext}"), opt);
         let job = unpack(&file, &[], "", d.p("out"));
         let p = talk(
@@ -598,7 +844,7 @@ fn broken_archives_are_told_in_our_words() {
             d.put("out/s/a", "old");
             let jobs = [
                 Job::TestArchives(vec![file.clone()]),
-                Job::Extract { file: file.clone(), base: String::new(), picks: vec![], dest: d.p("out"), exists: Exists::Skip },
+                Job::Extract { file: file.clone(), base: String::new(), picks: vec![], dest: d.p("out"), exists: Exists::Skip, moving: false },
             ];
             for (i, job) in jobs.into_iter().enumerate() {
                 let p = Op::spawn(job).wait();

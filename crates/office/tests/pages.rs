@@ -152,6 +152,40 @@ fn slides() {
     assert_eq!(pixel(&doc, 1, 5, 5), [0, 255, 0]);
 }
 
+/// A text without a place in the file is shown where there is room for it.
+#[test]
+fn texts_without_a_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let rels = |id: &str, kind: &str, target: &str| format!("<Relationship Id=\"{id}\" Type=\"x/{kind}\" Target=\"{target}\"/>");
+    let shape = |props: &str, text: &str| {
+        format!("<p:sp>{props}<p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz=\"2000\"/><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>")
+    };
+    let title = "<p:nvSpPr><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr/>";
+    let there = "<p:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"9144000\" cy=\"1270000\"/></a:xfrm></p:spPr>";
+    let slide = |shapes: &str| format!("<p:sld><p:cSld><p:spTree>{shapes}</p:spTree></p:cSld></p:sld>");
+    let first = slide(&(shape(there, "Placed") + &shape(title, "Title") + &shape("<p:spPr/>", "Free")));
+    let second = slide(&shape(there, "Fine"));
+    let main = r#"<p:presentation><p:sldIdLst><p:sldId id="1" r:id="rId1"/><p:sldId id="2" r:id="rId2"/></p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/></p:presentation>"#;
+    let links = format!("<Relationships>{}{}</Relationships>", rels("rId1", "slide", "slides/slide1.xml"), rels("rId2", "slide", "slides/slide2.xml"));
+    let top = format!("<Relationships>{}</Relationships>", rels("rId1", "officeDocument", "ppt/presentation.xml"));
+    let path = zip(
+        &dir,
+        "a.pptx",
+        &[
+            ("_rels/.rels", top.as_bytes()),
+            ("ppt/presentation.xml", main.as_bytes()),
+            ("ppt/_rels/presentation.xml.rels", links.as_bytes()),
+            ("ppt/slides/slide1.xml", first.as_bytes()),
+            ("ppt/slides/slide2.xml", second.as_bytes()),
+        ],
+    );
+    assert_eq!(pages(&path, Kind::Slides, &|| false).unwrap().guessed, [1]);
+    let doc = open(path, Kind::Slides);
+    let words = text(&doc, 0);
+    let lines: Vec<&str> = words.split_whitespace().collect();
+    assert_eq!((lines, text(&doc, 1).as_str()), (vec!["Placed", "Title", "Free"], "Fine"));
+}
+
 #[test]
 fn a_presentation_without_slides() {
     let dir = tempfile::tempdir().unwrap();

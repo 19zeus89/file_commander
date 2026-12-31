@@ -220,6 +220,15 @@ impl Record {
             }
             Job::Extract { file, dest, .. } => (Kind::Other, "Extracting", file.clone(), 1, dest.clone()),
             Job::Pack { sources, target, .. } => (Kind::Other, "Packing", first(sources), sources.len(), target.clone()),
+            Job::PackEach { pairs, .. } => {
+                let from: Vec<PathBuf> = pairs.iter().take(1).map(|p| p.0.clone()).collect();
+                let to = pairs.first().and_then(|p| fs::parent(&p.1)).map_or_else(none, Path::to_path_buf);
+                (Kind::Other, "Packing", first(&from), pairs.len(), to)
+            }
+            Job::ChangeArchive { file, change } => {
+                let what = if change.rename.is_empty() { "Creating a folder" } else { "Renaming" };
+                (Kind::Other, what, file.clone(), change.rename.len() + change.folders.len(), none())
+            }
             Job::DeleteInArchive { file, picks } => (Kind::Other, "Deleting", file.clone(), picks.len(), none()),
             Job::Split { file, dest, .. } => (Kind::Other, "Splitting", file.clone(), 1, dest.clone()),
             Job::Combine { first, target } => (Kind::Other, "Combining", first.clone(), 1, target.clone()),

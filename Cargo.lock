@@ -1225,6 +1225,7 @@ checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 name = "commander-core"
 version = "0.1.0"
 dependencies = [
+ "aes 0.9.4",
  "arboard",
  "bzip2",
  "chardetng",
@@ -1237,6 +1238,7 @@ dependencies = [
  "filetime",
  "flate2",
  "libc",
+ "libloading",
  "lzma-rust2",
  "md-5",
  "memchr",
