@@ -635,7 +635,7 @@ impl App {
             .map(|d| DriveInfo {
                 label: d.label.as_str().into(),
                 tip: drive_tip(d).into(),
-                removable: matches!(d.kind, DriveKind::Removable | DriveKind::Disc),
+                removable: d.kind == DriveKind::Removable,
                 active: here.as_ref() == Some(&d.path),
                 computer: match d.kind {
                     DriveKind::Remote => crate::computers::status_number(&d.label),
@@ -643,6 +643,7 @@ impl App {
                     DriveKind::Phone => 5,
                     DriveKind::Network => 6,
                     DriveKind::Share => 8,
+                    DriveKind::Disc => 9,
                     _ => 0,
                 },
             })

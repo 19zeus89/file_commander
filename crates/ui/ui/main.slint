@@ -219,6 +219,10 @@ export component MainWindow inherits Window {
     icon: Icons.app;
     min-width: 640px;
     min-height: 400px;
+    // Must not depend on what is shown, such as a long path: after every change the
+    // window library sets the size again and adds the height of the title bar to it.
+    preferred-width: 1240px;
+    preferred-height: 780px;
     background: Theme.window;
     default-font-size: 13px;
     default-font-family: Theme.font;

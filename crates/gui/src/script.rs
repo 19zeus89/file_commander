@@ -73,6 +73,9 @@ pub fn start(app: &Rc<App>) {
         if !matches!(word, "shot" | "size" | "quit") {
             for side in 0..2 {
                 let dir = app.location(side).work_dir();
+                // A drive made of an image of the check is as good as its folder.
+                #[cfg(windows)]
+                let dir = commander_core::image::image_of(&dir).unwrap_or(dir);
                 let inside = fs::is_remote(&dir)
                     || commander_core::network::place(&dir).is_some()
                     || dir.canonicalize().is_ok_and(|d| d.starts_with(&root));
