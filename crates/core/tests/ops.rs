@@ -36,8 +36,7 @@ fn copy(sources: &[PathBuf], dest: &Path, exists: Exists, moving: bool) -> Job {
         dest: dest.to_path_buf(),
         rename: None,
         exists,
-        moving,
-    }
+        moving, options: Default::default() }
 }
 
 fn ok(p: Progress) -> Progress {
@@ -127,7 +126,7 @@ fn moves_and_merges() {
     d.put("s/dir/b", "2");
     d.put("t/dir/a", "old");
     let job = copy(&[d.p("s/dir")], &d.p("t"), Exists::Ask, true);
-    ok(talk(job, &[Answer::Exists(Exists::Skip, false)]));
+    ok(talk(job, &[Answer::Merge, Answer::Exists(Exists::Skip, false)]));
     // The skipped file keeps its directory alive.
     assert_eq!((d.get("s/dir/a").as_str(), d.has("s/dir/b")), ("1", false));
     assert_eq!((d.get("t/dir/a").as_str(), d.get("t/dir/b").as_str()), ("old", "2"));
@@ -145,8 +144,7 @@ fn renames_by_mask_and_case() {
         dest: d.p(""),
         rename: Some(rename.into()),
         exists: Exists::Ask,
-        moving,
-    };
+        moving, options: Default::default() };
     ok(Op::spawn(job("*.bak", false)).wait());
     assert_eq!(d.get("a.bak"), "x");
     ok(Op::spawn(job("A.TXT", true)).wait());
@@ -196,7 +194,7 @@ fn many_files() {
     }
     // Through all files, because the folder is there.
     d.put("m/s/new", "x");
-    let p = ok(Op::spawn(copy(&[d.p("t/s")], &d.p("m"), Exists::Ask, true)).wait());
+    let p = ok(Op::spawn(copy(&[d.p("t/s")], &d.p("m"), Exists::Overwrite, true)).wait());
     assert_eq!((p.files_done, d.has("t/s"), d.has("t")), (400, false, true));
     assert!((0..400).all(|i| d.get(&format!("m/s/{}/{}/{i}", i % 5, i % 3)) == format!("text {i}")));
     // One file that stays keeps the folders above it, and only them.
@@ -306,7 +304,7 @@ fn junctions() {
     check(d.p("t/s"));
     // Through all files, and as a whole.
     fs::create_dir_all(d.p("m/s")).unwrap();
-    ok(Op::spawn(copy(&[d.p("t/s")], &d.p("m"), Exists::Ask, true)).wait());
+    ok(Op::spawn(copy(&[d.p("t/s")], &d.p("m"), Exists::Overwrite, true)).wait());
     check(d.p("m/s"));
     assert!(!d.has("t/s"));
     ok(Op::spawn(copy(&[d.p("m/s")], &d.p("n"), Exists::Ask, true)).wait());
@@ -336,7 +334,8 @@ fn files_over_links() {
     if let Err(e) = std::os::windows::fs::symlink_file(&target, d.p("t/a")) {
         return println!("no right to make links, not checked: {e}");
     }
-    ok(Op::spawn(copy(&[d.p("s/a")], &d.p("t"), Exists::Overwrite, false)).wait());
+    // "Overwrite" is meant for files, a link is something else.
+    ok(talk(copy(&[d.p("s/a")], &d.p("t"), Exists::Overwrite, false), &[Answer::Replace]));
     assert_eq!((d.get("out/guard"), d.get("t/a")), ("precious".into(), "new".into()));
     assert!(!fs::symlink_metadata(d.p("t/a")).unwrap().is_symlink());
     assert_eq!(fs::read_dir(d.p("t")).unwrap().count(), 1);

@@ -58,7 +58,7 @@ impl Lab {
 }
 
 fn job(from: &[PathBuf], to: PathBuf, moving: bool) -> Job {
-    Job::Copy { sources: from.to_vec(), dest: to, rename: None, exists: Exists::Ask, moving }
+    Job::Copy { sources: from.to_vec(), dest: to, rename: None, exists: Exists::Ask, moving, options: Default::default() }
 }
 
 fn talk(job: Job, mut answer: impl FnMut(&Question) -> Answer) -> Progress {
@@ -86,6 +86,9 @@ fn quiet(job: Job) {
 
 /// The first button.
 fn usual(q: &Question) -> Answer {
+    if matches!(q, Question::FolderExists { .. }) {
+        return Answer::Merge;
+    }
     assert!(matches!(q, Question::InnerLinks { .. }), "{q:?}");
     q.buttons().remove(0).1
 }
@@ -111,7 +114,7 @@ fn moving_and_renaming_keep_the_connection() {
                 0 => quiet(job(&[l.p("L/box")], l.p("R"), true)),
                 1 => {
                     l.put("R/box/data/other", "old");
-                    quiet(job(&[l.p("L/box")], l.p("R"), true));
+                    clean(talk(job(&[l.p("L/box")], l.p("R"), true), usual));
                 }
                 2 => quiet(Job::Rename(vec![(l.p("L/box"), l.p("L/735"))])),
                 _ => {
@@ -295,8 +298,7 @@ fn stopped_on_the_way() {
     l.put("L/last/same", "new");
     l.put("R/last/same", "old");
     let p = talk(job(&[l.p("L/box"), l.p("L/last")], l.p("R"), true), |q| {
-        assert!(matches!(q, Question::FileExists { .. }), "{q:?}");
-        Answer::Cancel
+        if matches!(q, Question::FileExists { .. }) { Answer::Cancel } else { usual(q) }
     });
     assert!(p.cancelled, "{p:?}");
     let report = p.report.unwrap();

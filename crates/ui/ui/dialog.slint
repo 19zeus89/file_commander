@@ -1,9 +1,9 @@
-import { Button, CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ScrollView, TextEdit } from "std-widgets.slint";
 import { Keys, Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Icon } from "widgets.slint";
 
-export enum FieldKind { text, password, check, combo, note }
+export enum FieldKind { text, area, password, check, combo, note }
 
 export struct Field {
     kind: FieldKind,
@@ -12,6 +12,15 @@ export struct Field {
     checked: bool,
     options: [string],
     index: int,
+    // It is there, but not needed yet.
+    hidden: bool,
+}
+
+// One of two things that are shown beside each other.
+export struct DialogSide {
+    title: string,
+    path: string,
+    detail: string,
 }
 
 export struct DialogState {
@@ -20,6 +29,7 @@ export struct DialogState {
     message: string,
     // Long texts scroll and use a fixed-width font.
     report: string,
+    sides: [DialogSide],
     buttons: [string],
     // The first button is dangerous (deletes something).
     danger: bool,
@@ -150,6 +160,43 @@ export component ContentDialog inherits Rectangle {
                             color: Theme.text;
                             wrap: word-wrap;
                         }
+                        if root.state.sides.length > 0: HorizontalLayout {
+                            spacing: 12px;
+                            for s in root.state.sides: Rectangle {
+                                horizontal-stretch: 1;
+                                preferred-width: 0px;
+                                border-radius: 4px;
+                                background: Theme.card;
+                                border-width: 1px;
+                                border-color: Theme.control-border;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 6px;
+                                    alignment: start;
+                                    property <length> room: (box.width - 48px - 12px) / 2 - 24px;
+                                    Text {
+                                        text: s.title;
+                                        font-size: 12px;
+                                        color: Theme.text-secondary;
+                                    }
+                                    Text {
+                                        width: room;
+                                        text: s.path;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        width: room;
+                                        text: s.detail;
+                                        font-size: 13px;
+                                        color: Theme.text;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
                         if root.state.message != "": Text {
                             text: root.state.message;
                             font-size: 14px;
@@ -179,47 +226,63 @@ export component ContentDialog inherits Rectangle {
                                 }
                             }
                         }
-                        for f[i] in root.fields: VerticalLayout {
-                            spacing: 4px;
-                            if f.label != "" && f.kind != FieldKind.check: Text {
-                                text: f.label;
-                                // Known at once, or the lines of a long path are counted wrongly.
-                                width: box.width - 48px;
-                                font-size: 13px;
-                                color: f.kind == FieldKind.note ? Theme.text-secondary : Theme.text;
-                                wrap: word-wrap;
-                            }
-                            if f.kind == FieldKind.text || f.kind == FieldKind.password: LineEdit {
-                                // No binding: typing would break it, and the program may still
-                                // have to change the text because of another field.
-                                property <string> given: f.value;
-                                changed has-focus => { if (self.has-focus) { root.reveal(self.absolute-position.y, self.height); } }
-                                changed given => { if (self.text != self.given) { self.text = self.given; } }
-                                input-type: f.kind == FieldKind.password ? InputType.password : InputType.text;
-                                init => {
-                                    self.text = f.value;
-                                    if (root.first-input == -1 || root.first-input == i) {
-                                        root.first-input = i;
-                                        self.focus();
-                                        self.select-all();
-                                    }
+                        if root.fields.length > 0: VerticalLayout {
+                            for f[i] in root.fields: VerticalLayout {
+                                spacing: 4px;
+                                // No gap where nothing is.
+                                padding-top: i == 0 || f.hidden ? 0px : 12px;
+                                if !f.hidden && f.label != "" && f.kind != FieldKind.check: Text {
+                                    text: f.label;
+                                    // Known at once, or the lines of a long path are counted wrongly.
+                                    width: box.width - 48px;
+                                    font-size: 13px;
+                                    color: f.kind == FieldKind.note ? Theme.text-secondary : Theme.text;
+                                    wrap: word-wrap;
                                 }
-                                edited(t) => { root.edited(i, t); }
-                                accepted => { root.pressed(0); }
-                            }
-                            if f.kind == FieldKind.check: CheckBox {
-                                text: f.label;
-                                checked: f.checked;
-                                changed has-focus => { if (self.has-focus) { root.reveal(self.absolute-position.y, self.height); } }
-                                toggled => { root.toggled(i, self.checked); }
-                            }
-                            if f.kind == FieldKind.combo: ComboBox {
-                                model: f.options;
-                                changed has-focus => { if (self.has-focus) { root.reveal(self.absolute-position.y, self.height); } }
-                                property <int> given: f.index;
-                                changed given => { if (self.current-index != self.given) { self.current-index = self.given; } }
-                                init => { self.current-index = f.index; }
-                                selected => { root.chosen(i, self.current-index); }
+                                if !f.hidden && (f.kind == FieldKind.text || f.kind == FieldKind.password): LineEdit {
+                                    // No binding: typing would break it, and the program may still
+                                    // have to change the text because of another field.
+                                    property <string> given: f.value;
+                                    changed has-focus => { if (self.has-focus) { root.reveal(self.absolute-position.y, self.height); } }
+                                    changed given => { if (self.text != self.given) { self.text = self.given; } }
+                                    input-type: f.kind == FieldKind.password ? InputType.password : InputType.text;
+                                    init => {
+                                        self.text = f.value;
+                                        if (root.first-input == -1 || root.first-input == i) {
+                                            root.first-input = i;
+                                            self.focus();
+                                            self.select-all();
+                                        }
+                                    }
+                                    edited(t) => { root.edited(i, t); }
+                                    accepted => { root.pressed(0); }
+                                }
+                                if !f.hidden && f.kind == FieldKind.area: TextEdit {
+                                    height: 130px;
+                                    wrap: no-wrap;
+                                    changed has-focus => { if (self.has-focus) { root.reveal(self.absolute-position.y, self.height); } }
+                                    init => {
+                                        self.text = f.value;
+                                        self.focus();
+                                        // Behind the last letter.
+                                        self.set-selection-offsets(1000000, 1000000);
+                                    }
+                                    edited(t) => { root.edited(i, t); }
+                                }
+                                if !f.hidden && f.kind == FieldKind.check: CheckBox {
+                                    text: f.label;
+                                    checked: f.checked;
+                                    changed has-focus => { if (self.has-focus) { root.reveal(self.absolute-position.y, self.height); } }
+                                    toggled => { root.toggled(i, self.checked); }
+                                }
+                                if !f.hidden && f.kind == FieldKind.combo: ComboBox {
+                                    model: f.options;
+                                    changed has-focus => { if (self.has-focus) { root.reveal(self.absolute-position.y, self.height); } }
+                                    property <int> given: f.index;
+                                    changed given => { if (self.current-index != self.given) { self.current-index = self.given; } }
+                                    init => { self.current-index = f.index; }
+                                    selected => { root.chosen(i, self.current-index); }
+                                }
                             }
                         }
                     }

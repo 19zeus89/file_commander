@@ -101,6 +101,8 @@ commands! {
     "CmdHistory", "Command history", "Alt+F8", "Ctrl+Down";
     "RunTerm", "Terminal", "F9";
     "ConnectComputer", "Connect a computer over SSH";
+    "OperationHistory", "History of operations", "Ctrl+Shift+H";
+    "ExportList", "Save the list as a table (CSV)";
     "OpenInSystem", "Open the folder in the system file manager";
     "Exchange", "Swap panels", "Ctrl+U";
     "TargetEqualSource", "Show the same folder in the other panel", "Alt+Z";
@@ -115,6 +117,8 @@ commands! {
     "CopyNamesToClip", "Copy names as text", "Ctrl+Shift+X";
     "CopyFullNamesToClip", "Copy names with the path as text", "Ctrl+Shift+C";
     "CopyPathToClip", "Copy the path";
+    "CopyRelativeToClip", "Copy the path relative to the other panel";
+    "CopyNetworkToClip", "Copy the network path";
 
     "ViewHistoryPrev", "Back", "Alt+Left";
     "ViewHistoryNext", "Forward", "Alt+Right";
@@ -189,11 +193,11 @@ pub const MENUS: &[(&str, &[&str])] = &[
         "MarkPlus", "MarkMinus", "MarkInvert", "MarkMarkAll", "MarkUnmarkAll", "-", "MarkSameExt",
         "UnmarkSameExt", "-", "SaveSelection", "RestoreSelection", "-", "CompareDirectories", "-",
         "CopyToClipboard", "CutToClipboard", "PasteFromClipboard", "CopyNamesToClip",
-        "CopyFullNamesToClip", "CopyPathToClip",
+        "CopyFullNamesToClip", "CopyPathToClip", "CopyRelativeToClip", "CopyNetworkToClip",
     ]),
     ("Commands", &[
         "Search", "QuickFilter", "QuickSearch", "MultiRename", "SyncDirs", "CompareContents", "-",
-        "DirHotList", "DirHistory", "CmdHistory", "-", "CountDirContent", "RunTerm",
+        "DirHotList", "DirHistory", "CmdHistory", "OperationHistory", "-", "CountDirContent", "ExportList", "RunTerm",
         "OpenInSystem", "ConnectComputer", "-", "Exchange", "TargetEqualSource", "-",
         "Palette",
     ]),
@@ -950,7 +954,9 @@ impl App {
             }
 
             "Search" => crate::search::open(self),
-            "MultiRename" => crate::tools::open_rename(self),
+            "MultiRename" => crate::rename::open(self),
+            "OperationHistory" => crate::history::open(self),
+            "ExportList" => self.export_dialog(),
             "SyncDirs" => crate::tools::open_sync(self),
             "CompareContents" => crate::tools::compare_files(self),
             "Options" => crate::tools::open_settings(self, 0),
@@ -1031,6 +1037,8 @@ impl App {
                 });
                 self.copy_text(&names.join("\n"));
             }
+            "CopyRelativeToClip" => self.copy_relative_paths(),
+            "CopyNetworkToClip" => self.copy_network_paths(),
             "CopyPathToClip" => self.copy_text(&self.location(side).display()),
 
             "ViewHistoryPrev" => self.travel(side, -1),

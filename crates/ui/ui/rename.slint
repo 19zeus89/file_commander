@@ -1,0 +1,412 @@
+import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, SpinBox } from "std-widgets.slint";
+import { Keys, Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Card, Icon, ToolButton } from "widgets.slint";
+import { Cell, Label } from "tools.slint";
+
+export struct RenameForm {
+    name: string,
+    ext: string,
+    find: string,
+    replace: string,
+    // 0: the whole name, 1: without the extension, 2: only the extension
+    area: int,
+    regex: bool,
+    match-case: bool,
+    name-case: int,
+    ext-case: int,
+    start: string,
+    step: string,
+    width: int,
+}
+
+export struct RenameRow { old: string, new: string, error: string, changed: bool }
+// A button that writes something like "[N]", and what this gives for the first file.
+export struct RenamePart { title: string, code: string, example: string }
+// A set of rules: "[C] [N]" makes "1 photo.jpg".
+export struct RenameTemplate { title: string, detail: string }
+
+// A field that tells where its cursor is, so that something can be put there.
+component MaskEdit inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> label;
+    out property <int> cursor: input.cursor-position-byte-offset;
+    out property <int> anchor: input.anchor-position-byte-offset;
+    callback edited();
+    callback entered();
+    public function take(at: int) {
+        input.focus();
+        if (at < 0) { input.select-all(); }
+        else { input.set-selection-offsets(at, at); }
+    }
+
+    accessible-role: text-input;
+    accessible-label: root.label;
+    accessible-value <=> input.text;
+    height: 32px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.control-border;
+    background: Theme.field;
+    ContextMenuArea {
+        Menu {
+            MenuItem { title: @tr("Cut"); activated => { input.cut(); } }
+            MenuItem { title: @tr("Copy"); activated => { input.copy(); } }
+            MenuItem { title: @tr("Paste"); activated => { input.paste(); } }
+            MenuItem { title: @tr("Select all"); activated => { input.select-all(); } }
+        }
+        room := Rectangle {
+            x: 10px;
+            width: parent.width - 20px;
+            clip: true;
+            input := TextInput {
+                property <length> shift;
+                x: min(0px, max(room.width - self.width - self.text-cursor-width, self.shift));
+                width: max(room.width - self.text-cursor-width, self.preferred-width);
+                height: 100%;
+                color: Theme.text;
+                selection-background-color: Palette.selection-background;
+                selection-foreground-color: Palette.selection-foreground;
+                vertical-alignment: center;
+                single-line: true;
+                accessible-role: none;
+                cursor-position-changed(at) => {
+                    if (at.x + self.shift < 0px) { self.shift = -at.x; }
+                    else if (at.x + self.shift > room.width - self.text-cursor-width) { self.shift = room.width - at.x - self.text-cursor-width; }
+                }
+                changed has-focus => { if (self.has-focus) { root.entered(); } }
+                edited => { root.edited(); }
+            }
+        }
+    }
+}
+
+component Chip inherits Rectangle {
+    in property <RenamePart> part;
+    callback clicked <=> t.clicked;
+    accessible-role: button;
+    accessible-label: root.part.title;
+    accessible-action-default => { root.clicked(); }
+    height: 26px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Theme.control-border;
+    background: t.pressed ? Theme.pressed : t.has-hover ? Theme.hover : Theme.control;
+    Text {
+        width: parent.width - 8px;
+        text: root.part.title;
+        font-size: 12px;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    t := TouchArea {}
+    Tooltip { text: @markdown("\{root.part.code} → \{root.part.example}"); }
+}
+
+component TemplateRow inherits Rectangle {
+    in property <RenameTemplate> template;
+    in property <bool> removable;
+    callback clicked <=> t.clicked;
+    callback removed();
+    height: 30px;
+    border-radius: 4px;
+    background: t.has-hover || x.has-hover ? Theme.hover : transparent;
+    t := TouchArea {}
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 4px;
+        spacing: 10px;
+        Cell { text: root.template.title; horizontal-stretch: 1; preferred-width: 0px; }
+        Cell { text: root.template.detail; horizontal-stretch: 1; preferred-width: 0px; color: Theme.text-secondary; }
+        if root.removable: Rectangle { width: 26px; }
+    }
+    x := TouchArea {
+        visible: root.removable;
+        x: parent.width - 30px;
+        width: 26px;
+        Icon { size: 12px; source: Icons.close; tint: Theme.text-secondary; }
+        clicked => { root.removed(); }
+    }
+}
+
+export component RenameWindow inherits Window {
+    title: @tr("Multi-rename tool");
+    icon: Icons.app;
+    min-width: 920px;
+    min-height: 520px;
+    background: Theme.window;
+    default-font-size: 13px;
+    default-font-family: Theme.font;
+
+    in-out property <RenameForm> form;
+    in property <[RenameRow]> rows;
+    in property <[RenamePart]> parts;
+    in property <[RenameTemplate]> examples;
+    in property <[RenameTemplate]> templates;
+    in property <string> status;
+    in property <bool> valid;
+    in property <bool> undoable;
+    in-out property <int> current: -1;
+    // The name on which an expression is tried, and what it makes of it.
+    in-out property <string> sample;
+    in property <string> trial;
+    in property <bool> trial-wrong;
+    in-out property <string> template-name;
+    // Where the mark of the chosen field is; the extension is meant after it was
+    // used last.
+    in-out property <bool> into-ext;
+    out property <int> cursor: root.into-ext ? ext.cursor : name.cursor;
+    out property <int> anchor: root.into-ext ? ext.anchor : name.anchor;
+    in-out property <bool> templates-open;
+    callback changed();
+    callback insert(string);
+    callback run();
+    callback undo();
+    callback reset();
+    callback move(int);
+    // 0: by name, 1: by extension, 2: by size, 3: by date, 4: the other way round
+    callback sort(int);
+    callback take-example(int);
+    callback take-template(int);
+    callback remove-template(int);
+    callback save-template(string);
+    callback leave();
+
+    public function mark(at: int) {
+        if (root.into-ext) { ext.take(at); } else { name.take(at); }
+    }
+    public function show(i: int) {
+        root.current = i;
+        let y = i * 28px;
+        if (list.content-y + y < 0px) { list.content-y = -y; }
+        else if (list.content-y + y + 28px > list.visible-height) { list.content-y = list.visible-height - y - 28px; }
+    }
+
+    property <[string]> cases: [@tr("Unchanged"), @tr("UPPERCASE"), @tr("lowercase"), @tr("First letter"), @tr("Every Word")];
+
+    FocusScope {
+        capture-key-pressed(e) => {
+            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+        }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                if (root.templates-open) { root.templates-open = false; } else { root.leave(); }
+                return accept;
+            }
+            if (e.text == Key.F9) { root.run(); return accept; }
+            if (e.modifiers.alt && e.text == Key.UpArrow) { root.move(-1); return accept; }
+            if (e.modifiers.alt && e.text == Key.DownArrow) { root.move(1); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            HorizontalLayout {
+                spacing: 12px;
+                vertical-stretch: 0;
+                Card {
+                    horizontal-stretch: 3;
+                    min-width: 400px;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        alignment: start;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 3;
+                                spacing: 4px;
+                                Label { text: @tr("Name mask"); }
+                                name := MaskEdit {
+                                    label: @tr("Name mask");
+                                    text <=> root.form.name;
+                                    edited => { root.changed(); }
+                                    entered => { root.into-ext = false; }
+                                    init => { self.take(-1); }
+                                }
+                                ComboBox { model: root.cases; current-index <=> root.form.name-case; selected => { root.changed(); } }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                Label { text: @tr("Extension"); }
+                                ext := MaskEdit {
+                                    label: @tr("Extension");
+                                    text <=> root.form.ext;
+                                    edited => { root.changed(); }
+                                    entered => { root.into-ext = true; }
+                                }
+                                ComboBox { model: root.cases; current-index <=> root.form.ext-case; selected => { root.changed(); } }
+                            }
+                        }
+                        for line in ceil(root.parts.length / 4): HorizontalLayout {
+                            spacing: 6px;
+                            for k in 4: Rectangle {
+                                horizontal-stretch: 1;
+                                preferred-width: 0px;
+                                height: 26px;
+                                if line * 4 + k < root.parts.length: Chip {
+                                    part: root.parts[line * 4 + k];
+                                    clicked => { root.insert(self.part.code); }
+                                }
+                            }
+                        }
+                    }
+                }
+                Card {
+                    horizontal-stretch: 2;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        alignment: start;
+                        Label { text: @tr("Find and replace"); }
+                        LineEdit { placeholder-text: @tr("Find"); text <=> root.form.find; edited => { root.changed(); } }
+                        LineEdit { placeholder-text: @tr("Replace with"); text <=> root.form.replace; edited => { root.changed(); } }
+                        ComboBox {
+                            model: [@tr("In the name and the extension"), @tr("Only in the name"), @tr("Only in the extension")];
+                            current-index <=> root.form.area;
+                            selected => { root.changed(); }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            CheckBox { text: @tr("Match case"); checked <=> root.form.match-case; toggled => { root.changed(); } }
+                            CheckBox { text: @tr("Regular expression"); checked <=> root.form.regex; toggled => { root.changed(); } }
+                        }
+                        if root.form.regex: HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit { placeholder-text: @tr("Try it on a name"); text <=> root.sample; horizontal-stretch: 1; preferred-width: 0px; edited => { root.changed(); } }
+                            Cell { text: "→ " + root.trial; horizontal-stretch: 1; preferred-width: 0px; color: root.trial-wrong ? Theme.danger : Theme.accent-text; }
+                        }
+                    }
+                }
+                Card {
+                    horizontal-stretch: 1;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        alignment: start;
+                        Label { text: @tr("Counter"); }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Label { text: @tr("Start at"); width: 76px; }
+                            LineEdit { text <=> root.form.start; min-width: 80px; edited => { root.changed(); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Label { text: @tr("Step"); width: 76px; }
+                            LineEdit { text <=> root.form.step; min-width: 80px; edited => { root.changed(); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Label { text: @tr("Digits"); width: 76px; }
+                            SpinBox { minimum: 1; maximum: 12; value <=> root.form.width; edited => { root.changed(); } }
+                        }
+                    }
+                }
+            }
+            Card {
+                vertical-stretch: 1;
+                clip: true;
+                VerticalLayout {
+                    Rectangle {
+                        height: 40px;
+                        // As wide as in the rows below.
+                        Label { x: 14px; text: @tr("Old name"); width: (parent.width - 32px) / 2 - 8px; height: 100%; overflow: elide; }
+                        Label { x: 14px + (parent.width - 32px) / 2; text: @tr("New name"); height: 100%; }
+                        HorizontalLayout {
+                            alignment: end;
+                            padding: 4px;
+                            padding-right: 8px;
+                            ComboBox {
+                                width: 190px;
+                                model: [@tr("Order of the rows"), @tr("By name"), @tr("By extension"), @tr("By size"), @tr("By date")];
+                                selected => { if (self.current-index > 0) { root.sort(self.current-index - 1); } self.current-index = 0; }
+                            }
+                            ToolButton { icon: Icons.sort; tip: @tr("The other way round"); clicked => { root.sort(4); } }
+                            ToolButton { icon: Icons.up; tip: "Alt+↑"; enabled: root.current > 0; clicked => { root.move(-1); } }
+                            ToolButton { icon: Icons.arrowdown; tip: "Alt+↓"; enabled: root.current >= 0 && root.current < root.rows.length - 1; clicked => { root.move(1); } }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.divider; }
+                    list := ListView {
+                        for r[i] in root.rows: Rectangle {
+                            height: 28px;
+                            background: i == root.current ? Theme.selected : t.has-hover ? Theme.hover : transparent;
+                            t := TouchArea { clicked => { root.current = i; } }
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 18px;
+                                Cell { text: r.old; horizontal-stretch: 1; preferred-width: 0px; }
+                                Cell {
+                                    text: r.error == "" ? r.new : r.new + " — " + r.error;
+                                    horizontal-stretch: 1;
+                                    preferred-width: 0px;
+                                    color: r.error != "" ? Theme.danger : r.changed ? Theme.accent-text : Theme.text-secondary;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                vertical-stretch: 0;
+                Button { text: @tr("Templates"); clicked => { root.templates-open = !root.templates-open; } }
+                Text { text: root.status; color: Theme.text-secondary; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                Button { text: @tr("Reset"); clicked => { root.reset(); } }
+                Button { text: @tr("Undo"); enabled: root.undoable; clicked => { root.undo(); } }
+                Button { text: @tr("Rename"); primary: true; enabled: root.valid; clicked => { root.run(); } }
+            }
+        }
+        if root.templates-open: Rectangle {
+            TouchArea { clicked => { root.templates-open = false; } scroll-event => { return accept; } }
+            box := Rectangle {
+                x: 16px;
+                y: parent.height - self.height - 56px;
+                width: 460px;
+                height: min(parent.height - 72px, inside.preferred-height);
+                border-radius: 8px;
+                background: Theme.flyout;
+                border-width: 1px;
+                border-color: Theme.flyout-border;
+                drop-shadow-blur: 24px;
+                drop-shadow-offset-y: 6px;
+                drop-shadow-color: Theme.shadow;
+                clip: true;
+                TouchArea {}
+                inside := VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+                    Label { text: @tr("Examples"); }
+                    VerticalLayout {
+                        for e[i] in root.examples: TemplateRow { template: e; clicked => { root.take-example(i); } }
+                    }
+                    Rectangle { height: 1px; background: Theme.divider; }
+                    Label { text: @tr("Your templates"); }
+                    if root.templates.length == 0: Text {
+                        text: @tr("Set up the rules, then give them a name and save them.");
+                        color: Theme.text-tertiary;
+                        wrap: word-wrap;
+                        font-size: 12px;
+                    }
+                    if root.templates.length > 0: ListView {
+                        height: min(5, root.templates.length) * 30px;
+                        for e[i] in root.templates: TemplateRow {
+                            template: e;
+                            removable: true;
+                            clicked => { root.take-template(i); }
+                            removed => { root.remove-template(i); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit { placeholder-text: @tr("Template name"); text <=> root.template-name; horizontal-stretch: 1; accepted => { root.save-template(root.template-name); } }
+                        Button { text: @tr("Save"); enabled: root.template-name != ""; clicked => { root.save-template(root.template-name); } }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -7,13 +7,11 @@ use crate::rows::NAME_LENGTHS;
 use crate::viewer::forget;
 use commander_core::compare::{self, Action, Stat, SyncItem, SyncOptions};
 use commander_core::config::{After, MenuKind, Settings, SizeFormat, Theme, LINE, QUICK_ACTIONS};
-use commander_core::ops::{Job, Op};
-use commander_core::rename::{self, Case, Preview, Rules, Source};
+use commander_core::ops::Job;
 use commander_core::view::TextDoc;
 use commander_core::{format, fs, i18n, programs, threads, tr, vfs};
 use commander_ui::{
-    DiffLine, DiffWindow, ProgramInfo, QuickChoice, RenameForm, RenameRow, RenameWindow,
-    SettingsForm, SettingsWindow, SyncForm, SyncRow, SyncWindow,
+    DiffLine, DiffWindow, ProgramInfo, QuickChoice, SettingsForm, SettingsWindow, SyncForm, SyncRow, SyncWindow,
 };
 use slint::{ComponentHandle, ModelRc, Model, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
@@ -80,187 +78,6 @@ macro_rules! new_window {
 }
 
 pub(crate) use {new_window, window};
-
-// ---------------------------------------------------------------- Multi-rename
-
-struct RenameTool {
-    win: RenameWindow,
-    files: RefCell<Vec<Source>>,
-    previews: RefCell<Vec<Preview>>,
-    /// Names before the last renaming, in the order of `files`.
-    before: RefCell<Vec<PathBuf>>,
-}
-
-window!(RenameTool, RenameWindow, (1020, 660), |_this| {});
-
-fn default_rules() -> RenameForm {
-    let r = Rules::default();
-    RenameForm {
-        name: r.name.into(),
-        ext: r.ext.into(),
-        start: r.start.to_string().into(),
-        step: r.step.to_string().into(),
-        width: r.width as i32,
-        ..Default::default()
-    }
-}
-
-pub fn open_rename(app: &Rc<App>) {
-    let side = app.active.get();
-    if app.location(side).is_archive() {
-        return app.info(&tr("Not supported"), tr("This does not work inside an archive."));
-    }
-    let files: Vec<Source> = app
-        .targets()
-        .into_iter()
-        .map(|e| Source { is_dir: e.is_dir(), modified: e.modified, path: e.path })
-        .collect();
-    if files.is_empty() {
-        return;
-    }
-    let win = new_window!(app, RenameWindow);
-    win.set_form(default_rules());
-    let t = Rc::new(RenameTool {
-        win,
-        files: RefCell::new(files),
-        previews: Default::default(),
-        before: Default::default(),
-    });
-    t.preview();
-    let me = Rc::downgrade(&t);
-    t.win.on_changed(move || me.upgrade().unwrap().preview());
-    let me = Rc::downgrade(&t);
-    t.win.on_reset(move || {
-        let me = me.upgrade().unwrap();
-        me.win.set_form(default_rules());
-        me.preview();
-    });
-    let (me, a) = (Rc::downgrade(&t), Rc::downgrade(app));
-    t.win.on_run(move || {
-        let me = me.upgrade().unwrap();
-        if !me.win.get_valid() {
-            return;
-        }
-        let old: Vec<PathBuf> = me.files.borrow().iter().map(|f| f.path.clone()).collect();
-        let new = me.previews.borrow().clone();
-        me.apply(&a.upgrade().unwrap(), new, old);
-    });
-    let (me, a) = (Rc::downgrade(&t), Rc::downgrade(app));
-    t.win.on_undo(move || {
-        let me = me.upgrade().unwrap();
-        let before = me.before.take();
-        let back: Vec<Preview> = me
-            .files
-            .borrow()
-            .iter()
-            .zip(&before)
-            .map(|(f, old)| Preview {
-                old: f.name(),
-                new: fs::show_name(old.file_name().unwrap_or_default()),
-                error: None,
-            })
-            .collect();
-        me.apply(&a.upgrade().unwrap(), back, Vec::new());
-    });
-    t.show(app);
-}
-
-impl RenameTool {
-    /// `old` are the names for undoing.
-    fn apply(self: &Rc<Self>, app: &Rc<App>, new: Vec<Preview>, old: Vec<PathBuf>) {
-        // Nothing can be started twice.
-        self.win.set_valid(false);
-        let me = self.clone();
-        let pairs = match rename::pairs(&self.files.borrow(), &new) {
-            Ok(p) => p,
-            Err(e) => return self.renamed(app, Err(commander_core::ops::describe(&e))),
-        };
-        let new: Vec<PathBuf> = pairs.iter().map(|p| p.1.clone()).collect();
-        // What is to be told or asked is in the main window.
-        app.run_op(Op::spawn(Job::Rename(pairs)), Some(Box::new(move |app, p| {
-            let res = match p.errors.first() {
-                Some(e) => Err(e.clone()),
-                None if p.cancelled => Err(tr("Nothing has been renamed")),
-                None => Ok((old, new)),
-            };
-            me.renamed(app, res);
-        })));
-    }
-
-    fn rules(&self) -> Result<Rules, String> {
-        let f = self.win.get_form();
-        let number = |s: &SharedString| {
-            s.trim().parse::<i64>().map_err(|_| tr("The counter must be a whole number"))
-        };
-        let case = |i: i32| Case::ALL.get(i as usize).copied().unwrap_or(Case::Keep);
-        Ok(Rules {
-            name: f.name.to_string(),
-            ext: f.ext.to_string(),
-            find: f.find.to_string(),
-            replace: f.replace.to_string(),
-            regex: f.regex,
-            case_sensitive: f.match_case,
-            name_case: case(f.name_case),
-            ext_case: case(f.ext_case),
-            start: number(&f.start)?,
-            step: number(&f.step)?,
-            width: f.width.max(1) as usize,
-        })
-    }
-
-    fn preview(&self) {
-        let list = self.rules().and_then(|r| rename::preview(&self.files.borrow(), &r));
-        let list = match list {
-            Ok(l) => l,
-            Err(e) => {
-                // The names stay visible; nothing can be renamed now.
-                self.win.set_status(e.into());
-                self.win.set_valid(false);
-                return;
-            }
-        };
-        let changed = list.iter().filter(|p| p.old != p.new).count();
-        let errors = list.iter().filter(|p| p.error.is_some()).count();
-        self.win.set_rows(model(
-            list.iter()
-                .map(|p| RenameRow {
-                    old: p.old.as_str().into(),
-                    new: p.new.as_str().into(),
-                    error: p.error.as_deref().unwrap_or_default().into(),
-                    changed: p.old != p.new,
-                })
-                .collect(),
-        ));
-        let mut status = format!("{}: {changed} / {}", tr("Will be renamed"), list.len());
-        if errors > 0 {
-            status += &format!("   {}: {errors}", tr("Problems"));
-        }
-        self.win.set_status(status.into());
-        self.win.set_valid(changed > 0 && errors == 0);
-        *self.previews.borrow_mut() = list;
-    }
-
-    fn renamed(&self, app: &Rc<App>, res: Result<(Vec<PathBuf>, Vec<PathBuf>), String>) {
-        match res {
-            Ok((old, new)) => {
-                for (f, p) in self.files.borrow_mut().iter_mut().zip(new) {
-                    f.path = p;
-                }
-                self.win.set_undoable(!old.is_empty());
-                *self.before.borrow_mut() = old;
-                self.win.set_form(default_rules());
-                self.preview();
-                self.win.set_status(tr("Done").into());
-            }
-            Err(e) => {
-                self.preview();
-                self.win.set_status(e.replace('\n', " ").into());
-            }
-        }
-        app.refresh(0);
-        app.refresh(1);
-    }
-}
 
 // ---------------------------------------------------------------- Synchronisation
 
@@ -577,6 +394,8 @@ pub struct SettingsTool {
 window!(SettingsTool, SettingsWindow, (900, 710), |_this| {});
 
 /// Choices for the side of the icons in the panels.
+/// The choices of the settings for the history.
+const HISTORY_DAYS: [u32; 5] = [0, 7, 30, 90, 365];
 const ICON_SIZES: [u32; 7] = [16, 20, 24, 32, 40, 48, 64];
 
 /// The settings as the window shows them.
@@ -625,6 +444,11 @@ fn form(s: &Settings) -> SettingsForm {
             0 => 2,
             1 => 0,
             _ => 1,
+        },
+        // As above.
+        history: match s.history_days {
+            0 => 0,
+            n => (1..HISTORY_DAYS.len()).min_by_key(|&i| HISTORY_DAYS[i].abs_diff(n)).unwrap() as i32,
         },
         threads: match s.threads {
             0 | 1 => threads::available(),
@@ -830,6 +654,9 @@ impl SettingsTool {
                 1 => f.threads.max(1) as usize,
                 _ => 0,
             };
+            if f.history != form(s).history {
+                s.history_days = HISTORY_DAYS.get(f.history as usize).copied().unwrap_or(30);
+            }
             old != s.language
         };
         app.apply_settings();

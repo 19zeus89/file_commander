@@ -168,6 +168,47 @@ fn copying_and_a_conflict() {
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "other");
 }
 
+/// Only some of the files are copied, and the history takes them back.
+#[test]
+fn masks_and_the_history() {
+    let mut r = Run::new();
+    r.cursor_on("a.txt");
+    r.keys("Ins Ins Ins F5 Tab Tab Tab Enter");
+    r.wait_for("Only these files");
+    r.text("*.txt");
+    r.keys("Enter");
+    r.wait_for("Left out: 1");
+    r.keys("Enter");
+    let b = r.right().join("b.txt");
+    r.wait_file(&b);
+    assert!(r.right().join("a.txt").exists() && !r.right().join("c.md").exists());
+
+    // Other tests write into the same history, but not at the top of it by name.
+    let right = r.right();
+    let at = || commander_core::journal::list().iter().position(|o| o.to == right);
+    r.wait("the history", |_| at().is_some());
+    r.app.command("History");
+    r.wait_for("History of operations");
+    for _ in 0..at().unwrap() {
+        r.keys("Down");
+    }
+    r.keys("Tab Tab Tab Enter");
+    r.wait_for("Copies that");
+    r.keys("Enter");
+    r.wait("the way back", |r| !b.exists() && r.app.ops.is_empty());
+    assert!(!r.right().join("a.txt").exists() && r.left().join("a.txt").exists());
+}
+
+#[test]
+fn several_folders() {
+    let mut r = Run::new();
+    r.keys("F7");
+    r.text("one|two/three");
+    r.keys("Tab Space Enter");
+    r.wait("new folders", |r| r.app.current().is_some_and(|e| e.name == "one"));
+    assert!(r.left().join("two/three").is_dir());
+}
+
 #[test]
 fn folders_renaming_and_moving() {
     let mut r = Run::new();
@@ -258,8 +299,13 @@ fn a_wrong_password_is_told() {
     std::fs::remove_dir_all(r.left().join("sub")).unwrap();
     r.keys("Tab");
     r.wait("sub.zip", |r| r.app.panels[1].tab_mut().focus("sub.zip"));
-    for _ in 0..2 {
+    for again in [false, true] {
         r.keys("Alt+F9 Enter");
+        if again {
+            // The folder is there since the first time.
+            r.wait_for("The contents can be merged");
+            r.keys("Enter");
+        }
         r.wait_for("Password required");
         assert!(!r.screen().contains("It was wrong"));
         r.text("other");
@@ -269,6 +315,8 @@ fn a_wrong_password_is_told() {
         r.wait("the end", |r| r.app.ops.is_empty());
     }
     r.keys("Alt+F9 Enter");
+    r.wait_for("The contents can be merged");
+    r.keys("Enter");
     r.wait_for("Password required");
     r.text("right");
     r.keys("Enter");

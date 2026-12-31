@@ -1,7 +1,7 @@
 // Everything that the Rust code uses.
 export { Keys, Theme } from "theme.slint";
 export { Panels, KeyTips, PanelState, Facts, FileRow, FileIcon, TabInfo, DriveInfo, BriefColumn } from "panel.slint";
-export { DialogState, Field, FieldKind } from "dialog.slint";
+export { DialogState, DialogSide, Field, FieldKind } from "dialog.slint";
 export { FlyoutState, MenuItemInfo, QuickAction, QuickIcons } from "flyout.slint";
 export { MainWindow, Tool, FunctionInfo, OpInfo, SearchCard, SystemMenu, SystemMenuInfo, SystemMenuItem } from "main.slint";
 export { KeyInfo, ProgramForm, ToolChoice } from "setup.slint";
@@ -9,9 +9,10 @@ export { PaletteRow } from "palette.slint";
 export { FindRules } from "find.slint";
 export { View, ViewerWindow, EditorWindow, PageRun, PageBox, PagePicture } from "viewer.slint";
 export {
-    RenameWindow, RenameForm, RenameRow,
     SyncWindow, SyncForm, SyncRow, DiffWindow, DiffLine,
     SettingsWindow, SettingsForm, ProgramInfo, QuickChoice
 } from "tools.slint";
+export { RenameWindow, RenameForm, RenameRow, RenamePart, RenameTemplate } from "rename.slint";
+export { HistoryWindow, HistoryRow, HistoryItem } from "history.slint";
 export { AttributesWindow, AttributesForm } from "attributes.slint";
 export { SearchWindow, SearchForm, SearchRow, SearchPlace, SearchAttribute, Calendar } from "search.slint";

@@ -57,7 +57,7 @@ impl Dir {
 }
 
 fn copy(from: PathBuf, to: PathBuf, exists: Exists, moving: bool) -> Job {
-    Job::Copy { sources: vec![from], dest: to, rename: None, exists, moving }
+    Job::Copy { sources: vec![from], dest: to, rename: None, exists, moving, options: Default::default() }
 }
 
 fn pack(from: PathBuf, to: PathBuf, moving: bool) -> Job {
@@ -553,7 +553,7 @@ fn two_operations_write_one_file() {
         }
         let all: Vec<PathBuf> = (0..12).map(|n| d.p(&format!("s0/f{n}"))).collect();
         let more = (0..12).map(|n| d.p(&format!("s1/f{n}"))).collect();
-        let job = |sources, dest| Job::Copy { sources, dest, rename: None, exists: Exists::Overwrite, moving: false };
+        let job = |sources, dest| Job::Copy { sources, dest, rename: None, exists: Exists::Overwrite, moving: false, options: Default::default() };
         let ops = [Op::spawn(job(all, d.p("t"))), Op::spawn(job(more, d.p("other")))];
         for op in ops {
             let p = op.wait();

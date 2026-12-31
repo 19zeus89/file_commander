@@ -18,6 +18,9 @@ export struct AttributesForm {
     inside: bool,
     // 0: files and folders, 1: only files, 2: only folders
     only: int,
+    // Empty: as they are.
+    owner: string,
+    group: string,
 }
 
 component Caption inherits Text {
@@ -63,6 +66,8 @@ export component AttributesWindow inherits Window {
     // Another computer only knows when a file was changed.
     in property <bool> all-times;
     in property <bool> has-folders;
+    // Unix.
+    in property <bool> has-owner;
     in property <string> error;
     callback toggled(int);
     callback inside-toggled();
@@ -174,6 +179,21 @@ export component AttributesWindow inherits Window {
                         Button { text: @tr("In this panel"); horizontal-stretch: 1; clicked => { root.take(0); } }
                         Button { text: @tr("In the other panel"); horizontal-stretch: 1; clicked => { root.take(1); } }
                     }
+                }
+            }
+            if root.has-owner: Card {
+                vertical-stretch: 0;
+                VerticalLayout {
+                    padding: 14px;
+                    padding-top: 10px;
+                    spacing: 8px;
+                    Caption { text: @tr("Owner and group"); }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit { placeholder-text: @tr("Owner"); text <=> root.form.owner; accepted => { root.run(); } }
+                        LineEdit { placeholder-text: @tr("Group"); text <=> root.form.group; accepted => { root.run(); } }
+                    }
+                    Text { text: @tr("Names or numbers. Usually only the administrator may change the owner."); font-size: 12px; color: Theme.text-tertiary; wrap: word-wrap; }
                 }
             }
             if root.has-folders: HorizontalLayout {

@@ -14,6 +14,7 @@ mod exchange;
 mod facts;
 mod files;
 mod grid;
+mod history;
 mod icons;
 mod keys;
 mod office;
@@ -22,6 +23,7 @@ mod pages;
 mod palette;
 mod place;
 mod platform;
+mod rename;
 mod rows;
 #[cfg(feature = "script")]
 mod script;

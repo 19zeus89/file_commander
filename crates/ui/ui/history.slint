@@ -1,0 +1,194 @@
+import { Button, ListView } from "std-widgets.slint";
+import { Keys, Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Card, Icon, ToolButton } from "widgets.slint";
+
+export struct HistoryRow {
+    date: string,
+    action: string,
+    place: string,
+    result: string,
+    // 0: done, 1: something has failed or was left out, 2: stopped, 3: undone
+    state: int,
+}
+
+export struct HistoryItem { text: string, failed: bool }
+
+component Head inherits Text {
+    color: Theme.text-secondary;
+    vertical-alignment: center;
+    overflow: elide;
+    preferred-width: 0px;
+    font-size: 12px;
+}
+
+component Part inherits Text {
+    color: Theme.text;
+    vertical-alignment: center;
+    overflow: elide;
+    preferred-width: 0px;
+}
+
+export component HistoryWindow inherits Window {
+    title: @tr("History of operations");
+    icon: Icons.app;
+    min-width: 760px;
+    min-height: 440px;
+    background: Theme.window;
+    default-font-size: 13px;
+    default-font-family: Theme.font;
+
+    in property <[HistoryRow]> rows;
+    in property <[HistoryItem]> items;
+    in-out property <int> current: -1;
+    in property <bool> loading;
+    // Why there is nothing.
+    in property <string> hint;
+    in property <bool> can-retry;
+    in property <bool> can-undo;
+    // Why one of them is not possible.
+    in property <string> status;
+    // What has to be confirmed: a text and the name of the button.
+    in property <string> question;
+    in property <string> answer;
+    callback chosen(int);
+    callback retry();
+    callback undo();
+    callback open-folder();
+    callback copy();
+    callback clear();
+    callback confirmed(bool);
+    callback leave();
+
+    function go(i: int) {
+        if (i < 0 || i >= root.rows.length || i == root.current) { return; }
+        root.current = i;
+        let y = i * 32px;
+        if (list.content-y + y < 0px) { list.content-y = -y; }
+        else if (list.content-y + y + 32px > list.visible-height) { list.content-y = list.visible-height - y - 32px; }
+        root.chosen(i);
+    }
+
+    public function take-keys() { keys.focus(); }
+
+    forward-focus: keys;
+    keys := FocusScope {
+        capture-key-pressed(e) => {
+            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+        }
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (root.question != "") {
+                if (e.text == Key.Escape) { root.confirmed(false); }
+                if (e.text == Key.Return) { root.confirmed(true); }
+                return accept;
+            }
+            if (e.text == Key.Escape) { root.leave(); return accept; }
+            if (e.text == Key.DownArrow) { root.go(root.current + 1); return accept; }
+            if (e.text == Key.UpArrow) { root.go(max(0, root.current - 1)); return accept; }
+            if (e.text == Key.PageDown) { root.go(min(root.rows.length - 1, root.current + 8)); return accept; }
+            if (e.text == Key.PageUp) { root.go(max(0, root.current - 8)); return accept; }
+            if (e.text == Key.Home) { root.go(0); return accept; }
+            if (e.text == Key.End) { root.go(root.rows.length - 1); return accept; }
+            if (Keys.with-ctrl(e.text, e.modifiers.control, e.modifiers.alt) == "c") { root.copy(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 16px;
+            padding-top: 8px;
+            spacing: 10px;
+            HorizontalLayout {
+                height: 36px;
+                spacing: 2px;
+                vertical-stretch: 0;
+                ToolButton { icon: Icons.refresh; text: @tr("Repeat what has failed"); enabled: root.can-retry; clicked => { root.retry(); } }
+                ToolButton { icon: Icons.back; text: @tr("Undo"); enabled: root.can-undo; clicked => { root.undo(); } }
+                ToolButton { icon: Icons.folder; text: @tr("Open the folder"); enabled: root.current >= 0; clicked => { root.open-folder(); } }
+                ToolButton { icon: Icons.copy; text: @tr("Copy the details"); tip: "Ctrl+C"; enabled: root.current >= 0; clicked => { root.copy(); } }
+                Rectangle { horizontal-stretch: 1; }
+                ToolButton { icon: Icons.delete; text: @tr("Clear the history"); enabled: root.rows.length > 0; clicked => { root.clear(); } }
+            }
+            Card {
+                vertical-stretch: 3;
+                clip: true;
+                VerticalLayout {
+                    HorizontalLayout {
+                        height: 30px;
+                        padding-left: 14px;
+                        padding-right: 18px;
+                        spacing: 12px;
+                        Head { text: @tr("Date"); width: 140px; }
+                        Head { text: @tr("Operation"); width: 170px; }
+                        Head { text: @tr("Files"); horizontal-stretch: 3; }
+                        Head { text: @tr("Result"); horizontal-stretch: 2; }
+                    }
+                    Rectangle { height: 1px; background: Theme.divider; }
+                    list := ListView {
+                        for r[i] in root.rows: Rectangle {
+                            height: 32px;
+                            background: i == root.current ? Theme.selected : t.has-hover ? Theme.hover : transparent;
+                            t := TouchArea { clicked => { keys.focus(); root.go(i); } double-clicked => { root.open-folder(); } }
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 18px;
+                                spacing: 12px;
+                                Part { text: r.date; width: 140px; color: Theme.text-secondary; }
+                                Part { text: r.action; width: 170px; }
+                                Part { text: r.place; horizontal-stretch: 3; }
+                                Part { text: r.result; horizontal-stretch: 2; color: r.state == 0 ? Theme.text : r.state == 3 ? Theme.text-tertiary : Theme.danger; }
+                            }
+                        }
+                    }
+                }
+                if root.rows.length == 0: Text {
+                    width: parent.width - 60px;
+                    text: root.loading ? "" : root.hint;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+            Card {
+                vertical-stretch: 2;
+                clip: true;
+                VerticalLayout {
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    ListView {
+                        for r in root.items: HorizontalLayout {
+                            height: 24px;
+                            padding-left: 14px;
+                            padding-right: 18px;
+                            Part { text: r.text; horizontal-stretch: 1; color: r.failed ? Theme.danger : Theme.text; }
+                        }
+                    }
+                }
+            }
+            Text { text: root.status; color: Theme.text-secondary; overflow: elide; vertical-stretch: 0; height: 18px; }
+        }
+        if root.question != "": Rectangle {
+            background: Theme.smoke;
+            TouchArea { scroll-event => { return accept; } }
+            Rectangle {
+                width: min(520px, parent.width - 40px);
+                height: min(parent.height - 40px, asked.preferred-height);
+                border-radius: 8px;
+                background: Theme.flyout;
+                border-width: 1px;
+                border-color: Theme.flyout-border;
+                clip: true;
+                asked := VerticalLayout {
+                    padding: 20px;
+                    spacing: 18px;
+                    Text { width: min(520px, root.width - 40px) - 40px; text: root.question; color: Theme.text; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        Button { text: root.answer; primary: true; clicked => { root.confirmed(true); } }
+                        Button { text: @tr("Cancel"); clicked => { root.confirmed(false); } }
+                    }
+                }
+            }
+        }
+    }
+}

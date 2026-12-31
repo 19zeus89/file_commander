@@ -4,10 +4,17 @@ use crate::app::{background, App};
 use crate::dialogs::Dialog;
 use commander_core::archive::{self, Agreement, PackOptions, PACK_FORMATS};
 use commander_core::checksum::Algo;
+use commander_core::filter::{self, CopyOptions};
+use commander_core::listing;
 use commander_core::ops::{self, AttrChange, DeleteMode, Exists, Job, Op};
 use commander_core::{clip, format, fs, fsutil, tr, vfs, Entry, Location};
+use commander_ui::Field;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 const EXISTS: [(&str, Exists); 6] = [
     ("Ask", Exists::Ask),
@@ -32,6 +39,102 @@ fn names(list: &[Entry], from: &Location) -> String {
         s.push("…".into());
     }
     s.join("\n")
+}
+
+/// The ways to check a copy; the first one after "No" is the usual one.
+const CHECKS: [Algo; 5] = [Algo::Sha256, Algo::Sha512, Algo::Sha1, Algo::Md5, Algo::Crc32];
+
+/// The places of the fields in the dialog of copying, behind the switch for them.
+const MORE: usize = 3;
+const ONLY: usize = 4;
+const EXCEPT: usize = 5;
+const COUNT: usize = 6;
+const VERIFY: usize = 7;
+const ATTRIBUTES: usize = 8;
+const FOLDER_TIMES: usize = 9;
+
+/// Adds the fields for [`CopyOptions`] to the dialog of copying.
+fn more_options(app: &Rc<App>, d: Dialog, sources: Vec<PathBuf>, options: &CopyOptions) -> Dialog {
+    // What is not as usual must not work unseen.
+    let open = *options != CopyOptions::default();
+    let mut checks = vec![tr("No")];
+    checks.extend(CHECKS.iter().map(|a| a.name().to_string()));
+    let check = options.verify.and_then(|v| CHECKS.iter().position(|c| *c == v)).map_or(0, |i| i + 1);
+    let sources = Arc::new(sources);
+    // What is counted now, and how to stop that.
+    let counting: RefCell<(String, Arc<AtomicBool>)> = Default::default();
+    let weak = Rc::downgrade(app);
+    let follow = move |f: &mut [Field]| {
+        let open = f[MORE].checked;
+        for field in &mut f[ONLY..=FOLDER_TIMES] {
+            field.hidden = !open;
+        }
+        let (only, except) = (f[ONLY].value.trim().to_string(), f[EXCEPT].value.trim().to_string());
+        f[COUNT].hidden = !open || only.is_empty() && except.is_empty();
+        let key = if f[COUNT].hidden { String::new() } else { format!("{only}|{except}") };
+        let mut now = counting.borrow_mut();
+        if now.0 == key {
+            return;
+        }
+        now.1.store(true, Ordering::Relaxed);
+        *now = (key.clone(), Default::default());
+        let Some(app) = weak.upgrade().filter(|_| !key.is_empty()) else { return };
+        f[COUNT].label = tr("Counting…").into();
+        let (stop, sources, generation) = (now.1.clone(), sources.clone(), app.generation.get());
+        let options = CopyOptions { only, except, ..Default::default() };
+        // Not for every letter.
+        slint::Timer::single_shot(Duration::from_millis(350), move || {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let s = stop.clone();
+            let work = move || filter::count(&sources, &options, &|| s.load(Ordering::Relaxed));
+            background(work, move |app, count| {
+                if let Some(count) = count.filter(|_| !stop.load(Ordering::Relaxed)) {
+                    app.dialog_note(generation, COUNT, counted(&count, |n| app.cfg.borrow().settings.size(n)));
+                }
+            });
+        });
+    };
+    d.check(&tr("More options"), open)
+        .text(&tr("Only these files, for example *.jpg; *.png"), options.only.as_str())
+        .hidden(!open)
+        .text(&tr("Except these files and folders"), options.except.as_str())
+        .hidden(!open)
+        .note("")
+        .hidden(true)
+        .combo(&tr("Read the copy again and compare it"), &checks, check)
+        .hidden(!open)
+        .check(&tr("Keep the attributes"), options.attributes)
+        .hidden(!open)
+        .check(&tr("Keep the dates of folders"), options.folder_times)
+        .hidden(!open)
+        .follow(follow)
+}
+
+fn counted(c: &filter::Count, size: impl Fn(u64) -> String) -> String {
+    format!(
+        "{}: {} ({}), {}: {}, {}: {}",
+        tr("Files"),
+        c.files,
+        size(c.bytes),
+        tr("Folders"),
+        c.folders,
+        tr("Left out"),
+        c.left_out
+    )
+}
+
+fn write_table(path: PathBuf, files: Vec<Entry>, separator: char) {
+    let p = path.clone();
+    background(move || fs::write(&p, listing::csv(&files, separator)), move |app, res| match res {
+        Ok(()) => {
+            app.toast(format!("{}: {}", tr("Saved"), fs::show(&path)));
+            app.refresh(0);
+            app.refresh(1);
+        }
+        Err(e) => app.io_error(&path, &e),
+    });
 }
 
 /// What the dialog of packing shows.
@@ -120,7 +223,9 @@ impl App {
         }
         let base = from.work_dir();
         let subject = what(&targets);
-        let start = move |text: String, exists: Exists, queue: bool| {
+        let archived = from.is_archive();
+        let sources = Self::sources(&targets);
+        let start = move |text: String, exists: Exists, queue: bool, options: CopyOptions| {
             let count = targets.len();
             // The target may be on a slow disk or another computer.
             background(move || ops::parse_target(&base, &text, count), move |app, (dest, rename)| {
@@ -136,28 +241,49 @@ impl App {
                             exists,
                         }
                     }
-                    _ => Job::Copy { sources: Self::sources(&targets), dest, rename, exists, moving },
+                    _ => Job::Copy { sources: Self::sources(&targets), dest, rename, exists, moving, options },
                 };
                 app.start_job(job, queue);
             });
         };
+        let usual = self.cfg.borrow().copying.clone();
         if !self.cfg.borrow().settings.confirm_copy && !with_name {
-            return start(text, Exists::Ask, false);
+            return start(text, Exists::Ask, false, usual);
         }
         let title = tr(if moving { "Move" } else { "Copy" });
         let options: Vec<String> = EXISTS.iter().map(|e| tr(e.0)).collect();
-        Dialog::new(title)
+        let mut d = Dialog::new(title)
             .message(subject)
             .width(560.0)
             .text(&tr("To"), text)
             .combo(&tr("If the file exists"), &options, 0)
-            .check(&tr("Wait for the other operations"), self.has_ops())
-            .buttons(&[if moving { "Move" } else { "Copy" }, "Cancel"])
-            .accept(self, move |_, r| {
-                if !r.text(0).trim().is_empty() {
-                    start(r.text(0), EXISTS[r.index(1)].1, r.checked(2));
+            .check(&tr("Wait for the other operations"), self.has_ops());
+        if !archived {
+            d = more_options(self, d, sources, &usual);
+        }
+        d.buttons(&[if moving { "Move" } else { "Copy" }, "Cancel"]).accept(self, move |app, r| {
+            let mut options = CopyOptions::default();
+            if !archived && r.checked(MORE) {
+                options = CopyOptions {
+                    only: r.text(ONLY).trim().into(),
+                    except: r.text(EXCEPT).trim().into(),
+                    verify: r.index(VERIFY).checked_sub(1).map(|i| CHECKS[i]),
+                    attributes: r.checked(ATTRIBUTES),
+                    folder_times: r.checked(FOLDER_TIMES),
+                };
+            }
+            if !archived {
+                // Masks are meant for one time.
+                let kept = CopyOptions { only: String::new(), except: String::new(), ..options.clone() };
+                if app.cfg.borrow().copying != kept {
+                    app.cfg.borrow_mut().copying = kept;
+                    app.save();
                 }
-            });
+            }
+            if !r.text(0).trim().is_empty() {
+                start(r.text(0), EXISTS[r.index(1)].1, r.checked(2), options);
+            }
+        });
     }
 
     pub fn rename_dialog(self: &Rc<Self>) {
@@ -204,29 +330,57 @@ impl App {
         let name = self.with_tab(side, |t| {
             t.current().filter(|e| !e.is_parent()).map(|e| e.stem().to_string())
         });
+        // The name, the switch, the lines and what a bar means in them.
         Dialog::new(tr("New folder"))
             .text(&tr("Name"), name.unwrap_or_default())
+            .check(&tr("Several folders"), false)
+            .area(&tr("Names, one in each line"))
+            .hidden(true)
+            .check(&tr("“|” separates names, too"), false)
+            .hidden(true)
+            .follow(|f| {
+                let several = f[1].checked;
+                if several && !f[0].hidden {
+                    f[2].value = f[0].value.clone();
+                }
+                f[0].hidden = several;
+                f[2].hidden = !several;
+                f[3].hidden = !several;
+            })
             .buttons(&["Create", "Cancel"])
             .accept(self, move |_, r| {
-                let text = r.text(0);
-                if text.trim().is_empty() {
+                let list = match r.checked(1) {
+                    true => listing::names(&r.text(2), r.checked(3)),
+                    false => vec![r.text(0)],
+                };
+                let list: Vec<PathBuf> =
+                    list.iter().filter(|t| !t.trim().is_empty()).map(|t| vfs::resolve_input(&base, t)).collect();
+                if list.is_empty() {
                     return;
                 }
-                let path = vfs::resolve_input(&base, &text);
-                let new = path.clone();
-                let work = move || match fs::symlink_metadata(&new) {
-                    Ok(_) => None,
-                    Err(_) => Some(fs::create_dir_all(&new)),
+                let work = move || {
+                    // Each one is tried, whatever happens to the others.
+                    let made = |p: &PathBuf| match fs::symlink_metadata(p) {
+                        Ok(_) => Err(tr("A file or folder with this name already exists")),
+                        Err(_) => fs::create_dir_all(p).map_err(|e| ops::describe_fully(p, &e)),
+                    };
+                    let res: Vec<_> = list.iter().map(made).collect();
+                    (list, res)
                 };
-                background(work, move |app, res| match res {
-                    None => app.error(format!(
-                        "{}\n{}",
-                        fs::show(&path),
-                        tr("A file or folder with this name already exists")
-                    )),
-                    Some(Ok(())) => {
-                        let first = path.strip_prefix(&base).ok().and_then(|p| p.iter().next());
-                        let first = first.map(fs::show_name);
+                background(work, move |app, (list, res)| {
+                    let mut problems = Vec::new();
+                    let mut first = None;
+                    for (path, res) in list.iter().zip(&res) {
+                        match res {
+                            Ok(()) if first.is_none() => {
+                                let name = path.strip_prefix(&base).ok().and_then(|p| p.iter().next());
+                                first = Some(name.map(fs::show_name));
+                            }
+                            Ok(()) => {}
+                            Err(why) => problems.push(format!("{}\n{why}", fs::show(path))),
+                        }
+                    }
+                    if let Some(first) = first {
                         let load = app.with_tab_mut(side, |t| {
                             let mut load = t.refresh();
                             if let Some(first) = first {
@@ -236,7 +390,97 @@ impl App {
                         });
                         app.start_load(side, load);
                     }
-                    Some(Err(e)) => app.io_error(&path, &e),
+                    match problems.as_slice() {
+                        [] => {}
+                        [one] => app.error(one),
+                        all => Dialog::new(tr("Some folders have not been created"))
+                            .report(all.join("\n\n"))
+                            .buttons(&["OK"])
+                            .show(app, |_, _| {}),
+                    }
+                });
+            });
+    }
+
+    /// The paths of the chosen files as seen from the folder of the other panel.
+    pub fn copy_relative_paths(self: &Rc<Self>) {
+        let side = self.active.get();
+        if self.location(side).is_archive() || self.location(1 - side).is_archive() {
+            return self.not_in_archives();
+        }
+        let from = self.location(1 - side).work_dir();
+        let list: Option<Vec<String>> =
+            self.targets().iter().map(|e| listing::relative(&from, &e.path).map(|p| fs::show(&p))).collect();
+        match list {
+            Some(l) if l.is_empty() => self.toast(tr("No files are selected")),
+            Some(l) => self.copy_text(&l.join("\n")),
+            None => self.info(
+                &tr("Not possible"),
+                tr("There is no relative path between the panels: they are on different drives or computers."),
+            ),
+        }
+    }
+
+    /// The paths by which other computers find the chosen files.
+    pub fn copy_network_paths(self: &Rc<Self>) {
+        if self.location(self.active.get()).is_archive() {
+            return self.not_in_archives();
+        }
+        let targets = self.targets();
+        if targets.is_empty() {
+            return self.toast(tr("No files are selected"));
+        }
+        // Windows may ask the network.
+        background(
+            move || targets.iter().map(|e| listing::unc(&e.path)).collect::<Option<Vec<_>>>(),
+            |app, list| match list {
+                Some(l) => app.copy_text(&l.join("\n")),
+                None => app.info(
+                    &tr("Not possible"),
+                    tr("These files are not on a network drive, so they have no network path."),
+                ),
+            },
+        );
+    }
+
+    /// Writes what the panel shows as a table.
+    pub fn export_dialog(self: &Rc<Self>) {
+        let side = self.active.get();
+        let location = self.location(side);
+        let dir = location.work_dir();
+        let (all, chosen) = self.with_tab(side, |t| {
+            let all: Vec<Entry> = t.rows.iter().map(|&i| t.entries[i].clone()).filter(|e| !e.is_parent()).collect();
+            (all, t.has_selection())
+        });
+        if all.is_empty() {
+            return self.toast(tr("The list is empty"));
+        }
+        let name = dir.file_name().map_or_else(|| "files".into(), fs::show_name);
+        let separators = [tr("Semicolon"), tr("Comma"), tr("Tabulator")];
+        Dialog::new(tr("Save the list as a table (CSV)"))
+            .width(560.0)
+            .text(&tr("File"), fs::show(&fs::child(&dir, &format!("{name}.csv"))))
+            .combo(&tr("Separator"), &separators, 0)
+            .check(&tr("Only the selected files"), chosen)
+            .hidden(!chosen)
+            .buttons(&["Save", "Cancel"])
+            .accept(self, move |_, r| {
+                if r.text(0).trim().is_empty() {
+                    return;
+                }
+                let path = vfs::resolve_input(&dir, &r.text(0));
+                let files: Vec<Entry> = all.into_iter().filter(|e| !r.checked(2) || e.selected).collect();
+                let separator = listing::SEPARATORS[r.index(1).min(2)];
+                let p = path.clone();
+                background(move || fs::exists(&p), move |app, there| {
+                    if !there {
+                        return write_table(path, files, separator);
+                    }
+                    Dialog::new(tr("The file already exists"))
+                        .message(fs::show(&path))
+                        .danger(true)
+                        .buttons(&["Overwrite", "Cancel"])
+                        .accept(app, move |_, _| write_table(path, files, separator));
                 });
             });
     }
@@ -779,7 +1023,8 @@ impl App {
             return;
         }
         let exists = if same { Exists::AutoRename } else { Exists::Ask };
-        let job = Job::Copy { sources: files, dest, rename: None, exists, moving: cut };
+        let options = self.cfg.borrow().copying.clone();
+        let job = Job::Copy { sources: files, dest, rename: None, exists, moving: cut, options };
         self.start_job(job, false);
         if cut {
             clip::forget_cut();

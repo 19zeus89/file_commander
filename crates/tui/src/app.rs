@@ -9,7 +9,7 @@ use crate::viewer::Viewer;
 use crate::{keys, Screen};
 use commander_core::config::{Config, SavedPanel, SavedTab, ViewMode};
 use commander_core::drives::Drive;
-use commander_core::ops::{Answer, Exists, Job, Op, Phase, Progress, Question};
+use commander_core::ops::{Exists, Job, Op, Phase, Progress, Question};
 use commander_core::panel::{Load, Loaded, Panel, Tab};
 use commander_core::sort::SortKey;
 use commander_core::view::FileView;
@@ -86,6 +86,7 @@ impl App {
         let cfg = Config::load();
         i18n::set_language(&cfg.settings.language);
         commander_core::threads::set(cfg.settings.threads);
+        commander_core::journal::keep(Config::dir().join("history"), cfg.settings.history_days);
         let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut saved = [cfg.tui.left.clone(), cfg.tui.right.clone()];
         for (s, p) in saved.iter_mut().zip(paths) {
@@ -864,6 +865,7 @@ impl App {
             rename: None,
             exists: Exists::Overwrite,
             moving: false,
+            options: Default::default(),
         };
         self.run_op(Op::spawn(job), Some(Box::new(move |app, p| {
             if !p.cancelled && copy.is_file() {
@@ -1052,28 +1054,16 @@ impl App {
     }
 
     fn ask(&mut self, op: Op, q: Question) {
-        let answers: Vec<(String, Answer)> = q.buttons();
-        let mut d = Dialog::new(q.title()).message(q.text()).error(!matches!(q, Question::Password { .. }));
-        d.buttons = answers.iter().map(|a| a.0.clone()).collect();
-        let input = q.input();
         let password = matches!(q, Question::Password { .. });
+        let mut d = Dialog::new(q.title()).message(q.text()).error(!password);
+        d.buttons = q.buttons().into_iter().map(|b| b.0).collect();
+        let input = q.input();
         if let Some(text) = &input {
-            d = if password { d.password(&tr("Password")) } else { d.text(&tr("New name"), text) };
+            d = if password { d.password(&q.label()) } else { d.text(&q.label(), text) };
         }
         d.show(self, move |app, r| {
-            let mut answer = answers[r.button.min(answers.len() - 1)].1.clone();
-            if let Some(old) = input {
-                let typed = r.text(0);
-                if password {
-                    if answer != Answer::Cancel {
-                        answer = Answer::Password(typed);
-                    }
-                } else if matches!(answer, Answer::Rename(_))
-                    || matches!(answer, Answer::Exists(Exists::Overwrite, false)) && typed != old
-                {
-                    answer = Answer::Rename(typed);
-                }
-            }
+            let typed = input.is_some().then(|| r.text(0));
+            let answer = q.decide(r.button, typed.as_deref());
             op.answer(answer);
             for r in app.ops.iter_mut().filter(|r| r.op.id == op.id) {
                 r.asking = false;

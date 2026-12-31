@@ -6,12 +6,15 @@ use crate::find::Find;
 use crate::menu::{self, COMMANDS, MORE_KEYS, TOOLS};
 use commander_core::archive::{self, Agreement, PackOptions, PACK_FORMATS};
 use commander_core::checksum::Algo;
-use commander_core::config::{Bookmark, SizeFormat, ViewMode};
+use commander_core::config::{Bookmark, Config, SizeFormat, ViewMode};
+use commander_core::filter::{self, CopyOptions};
+use commander_core::journal;
 use commander_core::ops::{self, AttrChange, DeleteMode, Exists, Job, Op};
 use commander_core::sort::SortKey;
 use commander_core::drives::DriveKind;
-use commander_core::{format, fs, i18n, ssh, tr, vfs, Entry, Location};
+use commander_core::{format, fs, i18n, listing, ssh, tr, vfs, Entry, Location};
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
+use std::time::{Duration, Instant};
 
 const EXISTS: [(&str, Exists); 5] = [
     ("Ask", Exists::Ask),
@@ -20,6 +23,22 @@ const EXISTS: [(&str, Exists); 5] = [
     ("Overwrite older", Exists::OverwriteOlder),
     ("Rename", Exists::AutoRename),
 ];
+
+/// The ways to check a copy.
+const CHECKS: [Algo; 5] = [Algo::Sha256, Algo::Sha512, Algo::Sha1, Algo::Md5, Algo::Crc32];
+/// The choices for the history.
+const HISTORY_DAYS: [u32; 5] = [0, 7, 30, 90, 365];
+
+/// What the dialog of copying shows.
+#[derive(Clone)]
+struct CopyForm {
+    from: Location,
+    targets: Vec<Entry>,
+    moving: bool,
+    to: String,
+    exists: usize,
+    options: CopyOptions,
+}
 
 /// What the dialog of packing shows.
 struct PackForm {
@@ -78,6 +97,7 @@ impl App {
             "Move" => self.copy_dialog(true, false),
             "Rename" => self.rename_dialog(),
             "MakeDir" => self.make_dir(),
+            "History" => self.history(),
             "Delete" => self.delete_dialog(false, false),
             "DeleteOther" => self.delete_dialog(true, false),
             "Wipe" => self.delete_dialog(false, true),
@@ -488,28 +508,131 @@ impl App {
         if same && targets.len() == 1 {
             text += &targets[0].name;
         }
-        let base = from.work_dir();
-        Dialog::new(tr(if moving { "Move" } else { "Copy" }))
-            .message(what(&targets))
-            .text(&tr("To"), &text)
-            .choice(&tr("If the file exists"), exists_options(), 0)
-            .buttons(&[if moving { "Move" } else { "Copy" }, "Cancel"])
-            .accept(self, move |app, r| {
-                if r.text(0).trim().is_empty() {
-                    return;
+        let options = self.cfg.copying.clone();
+        self.ask_copy(CopyForm { from, targets, moving, to: text, exists: 0, options });
+    }
+
+    fn ask_copy(&mut self, form: CopyForm) {
+        let mut message = what(&form.targets);
+        let only = &form.options;
+        if !only.only.is_empty() || !only.except.is_empty() {
+            // Only as long as nobody has to wait for it.
+            let start = Instant::now();
+            if let Some(c) = filter::count(&paths(&form.targets), only, &|| start.elapsed() > Duration::from_secs(2)) {
+                let size = self.cfg.settings.size(c.bytes);
+                message += &format!("\n{}: {} ({size}), {}: {}", tr("Files"), c.files, tr("Left out"), c.left_out);
+            }
+        }
+        let action = if form.moving { "Move" } else { "Copy" };
+        let archived = form.from.is_archive();
+        let names: &[&str] = if archived { &[action, "Cancel"] } else { &[action, "More options", "Cancel"] };
+        Dialog::new(tr(action))
+            .message(message)
+            .text(&tr("To"), &form.to)
+            .choice(&tr("If the file exists"), exists_options(), form.exists)
+            .buttons(names)
+            .show(self, move |app, r| {
+                let form = CopyForm { to: r.text(0), exists: r.index(1), ..form };
+                match r.button {
+                    0 if !form.to.trim().is_empty() => app.copy(form),
+                    1 if !archived => app.copy_options(form),
+                    _ => {}
                 }
-                let (dest, rename) = ops::parse_target(&base, &r.text(0), targets.len());
-                let exists = EXISTS[r.index(1)].1;
-                app.start_job(match from {
-                    Location::Archive { file, inner: base } => Job::Extract {
-                        file,
-                        base,
-                        picks: inner(&targets),
-                        dest: rename.map_or(dest.clone(), |n| fs::child(&dest, &n)),
-                        exists,
+            });
+    }
+
+    fn copy(&mut self, form: CopyForm) {
+        let CopyForm { from, targets, moving, to, exists, options } = form;
+        // Masks are meant for one time.
+        let kept = CopyOptions { only: String::new(), except: String::new(), ..options.clone() };
+        if !from.is_archive() && self.cfg.copying != kept {
+            self.cfg.copying = kept;
+            self.save();
+        }
+        let (dest, rename) = ops::parse_target(&from.work_dir(), &to, targets.len());
+        let exists = EXISTS[exists].1;
+        self.start_job(match from {
+            Location::Archive { file, inner: base } => Job::Extract {
+                file,
+                base,
+                picks: inner(&targets),
+                dest: rename.map_or(dest.clone(), |n| fs::child(&dest, &n)),
+                exists,
+            },
+            _ => Job::Copy { sources: paths(&targets), dest, rename, exists, moving, options },
+        });
+    }
+
+    fn copy_options(&mut self, form: CopyForm) {
+        let o = &form.options;
+        let mut checks = vec![tr("No")];
+        checks.extend(CHECKS.iter().map(|a| a.name().to_string()));
+        let check = o.verify.and_then(|v| CHECKS.iter().position(|c| *c == v)).map_or(0, |i| i + 1);
+        Dialog::new(tr("More options"))
+            .text(&tr("Only these files, for example *.jpg; *.png"), &o.only)
+            .text(&tr("Except these files and folders"), &o.except)
+            .choice(&tr("Read the copy again and compare it"), checks, check)
+            .check(&tr("Keep the attributes"), o.attributes)
+            .check(&tr("Keep the dates of folders"), o.folder_times)
+            .buttons(&["OK", "Cancel"])
+            .show(self, move |app, r| {
+                let mut form = form;
+                if r.button == 0 {
+                    form.options = CopyOptions {
+                        only: r.text(0).trim().into(),
+                        except: r.text(1).trim().into(),
+                        verify: r.index(2).checked_sub(1).map(|i| CHECKS[i]),
+                        attributes: r.checked(3),
+                        folder_times: r.checked(4),
+                    };
+                }
+                app.ask_copy(form);
+            });
+    }
+
+    // ------------------------------------------------------------ History
+
+    fn history(&mut self) {
+        let records = journal::list();
+        if records.is_empty() {
+            return self.info(
+                &tr("History of operations"),
+                tr(match journal::is_on() {
+                    true => "Nothing has been copied, moved, renamed or deleted yet.",
+                    false => "The history is off. It can be switched on in the settings, under “Operations”.",
+                }),
+            );
+        }
+        let rows = records.iter().map(|r| format!("{}  {}  {}  {}", r.date(), r.action(), r.place(), r.result()));
+        Dialog::new(tr("History of operations"))
+            .list(rows.collect(), 0)
+            .buttons(&["Details", "Repeat what has failed", "Undo", "Close"])
+            .show(self, move |app, r| {
+                let record = &records[r.index(0).min(records.len() - 1)];
+                let items = journal::items(record);
+                match r.button {
+                    0 => {
+                        let mut text = record.details(&items);
+                        // The window has no room for thousands of lines.
+                        if let Some((end, _)) = text.match_indices('\n').nth(200) {
+                            text.truncate(end);
+                            text += "\n…";
+                        }
+                        Dialog::new(record.action()).message(text).buttons(&["Back"]).show(app, |app, _| app.history());
+                    }
+                    1 => match journal::retry(record, &items) {
+                        Ok(job) => app.start_job(job),
+                        Err(why) => app.info(&tr("Repeat what has failed"), why),
                     },
-                    _ => Job::Copy { sources: paths(&targets), dest, rename, exists, moving },
-                });
+                    2 => match journal::undo(record, &items, app.cfg.settings.delete_to_trash) {
+                        Ok(undo) => Dialog::new(tr("Undo"))
+                            .message(undo.text())
+                            .buttons(&["Undo", "Cancel"])
+                            .accept(app, move |app, _| app.start_job(Job::Undo(undo))),
+                        Err(why) => app.info(&tr("Undo"), why),
+                    },
+                    _ => {}
+                }
             });
     }
 
@@ -547,26 +670,35 @@ impl App {
         let base = self.work_dir();
         Dialog::new(tr("New folder"))
             .text(&tr("Name"), "")
+            .check(&tr("Several folders with “|” between the names"), false)
             .buttons(&["Create", "Cancel"])
             .accept(self, move |app, r| {
-                if r.text(0).trim().is_empty() {
-                    return;
-                }
-                let path = vfs::resolve_input(&base, &r.text(0));
-                if fs::symlink_metadata(&path).is_ok() {
-                    let text = tr("A file or folder with this name already exists");
-                    return app.error(format!("{}\n{text}", fs::show(&path)));
-                }
-                match fs::create_dir_all(&path) {
-                    Ok(()) => {
-                        let first = path.strip_prefix(&base).ok().and_then(|p| p.iter().next());
-                        match first.map(fs::show_name) {
-                            Some(name) => app.refresh_on(side, name),
-                            None => app.refresh(side),
+                let mut problems = Vec::new();
+                let mut first = None;
+                for name in listing::names(&r.text(0), r.checked(1)) {
+                    let path = vfs::resolve_input(&base, &name);
+                    let res = match fs::symlink_metadata(&path) {
+                        Ok(_) => Err(tr("A file or folder with this name already exists")),
+                        Err(_) => fs::create_dir_all(&path).map_err(|e| ops::describe_fully(&path, &e)),
+                    };
+                    match res {
+                        Ok(()) if first.is_none() => {
+                            let name = path.strip_prefix(&base).ok().and_then(|p| p.iter().next());
+                            first = Some(name.map(fs::show_name));
                         }
-                        app.refresh(1 - side);
+                        Ok(()) => {}
+                        Err(why) => problems.push(format!("{}\n{why}", fs::show(&path))),
                     }
-                    Err(e) => app.io_error(&path, &e),
+                }
+                if let Some(first) = first {
+                    match first {
+                        Some(name) => app.refresh_on(side, name),
+                        None => app.refresh(side),
+                    }
+                    app.refresh(1 - side);
+                }
+                if !problems.is_empty() {
+                    app.error(problems.join("\n\n"));
                 }
             });
     }
@@ -899,6 +1031,10 @@ impl App {
         if has_dirs {
             d = d.check(&tr("Including the contents of folders"), false);
         }
+        let owner = cfg!(unix) && !fs::is_remote(&first.path);
+        if owner {
+            d = d.text(&tr("Owner"), "").text(&tr("Group"), "");
+        }
         d.buttons(&["Apply", "Cancel"]).accept(self, move |app, r| {
             let mut change = AttrChange::default();
             for (i, (_, bit)) in bits.iter().enumerate() {
@@ -914,6 +1050,11 @@ impl App {
                 }
             }
             change.recursive = has_dirs && r.checked(bits.len() + 1);
+            if owner {
+                let name = |i: usize| Some(r.text(i).trim().to_string()).filter(|t| !t.is_empty());
+                let at = bits.len() + 1 + has_dirs as usize;
+                (change.owner, change.group) = (name(at), name(at + 1));
+            }
             if !change.is_empty() {
                 app.start_job(Job::Attributes { paths: paths(&targets), change });
             }
@@ -938,6 +1079,11 @@ impl App {
             .check(&tr("Delete to the recycle bin"), s.delete_to_trash)
             .check(&tr("Confirm deletion"), s.confirm_delete)
             .choice(&tr("Parallel work"), threads, s.threads.min(most))
+            .choice(
+                &tr("History of operations"),
+                ["Off", "7 days", "30 days", "90 days", "A year"].iter().map(|n| tr(n)).collect(),
+                HISTORY_DAYS.iter().position(|d| *d == s.history_days).unwrap_or(2),
+            )
             .buttons(&["Save", "Cancel"])
             .accept(self, |app, r| {
                 let s = &mut app.cfg.settings;
@@ -954,6 +1100,8 @@ impl App {
                 s.confirm_delete = r.checked(6);
                 s.threads = r.index(7);
                 commander_core::threads::set(s.threads);
+                s.history_days = HISTORY_DAYS[r.index(8)];
+                journal::keep(Config::dir().join("history"), s.history_days);
                 i18n::set_language(&s.language);
                 app.rearrange();
                 app.save();

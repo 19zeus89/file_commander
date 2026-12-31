@@ -142,8 +142,9 @@ fn languages_are_alike() {
 #[test]
 fn a_language_is_found_and_used() {
     use commander_core::i18n;
-    // The user's own files are looked at, too; there is none.
-    std::env::set_var("COMMANDER_CONFIG_DIR", std::env::temp_dir().join("commander-no-settings"));
+    // The files of the project as if they were the user's own: only a debug
+    // version looks for them there by itself.
+    std::env::set_var("COMMANDER_CONFIG_DIR", root());
     let codes: Vec<&str> = i18n::languages().iter().map(|l| l.code.as_str()).collect();
     assert_eq!(codes, ["en", "uk", "ru", "de", "fr", "es", "it", "pl", "pt", "ro", "bg", "vi", "zh", "ja"]);
     assert_eq!(i18n::set_language("de"), "de");

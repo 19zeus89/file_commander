@@ -17,177 +17,6 @@ export component Cell inherits Text {
     overflow: elide;
 }
 
-// ---------------------------------------------------------------- Multi-rename
-
-export struct RenameForm {
-    name: string,
-    ext: string,
-    find: string,
-    replace: string,
-    regex: bool,
-    match-case: bool,
-    name-case: int,
-    ext-case: int,
-    start: string,
-    step: string,
-    width: int,
-}
-
-export struct RenameRow { old: string, new: string, error: string, changed: bool }
-
-export component RenameWindow inherits Window {
-    title: @tr("Multi-rename tool");
-    icon: Icons.app;
-    min-width: 900px;
-    min-height: 440px;
-    background: Theme.window;
-    default-font-size: 13px;
-    default-font-family: Theme.font;
-
-    in-out property <RenameForm> form;
-    in property <[RenameRow]> rows;
-    in property <string> status;
-    in property <bool> valid;
-    in property <bool> undoable;
-    callback changed();
-    callback run();
-    callback undo();
-    callback reset();
-    callback leave();
-
-    property <[string]> cases: [@tr("Unchanged"), @tr("UPPERCASE"), @tr("lowercase"), @tr("First letter"), @tr("Every Word")];
-
-    FocusScope {
-        capture-key-pressed(e) => {
-            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
-        }
-        key-pressed(e) => {
-            if (e.text == Key.Escape) { root.leave(); return accept; }
-            if (e.text == Key.F9) { root.run(); return accept; }
-            return reject;
-        }
-        VerticalLayout {
-            padding: 16px;
-            spacing: 12px;
-            HorizontalLayout {
-                spacing: 12px;
-                vertical-stretch: 0;
-                Card {
-                    horizontal-stretch: 3;
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 8px;
-                        alignment: start;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            VerticalLayout {
-                                horizontal-stretch: 3;
-                                spacing: 4px;
-                                Label { text: @tr("Name mask"); }
-                                LineEdit {
-                                    text <=> root.form.name;
-                                    edited => { root.changed(); }
-                                    init => { self.focus(); }
-                                }
-                                ComboBox { model: root.cases; current-index <=> root.form.name-case; selected => { root.changed(); } }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 4px;
-                                Label { text: @tr("Extension"); }
-                                LineEdit { text <=> root.form.ext; edited => { root.changed(); } }
-                                ComboBox { model: root.cases; current-index <=> root.form.ext-case; selected => { root.changed(); } }
-                            }
-                        }
-                        Text {
-                            text: @tr("[N] name, [N1-3] characters, [E] extension, [C] counter, [P] parent directory, [YYYY] [MM] [DD] [hh] [nn] [ss] date");
-                            font-size: 12px;
-                            color: Theme.text-tertiary;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-                Card {
-                    horizontal-stretch: 2;
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 8px;
-                        alignment: start;
-                        Label { text: @tr("Find and replace"); }
-                        LineEdit { placeholder-text: @tr("Find"); text <=> root.form.find; edited => { root.changed(); } }
-                        LineEdit { placeholder-text: @tr("Replace with"); text <=> root.form.replace; edited => { root.changed(); } }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            CheckBox { text: @tr("Regular expression"); checked <=> root.form.regex; toggled => { root.changed(); } }
-                            CheckBox { text: @tr("Match case"); checked <=> root.form.match-case; toggled => { root.changed(); } }
-                        }
-                    }
-                }
-                Card {
-                    horizontal-stretch: 1;
-                    VerticalLayout {
-                        padding: 14px;
-                        spacing: 8px;
-                        alignment: start;
-                        Label { text: @tr("Counter"); }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Label { text: @tr("Start at"); width: 76px; }
-                            LineEdit { text <=> root.form.start; min-width: 80px; edited => { root.changed(); } }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Label { text: @tr("Step"); width: 76px; }
-                            LineEdit { text <=> root.form.step; min-width: 80px; edited => { root.changed(); } }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Label { text: @tr("Digits"); width: 76px; }
-                            SpinBox { minimum: 1; maximum: 12; value <=> root.form.width; edited => { root.changed(); } }
-                        }
-                    }
-                }
-            }
-            Card {
-                vertical-stretch: 1;
-                clip: true;
-                VerticalLayout {
-                    HorizontalLayout {
-                        height: 32px;
-                        padding-left: 14px;
-                        padding-right: 18px;
-                        Label { text: @tr("Old name"); horizontal-stretch: 1; preferred-width: 0px; }
-                        Label { text: @tr("New name"); horizontal-stretch: 1; preferred-width: 0px; }
-                    }
-                    Rectangle { height: 1px; background: Theme.divider; }
-                    ListView {
-                        for r in root.rows: HorizontalLayout {
-                            height: 28px;
-                            padding-left: 14px;
-                            padding-right: 18px;
-                            Cell { text: r.old; horizontal-stretch: 1; preferred-width: 0px; }
-                            Cell {
-                                text: r.error == "" ? r.new : r.new + " — " + r.error;
-                                horizontal-stretch: 1;
-                                preferred-width: 0px;
-                                color: r.error != "" ? Theme.danger : r.changed ? Theme.accent-text : Theme.text-secondary;
-                            }
-                        }
-                    }
-                }
-            }
-            HorizontalLayout {
-                spacing: 8px;
-                vertical-stretch: 0;
-                Text { text: root.status; color: Theme.text-secondary; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                Button { text: @tr("Reset"); clicked => { root.reset(); } }
-                Button { text: @tr("Undo"); enabled: root.undoable; clicked => { root.undo(); } }
-                Button { text: @tr("Rename"); primary: true; enabled: root.valid; clicked => { root.run(); } }
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------- Synchronisation
 
 export struct SyncForm {
@@ -459,6 +288,8 @@ export struct SettingsForm {
     // 0: only one, 1: the number in `threads`, 2: as many as possible.
     threads-kind: int,
     threads: int,
+    // 0: no history, else 7, 30, 90 or 365 days.
+    history: int,
 }
 
 export struct QuickChoice { name: string, title: string, on: bool }
@@ -790,6 +621,11 @@ export component SettingsWindow inherits Window {
                                     if root.form.threads-kind == 1: SpinBox { minimum: min(2, root.max-threads); maximum: root.max-threads; value <=> root.form.threads; edited => { root.changed(); } }
                                     ComboBox { width: 260px; model: root.thread-kinds; current-index <=> root.form.threads-kind; selected => { root.changed(); } }
                                 }
+                            }
+                            SettingRow {
+                                title: @tr("History of operations");
+                                description: @tr("Names and paths of copied, moved, renamed and deleted files, to repeat or undo something. Contents and passwords are never in it");
+                                ComboBox { width: 260px; model: [@tr("Off"), @tr("7 days"), @tr("30 days"), @tr("90 days"), @tr("A year")]; current-index <=> root.form.history; selected => { root.changed(); } }
                             }
                             SettingRow {
                                 title: @tr("Window of a command from the command line");

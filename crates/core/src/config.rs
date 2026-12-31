@@ -142,6 +142,8 @@ pub struct Settings {
     /// How many files are searched, copied, moved or deleted at once; 0 means
     /// as many as possible.
     pub threads: usize,
+    /// How long the history of operations is kept; 0 means that there is none.
+    pub history_days: u32,
 }
 
 impl Default for Settings {
@@ -183,6 +185,7 @@ impl Default for Settings {
             hex_group: 1,
             hex_big_endian: false,
             threads: 0,
+            history_days: 30,
         }
     }
 }
@@ -261,6 +264,9 @@ pub struct Config {
     pub search_masks: Vec<String>,
     pub search_texts: Vec<String>,
     pub searches: Vec<Template>,
+    pub renames: Vec<crate::rename::Template>,
+    /// How files were copied the last time, without the masks.
+    pub copying: crate::filter::CopyOptions,
     /// The two programs remember their windows separately.
     pub gui: Session,
     pub tui: Session,

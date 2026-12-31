@@ -60,6 +60,7 @@ commands! {
     "Hotlist", "Directory hotlist", "Ctrl+\\", "Ctrl+D";
     "DirHistory", "Directory history", "Alt+H";
     "CommandHistory", "Command history", "Alt+F8";
+    "History", "History of operations";
     "Filter", "Quick filter", "Ctrl+F";
     "QuickSearch", "Quick search", "Ctrl+S", "Alt+S";
     "QuickView", "Quick view", "Ctrl+Q";
@@ -120,7 +121,7 @@ pub const MENUS: &[(&str, &[&str])] = &[
         "Properties", "-", "SelectGroup", "UnselectGroup", "Invert", "SelectAll", "-", "Quit",
     ]),
     ("Command", &[
-        "Find", "Hotlist", "DirHistory", "CommandHistory", "-", "Swap", "SameDir", "CompareDirs",
+        "Find", "Hotlist", "DirHistory", "CommandHistory", "History", "-", "Swap", "SameDir", "CompareDirs",
         "QuickView", "Screen", "-", "NewTab", "CloseTab", "NextTab",
     ]),
     ("Tools", TOOLS),

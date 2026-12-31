@@ -107,6 +107,7 @@ pub fn open(app: &Rc<App>) {
     });
     win.set_place(fs::show(&app.location(side).work_dir()).into());
     win.set_all_times(!far);
+    win.set_has_owner(cfg!(unix) && !far);
     win.set_has_folders(targets.iter().any(|e| e.is_dir()));
     crate::calendar::connect(&win);
     let first = first.clone();
@@ -238,7 +239,10 @@ impl AttributesTool {
         let f: AttributesForm = self.win.get_form();
         let (set, clear) = change(&self.bits, &self.first, &self.states.borrow(), f.inside);
         let all = self.win.get_all_times();
+        let name = |text: &str| Some(text.trim().to_string()).filter(|t| !t.is_empty());
         Ok(AttrChange {
+            owner: name(&f.owner),
+            group: name(&f.group),
             set,
             clear,
             times: Times {

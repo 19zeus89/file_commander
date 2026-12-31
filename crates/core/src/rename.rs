@@ -7,13 +7,14 @@
 use crate::entry::split_ext;
 use crate::tr;
 use chrono::{DateTime, Local};
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use crate::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Case {
     Keep,
     Upper,
@@ -56,7 +57,20 @@ impl Case {
     }
 }
 
-#[derive(Clone, Debug)]
+/// Where to look for the text that is replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Area {
+    Whole,
+    Name,
+    Extension,
+}
+
+impl Area {
+    pub const ALL: [Area; 3] = [Area::Whole, Area::Name, Area::Extension];
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Rules {
     pub name: String,
     pub ext: String,
@@ -64,6 +78,7 @@ pub struct Rules {
     pub replace: String,
     pub regex: bool,
     pub case_sensitive: bool,
+    pub area: Area,
     pub name_case: Case,
     pub ext_case: Case,
     pub start: i64,
@@ -80,6 +95,7 @@ impl Default for Rules {
             replace: String::new(),
             regex: false,
             case_sensitive: false,
+            area: Area::Whole,
             name_case: Case::Keep,
             ext_case: Case::Keep,
             start: 1,
@@ -94,6 +110,7 @@ pub struct Source {
     pub path: PathBuf,
     pub is_dir: bool,
     pub modified: Option<SystemTime>,
+    pub size: u64,
 }
 
 impl Source {
@@ -107,6 +124,30 @@ pub struct Preview {
     pub old: String,
     pub new: String,
     pub error: Option<String>,
+}
+
+/// A set of rules under a name.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Template {
+    pub name: String,
+    #[serde(default)]
+    pub rules: Rules,
+}
+
+/// The rules to begin with, and what they do to a name.
+pub const EXAMPLES: [(&str, &str); 7] = [
+    ("[N]_[C]", "photo_1.jpg"),
+    ("[C] [N]", "1 photo.jpg"),
+    ("[YYYY]-[MM]-[DD] [N]", "2026-12-31 photo.jpg"),
+    ("[P]_[N]", "folder_photo.jpg"),
+    ("[N1-3]", "pho.jpg"),
+    ("[N-3-]", "oto.jpg"),
+    ("[P] [C]", "folder 1.jpg"),
+];
+
+/// What looking for and replacing makes of any text.
+pub fn trial(text: &str, rules: &Rules) -> Result<String, String> {
+    Ok(replaced(text.to_string(), false, rules, finder(rules)?.as_ref()))
 }
 
 /// New names for all files with the problems that would prevent renaming.
@@ -134,16 +175,16 @@ pub fn preview(files: &[Source], rules: &Rules) -> Result<Vec<Preview>, String> 
     let dir = |f: &Source| f.path.parent().unwrap_or(Path::new("")).to_path_buf();
     let leaving: HashSet<PathBuf> =
         files.iter().map(|f| key(&dir(f), &f.name())).collect();
-    let mut taken: HashSet<PathBuf> = HashSet::new();
+    let mut taken: HashMap<PathBuf, String> = HashMap::new();
     for (f, p) in files.iter().zip(&mut out) {
         if p.error.is_some() {
             continue;
         }
         let k = key(&dir(f), &p.new);
-        if !taken.insert(k.clone()) {
-            p.error = Some(tr("Duplicate name"));
+        if let Some(other) = taken.insert(k.clone(), p.old.clone()) {
+            p.error = Some(format!("{}: {other}", tr("Another file gets this name, too")));
         } else if !leaving.contains(&k) && !fs::is_remote(&f.path) && fs::symlink_metadata(fs::child(&dir(f), &p.new)).is_ok() {
-            p.error = Some(tr("The file already exists"));
+            p.error = Some(tr("A file that is not in the list has this name"));
         }
     }
     Ok(out)
@@ -183,14 +224,29 @@ fn new_name(f: &Source, index: usize, rules: &Rules, finder: Option<&regex::Rege
     let name = expand(&rules.name, f, stem, ext, index, rules);
     let ext = expand(&rules.ext, f, stem, ext, index, rules);
     let joined = if ext.is_empty() { name } else { format!("{name}.{ext}") };
-    let replaced = match finder {
-        Some(re) if rules.regex => re.replace_all(&joined, rules.replace.as_str()).into_owned(),
-        Some(re) => re.replace_all(&joined, regex::NoExpand(&rules.replace)).into_owned(),
-        None => joined,
-    };
+    let replaced = replaced(joined, f.is_dir, rules, finder);
     let (n, e) = if f.is_dir { (replaced.as_str(), "") } else { split_ext(&replaced) };
     let (n, e) = (rules.name_case.apply(n), rules.ext_case.apply(e));
     if e.is_empty() && !replaced.ends_with('.') { n } else { format!("{n}.{e}") }
+}
+
+fn replaced(name: String, is_dir: bool, rules: &Rules, finder: Option<&regex::Regex>) -> String {
+    let Some(re) = finder else { return name };
+    let change = |text: &str| match rules.regex {
+        true => re.replace_all(text, rules.replace.as_str()).into_owned(),
+        false => re.replace_all(text, regex::NoExpand(&rules.replace)).into_owned(),
+    };
+    let (stem, ext) = if is_dir { (&*name, "") } else { split_ext(&name) };
+    match rules.area {
+        Area::Whole => change(&name),
+        Area::Name if ext.is_empty() => change(&name),
+        Area::Name => format!("{}.{ext}", change(stem)),
+        Area::Extension if ext.is_empty() => name,
+        Area::Extension => match change(ext) {
+            e if e.is_empty() => stem.to_string(),
+            e => format!("{stem}.{e}"),
+        },
+    }
 }
 
 fn expand(mask: &str, f: &Source, stem: &str, ext: &str, index: usize, rules: &Rules) -> String {
@@ -339,35 +395,66 @@ pub fn pairs(files: &[Source], previews: &[Preview]) -> io::Result<Vec<(PathBuf,
     Ok(files.iter().zip(previews).map(|(f, p)| (f.path.clone(), to(f, p))).collect())
 }
 
-/// Renames everything or nothing. Names may be swapped or shifted: files whose
-/// target is occupied by another file of the list go through a temporary name.
+/// Why renaming has stopped.
+#[derive(Debug)]
+pub struct Failure {
+    pub path: PathBuf,
+    pub error: io::Error,
+    /// Files that could not get their old names back: how they are called now, and
+    /// what they were called before.
+    pub stuck: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Renames everything or nothing. Names may be swapped or shifted: a file waits until
+/// its new name is free, and one of a circle gets another name for a moment.
 /// Links inside of folders are not looked at, see [`crate::ops::Job::Rename`].
-pub fn all(pairs: &[(PathBuf, PathBuf)]) -> Result<(), (PathBuf, io::Error)> {
-    if let [(from, to)] = pairs {
-        return rename_new(from, to).map_err(|e| (from.clone(), e));
-    }
-    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut step = |from: &Path, to: &Path, shown: &Path| {
-        rename_new(from, to).map_err(|e| (shown.to_path_buf(), e))?;
-        done.push((from.to_path_buf(), to.to_path_buf()));
+pub fn all(pairs: &[(PathBuf, PathBuf)]) -> Result<(), Failure> {
+    let key = |p: &Path| if cfg!(target_os = "linux") { p.to_path_buf() } else { p.to_string_lossy().to_lowercase().into() };
+    // Where the files are, after each step.
+    let mut now: Vec<PathBuf> = pairs.iter().map(|p| p.0.clone()).collect();
+    let mut steps: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
+    let mut step = |i: usize, to: PathBuf, now: &mut Vec<PathBuf>| {
+        rename_new(&now[i], &to).map_err(|e| (pairs[i].0.clone(), e))?;
+        steps.push((i, now[i].clone(), to.clone()));
+        now[i] = to;
         Ok(())
     };
+    let mut wait: HashSet<usize> = (0..pairs.len()).filter(|i| pairs[*i].0 != pairs[*i].1).collect();
+    let taken: HashSet<PathBuf> = wait.iter().map(|i| key(&pairs[*i].0)).collect();
+    let wants: HashMap<PathBuf, usize> = wait.iter().map(|i| (key(&pairs[*i].1), *i)).collect();
+    // Other letters of the same name are possible at once.
+    let mut ready: Vec<usize> = (0..pairs.len())
+        .filter(|i| wait.contains(i) && (key(&pairs[*i].0) == key(&pairs[*i].1) || !taken.contains(&key(&pairs[*i].1))))
+        .collect();
     let res = (|| {
-        let mut second = Vec::new();
-        for (i, (from, to)) in pairs.iter().enumerate().filter(|(_, p)| p.0 != p.1) {
-            let dir = from.parent().unwrap_or(Path::new(""));
-            let tmp = fs::child(dir, &format!(".ren{}-{i}.tmp", std::process::id()));
-            step(from, &tmp, from)?;
-            second.push((tmp, to, from));
+        for first in 0..pairs.len() {
+            loop {
+                while let Some(i) = ready.pop() {
+                    let old = key(&now[i]);
+                    wait.remove(&i);
+                    step(i, pairs[i].1.clone(), &mut now)?;
+                    // Somebody may have waited for the name.
+                    ready.extend(wants.get(&old).filter(|n| wait.contains(n) && **n != i));
+                }
+                if !wait.contains(&first) {
+                    break;
+                }
+                // Only circles are left.
+                let old = key(&now[first]);
+                step(first, crate::fsutil::aside(&pairs[first].0), &mut now)?;
+                ready.extend(wants.get(&old).filter(|n| wait.contains(n)));
+            }
         }
-        second.iter().try_for_each(|(tmp, to, from)| step(tmp, to, from))
+        Ok(())
     })();
-    if res.is_err() {
-        for (from, to) in done.iter().rev() {
-            let _ = fs::rename(to, from);
+    let Err((path, error)) = res else { return Ok(()) };
+    for (i, from, to) in steps.iter().rev() {
+        if now[*i] == *to && rename_new(to, from).is_ok() {
+            now[*i] = from.clone();
         }
     }
-    res
+    let stuck = now.into_iter().zip(pairs).filter(|(n, p)| *n != p.0).map(|(n, p)| (n, p.0.clone())).collect();
+    Err(Failure { path, error, stuck })
 }
 
 /// `fs::rename` replaces existing files; this one refuses.
@@ -386,10 +473,60 @@ mod tests {
     use super::*;
 
     fn src(p: &str) -> Source {
-        Source { path: PathBuf::from("dir").join(p), is_dir: false, modified: None }
+        Source { path: PathBuf::from("dir").join(p), is_dir: false, modified: None, size: 0 }
     }
     fn one(name: &str, rules: Rules) -> String {
         preview(&[src(name)], &rules).unwrap()[0].new.clone()
+    }
+
+    #[test]
+    fn replacing_in_a_part_of_the_name() {
+        let r = |area, find: &str, replace: &str, regex| Rules { area, find: find.into(), replace: replace.into(), regex, ..Default::default() };
+        for (area, name) in [(Area::Whole, "bbb.bbb"), (Area::Name, "bbb.aaa"), (Area::Extension, "aaa.bbb")] {
+            assert_eq!(one("aaa.aaa", r(area, "a", "b", false)), name);
+        }
+        assert_eq!(one("a.b.jpg", r(Area::Name, "^", "x", true)), "xa.b.jpg");
+        assert_eq!(one("a.b.jpg", r(Area::Name, "$", "x", true)), "a.bx.jpg");
+        assert_eq!(one("plain", r(Area::Extension, "plain", "x", false)), "plain");
+        assert_eq!(one("a.bak", r(Area::Extension, "bak", "", false)), "a");
+        assert_eq!(trial("IMG_12", &r(Area::Whole, r"(\d+)", "<$1>", true)).unwrap(), "IMG_<12>");
+        assert!(trial("a", &r(Area::Whole, "(", "", true)).is_err());
+        for (mask, name) in EXAMPLES {
+            let f = Source { path: PathBuf::from("folder/photo.jpg"), is_dir: false, modified: crate::format::parse_date_seconds("2026-12-31 12:00:00"), size: 0 };
+            let rules = Rules { name: mask.into(), ..Default::default() };
+            assert_eq!(preview(&[f], &rules).unwrap()[0].new, name, "{mask}");
+        }
+    }
+
+    /// Chains and circles in any order, and nothing by halves.
+    #[test]
+    fn names_that_wait_for_each_other() {
+        let t = tempfile::tempdir().unwrap();
+        let p = |s: &str| t.path().join(s);
+        let set = || (0..6).for_each(|i| std::fs::write(p(&i.to_string()), i.to_string()).unwrap());
+        let read = || (0..7).map(|i| std::fs::read_to_string(p(&i.to_string())).unwrap_or_else(|_| "-".into())).collect::<String>();
+        let list = |l: &[(u32, u32)]| -> Vec<_> { l.iter().map(|(a, b)| (p(&a.to_string()), p(&b.to_string()))).collect() };
+        for (pairs, end) in [
+            // Everything one further, from both ends.
+            (vec![(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)], "-012345"),
+            (vec![(5, 6), (4, 5), (3, 4), (2, 3), (1, 2), (0, 1)], "-012345"),
+            // Two circles and one that stays.
+            (vec![(0, 1), (1, 0), (2, 2), (3, 4), (4, 5), (5, 3)], "102534-"),
+        ] {
+            set();
+            all(&list(&pairs)).unwrap();
+            assert_eq!(read(), end);
+            let _ = std::fs::remove_file(p("6"));
+        }
+        set();
+        std::fs::write(p("6"), "6").unwrap();
+        let f = all(&list(&[(0, 1), (1, 0), (2, 3), (3, 6)])).unwrap_err();
+        assert!(f.path == p("3") && f.stuck.is_empty(), "{f:?}");
+        assert_eq!((read(), std::fs::read_dir(t.path()).unwrap().count()), ("0123456".into(), 7));
+        // Only the letters change.
+        std::fs::write(p("name"), "n").unwrap();
+        all(&[(p("name"), p("NAME")), (p("6"), p("7"))]).unwrap();
+        assert!(std::fs::read_dir(t.path()).unwrap().any(|i| i.unwrap().file_name() == "NAME"));
     }
 
     #[test]
@@ -467,7 +604,7 @@ mod tests {
         let mk = |n: &str| {
             let p = t.path().join(n);
             fs::write(&p, n).unwrap();
-            Source { path: p, is_dir: false, modified: None }
+            Source { path: p, is_dir: false, modified: None, size: 0 }
         };
         let files = [mk("1.txt"), mk("2.txt")];
         mk("9.txt");

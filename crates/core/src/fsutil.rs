@@ -262,6 +262,11 @@ impl Stamp {
     pub fn of(path: &Path) -> Option<Stamp> {
         fs::symlink_metadata(path).ok().map(|m| Stamp::new(&m))
     }
+
+    /// A folder itself, not a link to one.
+    pub fn is_dir(&self) -> bool {
+        self.dir && !self.link
+    }
 }
 
 /// A name for something unfinished next to `path`.
@@ -313,6 +318,72 @@ pub fn replace(new: &Path, to: &Path) -> io::Result<()> {
         });
     }
     remove_file(&old)
+}
+
+/// The same, but it is a folder that goes, with all that is in it. It is deleted only
+/// when the new thing has its name. Returns what could not be deleted then, and why.
+pub fn replace_folder(new: &Path, to: &Path) -> io::Result<Option<(PathBuf, io::Error)>> {
+    let old = aside(to);
+    fs::rename(to, &old)?;
+    if let Err(e) = fs::rename(new, to) {
+        return Err(match fs::rename(&old, to) {
+            Ok(()) => e,
+            Err(_) => io::Error::new(e.kind(), format!("{e}\n{}: {}", crate::tr("The old folder is here"), fs::show(&old))),
+        });
+    }
+    Ok(remove_tree(&old).err().map(|e| {
+        // Under a name that tells what it is.
+        let rest = ops::free_name(to);
+        (if fs::rename(&old, &rest).is_ok() { rest } else { old }, e)
+    }))
+}
+
+/// Links in it are deleted themselves, not what they lead to.
+fn remove_tree(dir: &Path) -> io::Result<()> {
+    for i in fs::read_dir(dir)? {
+        let path = i?.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            remove_tree(&path)?;
+        } else {
+            remove_file(&path)?;
+        }
+    }
+    remove_dir(dir)
+}
+
+/// The usual limit of file systems.
+const NAME: usize = 255;
+
+/// Unix counts bytes, Windows and macOS count what UTF-16 needs.
+pub fn name_length(name: &str, place: &Path) -> usize {
+    if fs::is_remote(place) || cfg!(not(any(windows, target_os = "macos"))) {
+        name.len()
+    } else {
+        name.encode_utf16().count()
+    }
+}
+
+/// The limit, if the last part of the path has more. How long the whole path is does
+/// not matter.
+pub fn too_long(path: &Path) -> Option<usize> {
+    let name = path.file_name()?;
+    // The usual case is decided without the rest.
+    if name.len() <= NAME || fs::is_phone(path) {
+        return None;
+    }
+    (name_length(&fs::show_name(name), path) > NAME).then_some(NAME)
+}
+
+/// The beginning of the name with its extension.
+pub fn shortened(name: &str, place: &Path, limit: usize) -> String {
+    let (stem, ext) = crate::entry::split_ext(name);
+    let ext = if ext.is_empty() || ext.len() > 40 { String::new() } else { format!(".{ext}") };
+    let mut stem = stem.to_string();
+    while !stem.is_empty() && name_length(&stem, place) + name_length(&ext, place) > limit {
+        stem.pop();
+    }
+    stem.trim_end().to_string() + &ext
 }
 
 /// Finds out early whether [`replace`] will be refused.
@@ -396,6 +467,44 @@ pub fn copy_attributes(src: &Path, to: &Path, meta: &Metadata) -> io::Result<()>
     fs::set_modified(to, meta.modified()?)
 }
 
+/// The same as the system gives to new files.
+pub fn usual_attributes(path: &Path) -> io::Result<()> {
+    if fs::is_remote(path) {
+        return Ok(());
+    }
+    // Windows: "archive". Unix: everybody may read.
+    sys::set_attrs(path, if cfg!(windows) { 0x20 } else { 0o644 })
+}
+
+/// Unix: names or numbers of the owner and the group. Usually only the administrator
+/// may give files away.
+pub fn set_owner(path: &Path, owner: Option<&str>, group: Option<&str>) -> io::Result<()> {
+    #[cfg(unix)]
+    if !fs::is_remote(path) {
+        return sys::set_owner(path, owner, group);
+    }
+    let _ = (path, owner, group);
+    Err(io::Error::new(io::ErrorKind::Unsupported, crate::tr("The owner cannot be changed here")))
+}
+
+pub fn usual_folder(path: &Path) -> io::Result<()> {
+    if fs::is_remote(path) {
+        return Ok(());
+    }
+    sys::set_attrs(path, if cfg!(windows) { 0 } else { 0o755 })
+}
+
+/// Reads what is on the disk, not what the system still has in memory.
+pub fn open_uncached(path: &Path) -> io::Result<Box<dyn io::Read>> {
+    #[cfg(windows)]
+    if !fs::is_remote(path) {
+        if let Ok(f) = sys::Uncached::open(path) {
+            return Ok(Box::new(f));
+        }
+    }
+    Ok(Box::new(fs::File::open(path)?))
+}
+
 pub fn set_attrs(path: &Path, attrs: u32) -> io::Result<()> {
     if fs::is_remote(path) { fs::set_mode(path, attrs) } else { sys::set_attrs(path, attrs) }
 }
@@ -410,6 +519,7 @@ pub fn free_space(dir: &Path) -> Option<u64> {
 #[cfg(windows)]
 mod sys {
     use super::*;
+    use std::io::Read;
     use std::fs::Metadata;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
@@ -597,6 +707,53 @@ mod sys {
         }
     }
 
+    /// The memory for this has to begin at a multiple of the size of a sector.
+    pub struct Uncached {
+        file: std::fs::File,
+        buf: Vec<u8>,
+        start: usize,
+        pos: usize,
+        len: usize,
+    }
+
+    impl Uncached {
+        const SIZE: usize = 1 << 20;
+        const ALIGN: usize = 1 << 16;
+
+        pub fn open(path: &Path) -> io::Result<Uncached> {
+            use std::os::windows::fs::OpenOptionsExt;
+            const NO_BUFFERING: u32 = 0x2000_0000;
+            const SEQUENTIAL: u32 = 0x0800_0000;
+            let file = std::fs::File::options().read(true).custom_flags(NO_BUFFERING | SEQUENTIAL).open(path)?;
+            let buf = vec![0; Self::SIZE + Self::ALIGN];
+            let start = buf.as_ptr().align_offset(Self::ALIGN);
+            let mut new = Uncached { file, buf, start, pos: 0, len: 0 };
+            // Some file systems refuse this only now.
+            new.fill()?;
+            Ok(new)
+        }
+
+        fn fill(&mut self) -> io::Result<()> {
+            self.pos = 0;
+            self.len = self.file.read(&mut self.buf[self.start..self.start + Self::SIZE])?;
+            Ok(())
+        }
+    }
+
+    impl Read for Uncached {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            // After the last part the position is no multiple any more.
+            if self.pos == self.len && self.len == Self::SIZE {
+                self.fill()?;
+            }
+            let n = out.len().min(self.len - self.pos);
+            let at = self.start + self.pos;
+            out[..n].copy_from_slice(&self.buf[at..at + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
     struct Watch<'a> {
         ctx: &'a mut Ctx,
         done: u64,
@@ -708,6 +865,21 @@ mod sys {
 
     pub fn set_attrs(path: &Path, mode: u32) -> io::Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777))
+    }
+
+    pub fn set_owner(path: &Path, owner: Option<&str>, group: Option<&str>) -> io::Result<()> {
+        let unknown = |name: &str| io::Error::new(io::ErrorKind::NotFound, format!("{}: {name}", crate::tr("There is no such user or group")));
+        let text = |name: &str| std::ffi::CString::new(name).map_err(|_| unknown(name));
+        // SAFETY: the strings end with a zero, the results are read at once.
+        let user = |name: &str| unsafe { libc::getpwnam(text(name)?.as_ptr()).as_ref() }.map(|p| p.pw_uid).ok_or_else(|| unknown(name));
+        // SAFETY: the same.
+        let team = |name: &str| unsafe { libc::getgrnam(text(name)?.as_ptr()).as_ref() }.map(|g| g.gr_gid).ok_or_else(|| unknown(name));
+        let number = |name: Option<&str>, find: &dyn Fn(&str) -> io::Result<u32>| match name {
+            Some(n) => n.parse().or_else(|_| find(n)).map(Some),
+            None => Ok(None),
+        };
+        // A link itself, not what it leads to.
+        std::os::unix::fs::lchown(path, number(owner, &user)?, number(group, &team)?)
     }
 
     pub fn copy_attributes(_: &Path, to: &Path, meta: &Metadata) -> io::Result<()> {
@@ -907,6 +1079,15 @@ pub(crate) mod tests {
     /// Like a drive without links, or a user without the right to make them.
     pub fn may_link(at: &Path) -> io::Result<()> {
         if at.to_string_lossy().contains("no-links-here") { Err(io::ErrorKind::PermissionDenied.into()) } else { Ok(()) }
+    }
+
+    /// Like a disk that writes something else.
+    pub fn spoil(name: &Path, written: &Path) {
+        if name.to_string_lossy().contains("spoil-me") {
+            let mut data = std::fs::read(written).unwrap();
+            data[0] ^= 1;
+            std::fs::write(written, data).unwrap();
+        }
     }
 
     /// Junctions need no privileges, unlike symbolic links.

@@ -2,8 +2,9 @@
 
 use crate::app::App;
 use commander_core::keyboard::starts_with;
+use commander_core::ops::Side;
 use commander_core::tr;
-use commander_ui::{DialogState, Field, FieldKind, FlyoutState, MenuItemInfo, QuickAction};
+use commander_ui::{DialogSide, DialogState, Field, FieldKind, FlyoutState, MenuItemInfo, QuickAction};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::path::Path;
 use std::rc::Rc;
@@ -14,6 +15,8 @@ pub struct Dialog {
     pub title: String,
     pub message: String,
     pub report: String,
+    /// Two things beside each other.
+    pub sides: Vec<Side>,
     pub buttons: Vec<String>,
     pub danger: bool,
     pub width: f32,
@@ -47,6 +50,15 @@ fn strings(list: &[String]) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(list.iter().map(SharedString::from).collect::<Vec<_>>()))
 }
 
+fn card(s: &Side) -> DialogSide {
+    DialogSide { title: s.title.as_str().into(), path: whole_path(&s.path).into(), detail: s.lines.join("\n").into() }
+}
+
+/// A long path must not be broken behind the letter of its drive or the arrow.
+fn whole_path(text: &str) -> String {
+    text.replace(":\\", ":\u{2060}\\").replace("→ ", "→\u{a0}")
+}
+
 /// The last button is always the one that Escape presses.
 impl Dialog {
     pub fn new(title: impl Into<String>) -> Dialog {
@@ -54,6 +66,7 @@ impl Dialog {
             title: title.into(),
             message: String::new(),
             report: String::new(),
+            sides: Vec::new(),
             buttons: Vec::new(),
             danger: false,
             width: 460.0,
@@ -109,6 +122,19 @@ impl Dialog {
             index: index as i32,
             ..Default::default()
         })
+    }
+
+    /// Several lines.
+    pub fn area(self, label: &str) -> Self {
+        self.field(Field { kind: FieldKind::Area, label: label.into(), ..Default::default() })
+    }
+
+    /// The last field appears only when `follow` wants it.
+    pub fn hidden(mut self, on: bool) -> Self {
+        if let Some(f) = self.fields.last_mut() {
+            f.hidden = on;
+        }
+        self
     }
 
     /// A line that only tells something; `follow` may change it.
@@ -169,19 +195,27 @@ impl App {
         self.close_menu();
         self.generation.set(self.generation.get() + 1);
         self.win.set_dialog_fields(ModelRc::new(VecModel::from(d.fields.clone())));
-        // A long path must not be broken behind the letter of its drive or the arrow.
-        let message = d.message.replace(":\\", ":\u{2060}\\").replace("→ ", "→\u{a0}");
+        let message = whole_path(&d.message);
         self.win.set_dialog(DialogState {
             open: true,
             title: d.title.as_str().into(),
             message: message.into(),
             report: d.report.as_str().into(),
+            sides: ModelRc::new(VecModel::from(d.sides.iter().map(card).collect::<Vec<_>>())),
             buttons: strings(&d.buttons),
             danger: d.danger,
             width: d.width,
             generation: self.generation.get(),
         });
         *self.dialog.borrow_mut() = Some(d);
+    }
+
+    /// Something that took a while is known now. Nothing happens if another dialog is
+    /// there meanwhile.
+    pub fn dialog_note(&self, generation: i32, i: usize, text: String) {
+        if self.generation.get() == generation && self.win.get_dialog().open {
+            self.dialog_changed(i as i32, |f| f.label = text.into());
+        }
     }
 
     fn dialog_changed(&self, i: i32, change: impl FnOnce(&mut Field)) {

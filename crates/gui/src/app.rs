@@ -7,12 +7,12 @@ use crate::icons::Icons;
 use crate::rows::{brief_columns, widest_names, Rows};
 use commander_core::config::{Config, Theme as ThemeSetting, ViewMode};
 use commander_core::drives::{Drive, DriveKind};
-use commander_core::ops::{Answer, Exists, Job, Op, Phase, Progress};
+use commander_core::ops::{Exists, Job, Op, Phase, Progress};
 use commander_core::panel::{Load, Loaded, Panel, Tab};
 use commander_core::watch::Watcher;
 use commander_core::{archive, format, fs, fsutil, network, phone, ssh, tr, vfs, Entry, Location};
 use commander_ui::{
-    DriveInfo, FieldKind, FileRow, MainWindow, OpInfo, PanelState, Panels, SearchCard, TabInfo, View, SystemMenu,
+    DriveInfo, FileRow, MainWindow, OpInfo, PanelState, Panels, SearchCard, TabInfo, View, SystemMenu,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
@@ -393,6 +393,7 @@ impl App {
             commander_ui::east_asian_fonts(lang);
             commander_office::set_language(lang, commander_core::tr, locale);
             commander_core::threads::set(set.threads);
+            crate::history::keep(set.history_days);
             self.win.set_show_command_line(set.show_command_line);
             self.win.global::<Panels>().set_drag_moves(set.drag_moves.unwrap_or(false));
             self.win.set_show_function_keys(set.show_function_keys);
@@ -998,33 +999,20 @@ impl App {
     }
 
     fn ask(self: &Rc<Self>, op: Op, q: commander_core::ops::Question) {
-        let answers: Vec<(String, Answer)> = q.buttons();
-        let mut d = Dialog::new(q.title()).message(q.text()).width(560.0);
-        d.buttons = answers.iter().map(|a| a.0.clone()).collect();
+        let sides = q.sides();
+        // Three buttons in a row need more room than two.
+        let width = if sides.is_some() { 700.0 } else { 560.0 };
+        let mut d = Dialog::new(q.title()).message(if sides.is_some() { q.comment() } else { q.text() }).width(width);
+        d.sides = sides.into_iter().flatten().collect();
+        d.buttons = q.buttons().into_iter().map(|b| b.0).collect();
         let input = q.input();
         if let Some(text) = &input {
             let password = matches!(q, commander_core::ops::Question::Password { .. });
-            let label = tr(if password { "Password" } else { "New name" });
-            d = if password { d.password(&label) } else { d.text(&label, text.as_str()) };
+            d = if password { d.password(&q.label()) } else { d.text(&q.label(), text.as_str()) };
         }
         d.show(self, move |app, r| {
-            let mut answer = answers[r.button.min(answers.len() - 1)].1.clone();
-            if let Some(old) = input {
-                let typed = r.text(0);
-                match r.fields[0].kind {
-                    FieldKind::Password => {
-                        if answer != Answer::Cancel {
-                            answer = Answer::Password(typed);
-                        }
-                    }
-                    _ if matches!(answer, Answer::Rename(_)) => answer = Answer::Rename(typed),
-                    // A changed name counts more than "Overwrite".
-                    _ if matches!(answer, Answer::Exists(Exists::Overwrite, false)) && typed != old => {
-                        answer = Answer::Rename(typed)
-                    }
-                    _ => {}
-                }
-            }
+            let typed = input.is_some().then(|| r.text(0));
+            let answer = q.decide(r.button, typed.as_deref());
             op.answer(answer);
             for r in app.ops.borrow_mut().iter_mut().filter(|r| r.op.id == op.id) {
                 r.asking = false;

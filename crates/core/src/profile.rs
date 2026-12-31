@@ -18,6 +18,7 @@ pub struct Profile {
     pub programs: Vec<Program>,
     pub hotlist: Vec<Bookmark>,
     pub searches: Vec<Template>,
+    pub renames: Vec<crate::rename::Template>,
 }
 
 /// A profile that has been read but not used yet.
@@ -56,6 +57,7 @@ pub fn write(cfg: &Config) -> io::Result<String> {
         programs: cfg.programs.clone(),
         hotlist: cfg.hotlist.clone(),
         searches: cfg.searches.clone(),
+        renames: cfg.renames.clone(),
     };
     Ok(serde_json::to_string_pretty(&profile)?)
 }
@@ -132,6 +134,11 @@ impl Config {
         for s in new.searches {
             if !self.searches.iter().any(|t| t.name == s.name) {
                 self.searches.push(s);
+            }
+        }
+        for r in new.renames {
+            if !self.renames.iter().any(|t| t.name == r.name) {
+                self.renames.push(r);
             }
         }
     }

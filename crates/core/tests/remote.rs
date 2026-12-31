@@ -75,7 +75,7 @@ fn get(path: &Path) -> String {
 }
 
 fn copy(source: PathBuf, dest: PathBuf, moving: bool) -> Job {
-    Job::Copy { sources: vec![source], dest, rename: None, exists: Exists::Overwrite, moving }
+    Job::Copy { sources: vec![source], dest, rename: None, exists: Exists::Overwrite, moving, options: Default::default() }
 }
 
 fn run(job: Job) -> Progress {
@@ -269,7 +269,7 @@ fn tools() {
     run(Job::Combine { first: t.far("d/sub/one.txt.001"), target: t.far("whole.txt") });
     assert_eq!(t.there("whole.txt"), "some words");
 
-    let from = rename::Source { path: t.far("d/three.log"), is_dir: false, modified: None };
+    let from = rename::Source { path: t.far("d/three.log"), is_dir: false, modified: None, size: 0 };
     let rules = rename::Rules { name: "[N]-[C]".into(), ..Default::default() };
     let files = [from];
     let new = rename::preview(&files, &rules).unwrap();

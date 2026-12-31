@@ -200,6 +200,7 @@ impl App {
                 | "PackFiles" | "ExtractFiles" | "TestArchive" | "OpenArchive" | "CheckSumCalc" | "CheckSumVerify"
                 | "FileSpliter" | "FileLinker" | "FileProperties" | "SetFileProperties" | "GoToFile" | "GoToTarget"
                 | "CopyToClipboard" | "CutToClipboard" | "CopyNamesToClip" | "CopyFullNamesToClip" | "MultiRename"
+                | "CopyRelativeToClip" | "CopyNetworkToClip"
         ) || self.cfg.borrow().programs.iter().any(|p| p.id == name && commander_core::launch::needs_file(p));
         if of_files && (!on_file || targets.is_empty()) {
             return Some("no file is chosen");

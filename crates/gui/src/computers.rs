@@ -463,6 +463,7 @@ impl App {
             rename: None,
             exists: Exists::Overwrite,
             moving: false,
+            options: Default::default(),
         };
         let e = e.clone();
         self.run_op(Op::spawn(job), Some(Box::new(move |app, p| {

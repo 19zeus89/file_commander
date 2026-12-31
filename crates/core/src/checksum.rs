@@ -1,11 +1,11 @@
 use crate::ops::{describe, Cancelled, Ctx, PumpError};
-use crate::tr;
+use crate::{fsutil, tr};
 use sha2::Digest;
 use crate::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Algo {
     Crc32,
     Md5,
@@ -72,7 +72,21 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 pub fn hash_file(ctx: &mut Ctx, path: &Path, algo: Algo) -> Result<String, PumpError> {
-    let mut f = File::open(path).map_err(PumpError::Io)?;
+    hash(ctx, &mut File::open(path).map_err(PumpError::Io)?, algo)
+}
+
+/// The original and its copy, which is read from the disk and not from the memory.
+pub fn check_copy(ctx: &mut Ctx, src: &Path, copy: &Path, algo: Algo) -> Result<(), PumpError> {
+    let first = hash_file(ctx, src, algo)?;
+    let second = hash(ctx, &mut *fsutil::open_uncached(copy).map_err(PumpError::Io)?, algo)?;
+    if first == second {
+        return Ok(());
+    }
+    let text = tr("The copy differs from the original, so it has been thrown away");
+    Err(PumpError::Io(io::Error::new(io::ErrorKind::InvalidData, text)))
+}
+
+fn hash(ctx: &mut Ctx, f: &mut dyn io::Read, algo: Algo) -> Result<String, PumpError> {
     let mut h = match algo {
         Algo::Crc32 => Hasher::Crc(crc32fast::Hasher::new()),
         Algo::Md5 => Hasher::Md5(Default::default()),
@@ -80,7 +94,7 @@ pub fn hash_file(ctx: &mut Ctx, path: &Path, algo: Algo) -> Result<String, PumpE
         Algo::Sha256 => Hasher::Sha256(Default::default()),
         Algo::Sha512 => Hasher::Sha512(Default::default()),
     };
-    ctx.pump(&mut f, &mut h)?;
+    ctx.pump(f, &mut h)?;
     Ok(match h {
         Hasher::Crc(h) => format!("{:08X}", h.finalize()),
         Hasher::Md5(h) => hex(&h.finalize()),

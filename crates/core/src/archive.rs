@@ -1,7 +1,7 @@
 //! Reading and writing of zip, 7z and tar archives.
 
 use crate::entry::{Entry, Kind};
-use crate::ops::{Cancelled, Ctx, ExistsChoice};
+use crate::ops::{self, Cancelled, Ctx, ExistsChoice, FileInfo, Thing};
 use crate::{busy, fsutil, tr};
 use std::collections::{HashMap, HashSet};
 use crate::fs::{self, File};
@@ -600,7 +600,13 @@ pub fn extract(
     dest: &Path,
 ) -> Result<(), Cancelled> {
     loop {
-        match extract_once(ctx, file, base, picks, dest) {
+        let errors = ctx.errors();
+        let done = extract_once(ctx, file, base, picks, dest);
+        if done.is_ok() && ctx.errors() == errors {
+            return ops::drop_displaced(ctx);
+        }
+        ops::put_back(ctx);
+        match done {
             Ok(()) => return Ok(()),
             Err(Fail::Cancelled) => return Err(Cancelled),
             Err(Fail::Io(e)) if needs_password(&e) => {
@@ -643,29 +649,22 @@ fn extract_once(
     let base = if base.is_empty() { String::new() } else { format!("{base}/") };
     let mut inside = Inside::new(dest)?;
 
-    // Returns the target path, or None to skip the item.
-    let mut place = |ctx: &mut Ctx, path: &str, is_dir: bool| -> Option<PathBuf> {
+    // Returns the target path, or None to skip the item. `size` is None for a folder.
+    let mut place = |ctx: &mut Ctx, path: &str, size: Option<u64>| -> Result<Option<PathBuf>, Fail> {
         if path.is_empty() || !is_picked(path, picks) {
-            return None;
+            return Ok(None);
         }
         let rel = path.strip_prefix(&base).unwrap_or(path);
-        match safe_path(rel) {
-            Some(p) => {
-                let target = dest.join(p);
-                let dir = if is_dir { Some(&*target) } else { target.parent() };
-                if dir.is_none_or(|d| inside.allows(ctx, d)) {
-                    return Some(target);
-                }
-                if !is_dir {
-                    ctx.skip_file(0);
-                }
-                None
-            }
-            None => {
-                ctx.note(format!("{}: {}", tr("Unsafe path skipped"), path));
-                None
-            }
+        let Some(p) = safe_path(rel) else {
+            ctx.note(format!("{}: {}", tr("Unsafe path skipped"), path));
+            return Ok(None);
+        };
+        let Some(size) = size else { return Ok(inside.folder(ctx, &p)?) };
+        let dir = inside.folder(ctx, p.parent().unwrap_or(Path::new("")))?;
+        if dir.is_none() {
+            ctx.skip_file(size);
         }
+        Ok(dir.zip(p.file_name()).map(|(d, n)| d.join(n)))
     };
 
     match detect_deep(file)? {
@@ -681,7 +680,8 @@ fn extract_once(
                     (n.clone(), n.ends_with(['/', '\\']), f.encrypted())
                 };
                 let path = norm(&name);
-                let Some(target) = place(ctx, &path, is_dir) else { continue };
+                let size = (!is_dir).then(|| zip.by_index_raw(i).map_or(0, |f| f.size()));
+                let Some(target) = place(ctx, &path, size)? else { continue };
                 if is_dir {
                     fs::create_dir_all(&target)?;
                     continue;
@@ -705,7 +705,8 @@ fn extract_once(
                 let path = norm(e.name());
                 let step = (|| -> Result<(), Fail> {
                     ctx.check()?;
-                    let Some(target) = place(ctx, &path, e.is_directory()) else { return Ok(()) };
+                    let size = (!e.is_directory()).then(|| e.size());
+                    let Some(target) = place(ctx, &path, size)? else { return Ok(()) };
                     if e.is_directory() {
                         fs::create_dir_all(&target)?;
                         return Ok(());
@@ -737,7 +738,8 @@ fn extract_once(
                 let path = norm(&e.path().map_err(broken)?.to_string_lossy());
                 let h = e.header().clone();
                 let ty = h.entry_type();
-                let Some(target) = place(ctx, &path, ty.is_dir()) else { continue };
+                let size = (!ty.is_dir()).then(|| h.size().unwrap_or(0));
+                let Some(target) = place(ctx, &path, size)? else { continue };
                 if ty.is_dir() {
                     fs::create_dir_all(&target)?;
                 } else if ty.is_file() {
@@ -750,14 +752,14 @@ fn extract_once(
                 }
             }
             for (at, to) in links {
-                make_link(ctx, &at, &to);
+                make_link(ctx, &at, &to)?;
             }
             // The checksum of the whole archive comes last.
             io::copy(&mut tar.into_inner(), &mut io::sink()).map_err(broken)?;
         }
         Format::Single(codec) => {
             let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            if let Some(target) = place(ctx, &name, false) {
+            if let Some(target) = place(ctx, &name, Some(0))? {
                 let time = fs::metadata(file)?.modified().ok();
                 let kind = name_of(file);
                 let r = decoder(codec, File::open(file)?).map_err(|e| in_archive(kind, e))?;
@@ -773,7 +775,8 @@ fn extract_once(
 struct Inside {
     root: PathBuf,
     real: PathBuf,
-    known: HashMap<PathBuf, bool>,
+    /// Where the folders of the archive are, `None` if nothing is extracted there.
+    known: HashMap<PathBuf, Option<PathBuf>>,
 }
 
 impl Inside {
@@ -781,36 +784,57 @@ impl Inside {
         Ok(Inside { root: root.into(), real: fs::canonicalize(root)?, known: HashMap::new() })
     }
 
-    fn allows(&mut self, ctx: &mut Ctx, dir: &Path) -> bool {
-        if dir == self.root || !dir.starts_with(&self.root) {
-            return true;
+    /// The place for a folder of the archive. If something is there already, the user
+    /// may have chosen another name.
+    fn folder(&mut self, ctx: &mut Ctx, dir: &Path) -> Result<Option<PathBuf>, Cancelled> {
+        let (Some(up), Some(name)) = (dir.parent(), dir.file_name()) else { return Ok(Some(self.root.clone())) };
+        if let Some(known) = self.known.get(dir) {
+            return Ok(known.clone());
         }
-        if let Some(&known) = self.known.get(dir) {
-            return known;
-        }
-        let mut ok = dir.parent().is_none_or(|up| self.allows(ctx, up));
-        if ok && fsutil::is_link(dir) && !fs::canonicalize(dir).is_ok_and(|real| real.starts_with(&self.real)) {
-            ctx.fail(dir, &io::Error::other(tr("The link leads out of the folder, nothing is extracted there")));
-            ok = false;
-        }
-        self.known.insert(dir.into(), ok);
-        ok
+        let place = match self.folder(ctx, up)? {
+            None => None,
+            Some(up_there) => {
+                let to = up_there.join(name);
+                if !fsutil::is_link(&to) {
+                    let from = FileInfo::packed(&dir.to_string_lossy(), Thing::Folder, 0, None);
+                    ops::enter(ctx, &from, &to, up.as_os_str().is_empty(), false)?
+                } else if fs::canonicalize(&to).is_ok_and(|real| real.starts_with(&self.real) && fs::is_dir(&real)) {
+                    Some(to)
+                } else {
+                    ctx.fail(&to, &io::Error::other(tr("The link leads out of the folder, nothing is extracted there")));
+                    None
+                }
+            }
+        };
+        self.known.insert(dir.into(), place.clone());
+        Ok(place)
     }
 }
 
 #[cfg(unix)]
-fn make_link(ctx: &mut Ctx, at: &Path, to: &Path) {
+fn make_link(ctx: &mut Ctx, at: &Path, to: &Path) -> Result<(), Cancelled> {
     if let Some(dir) = at.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    if let Err(e) = std::os::unix::fs::symlink(to, at) {
-        ctx.fail(at, &e);
+    let name = at.file_name().unwrap_or_default().to_string_lossy();
+    let source = FileInfo { target: Some(to.into()), ..FileInfo::packed(&name, Thing::Link, 0, None) };
+    let ExistsChoice::Write(at, seen) = ctx.resolve_exists(&source, at.to_path_buf())? else { return Ok(()) };
+    let made = if seen.is_none() {
+        std::os::unix::fs::symlink(to, &at)
+    } else {
+        let new = fsutil::aside(&at);
+        std::os::unix::fs::symlink(to, &new).and_then(|()| ctx.settle(&source, &new, &at, seen).map(|_| ()).map_err(io::Error::other))
+    };
+    if let Err(e) = made {
+        ctx.fail(&at, &e);
     }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn make_link(ctx: &mut Ctx, at: &Path, _: &Path) {
+fn make_link(ctx: &mut Ctx, at: &Path, _: &Path) -> Result<(), Cancelled> {
     ctx.note(format!("{}: {}", tr("Symbolic link skipped"), fs::show(&at)));
+    Ok(())
 }
 
 fn write_item(
@@ -826,7 +850,8 @@ fn write_item(
         fs::create_dir_all(dir)?;
     }
     ctx.start_file(Path::new(from), target, size);
-    let (target, seen, append) = match ctx.resolve_exists(Path::new(from), size, time, target.to_path_buf())? {
+    let source = FileInfo::packed(from, Thing::File, size, time);
+    let (target, seen, append) = match ctx.resolve_exists(&source, target.to_path_buf())? {
         ExistsChoice::Write(p, seen) => (p, seen, false),
         ExistsChoice::Append(p) => (p, None, true),
         ExistsChoice::Skip => {
@@ -870,7 +895,7 @@ fn write_item(
         return Err(e);
     }
     set_mode(&new, mode);
-    if new != target && ctx.settle(Path::new(from), (size, time), &new, &target, seen)?.is_none() {
+    if new != target && ctx.settle(&source, &new, &target, seen)?.is_none() {
         ctx.skip_file(0);
         return Ok(());
     }
