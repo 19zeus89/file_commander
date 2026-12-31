@@ -638,12 +638,12 @@ impl App {
             }
             if r.text(0) != date {
                 match format::parse_date_seconds(&r.text(0)) {
-                    Some(t) => change.modified = Some(t),
+                    Some(t) => change.times.modified = Some(t),
                     None => return app.error(tr("Wrong date; use YYYY-MM-DD hh:mm:ss")),
                 }
             }
             change.recursive = has_dirs && r.checked(bits.len() + 1);
-            if change.set | change.clear != 0 || change.modified.is_some() {
+            if !change.is_empty() {
                 let job = Job::Attributes { paths: Self::sources(&targets), change };
                 app.start_job(job, false);
             }
@@ -855,7 +855,7 @@ impl App {
     }
 }
 
-fn attribute_bits(unix: bool) -> Vec<(&'static str, u32)> {
+pub fn attribute_bits(unix: bool) -> Vec<(&'static str, u32)> {
     if !unix {
         return vec![("Read-only", 0x1), ("Hidden", 0x2), ("System", 0x4), ("Archive attribute", 0x20)];
     }

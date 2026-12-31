@@ -147,7 +147,15 @@ impl Data<'_> {
 fn encoding(charset: u8) -> &'static Encoding {
     use encoding_rs as e;
     match charset {
-        1 if crate::format::is_russian() => e::WINDOWS_1251,
+        // The usual one of the system: that of the language is the best guess.
+        1 => match crate::format::code().as_str() {
+            "ru" | "uk" | "bg" => e::WINDOWS_1251,
+            "pl" | "ro" => e::WINDOWS_1250,
+            "vi" => e::WINDOWS_1258,
+            "zh" => e::GBK,
+            "ja" => e::SHIFT_JIS,
+            _ => e::WINDOWS_1252,
+        },
         77 => e::MACINTOSH,
         128 => e::SHIFT_JIS,
         129 | 130 => e::EUC_KR,

@@ -20,7 +20,6 @@ const MENU_BAR: &str = r#"
 fn main() {
     let config = slint_build::CompilerConfiguration::new()
         .with_style("fluent".into())
-        .with_bundled_translations("../../lang")
         // The same English text always has the same translation.
         .with_default_translation_context(slint_build::DefaultTranslationContext::None);
     // COMMANDER_UI=macos shows the version of macOS on other systems, for checks.
@@ -31,7 +30,6 @@ fn main() {
         _ => PathBuf::from("ui"),
     };
     slint_build::compile_with_config(dir.join("app.slint"), config).expect("UI does not compile");
-    println!("cargo:rerun-if-changed=../../lang");
 }
 
 /// A copy of the UI with the menu bar in the main window.

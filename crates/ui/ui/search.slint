@@ -162,7 +162,7 @@ component HistoryEdit inherits Rectangle {
     }
 }
 
-component DateEdit inherits Rectangle {
+export component DateEdit inherits Rectangle {
     in-out property <string> text <=> edit.text;
     callback accepted;
     callback edited;
@@ -170,6 +170,8 @@ component DateEdit inherits Rectangle {
     HorizontalLayout {
         spacing: 2px;
         edit := LineEdit {
+            // Its usual one leaves no space for the button.
+            min-width: 100px;
             placeholder-text: @tr("dd.mm.yyyy");
             accepted => { root.accepted(); }
             edited => { root.edited(); }
@@ -255,7 +257,7 @@ component DateEdit inherits Rectangle {
 }
 
 // A check box that can also say "does not matter".
-component TriBox inherits Rectangle {
+export component TriBox inherits Rectangle {
     in property <string> text;
     in property <int> state;
     callback clicked;
@@ -390,7 +392,7 @@ export component SearchWindow inherits Window {
         root.any-attribute = root.attributes[0].state + root.attributes[1].state + root.attributes[2].state
             + root.attributes[3].state + root.attributes[4].state + root.attributes[5].state + root.attributes[6].state > 0;
     }
-    property <length> label-width: 120px;
+    property <length> label-width: 140px;
     property <length> line: 32px;
     // The field with the focus is gone with its page.
     changed page => { scope.focus(); }
@@ -587,7 +589,7 @@ export component SearchWindow inherits Window {
                         HorizontalLayout {
                             height: root.line;
                             spacing: 8px;
-                            CheckBox { text: @tr("Date between"); width: 130px; checked <=> root.form.by-date; }
+                            CheckBox { text: @tr("Date between"); width: 150px; checked <=> root.form.by-date; }
                             DateEdit { text <=> root.form.date-from; edited => { root.form.by-date = true; } accepted => { root.run(); } }
                             Label { text: @tr("and"); }
                             DateEdit { text <=> root.form.date-to; edited => { root.form.by-date = true; } accepted => { root.run(); } }
@@ -595,21 +597,21 @@ export component SearchWindow inherits Window {
                         HorizontalLayout {
                             height: root.line;
                             spacing: 8px;
-                            CheckBox { text: @tr("Not older than"); width: 130px; checked <=> root.form.by-newer; }
+                            CheckBox { text: @tr("Not older than"); width: 150px; checked <=> root.form.by-newer; }
                             LineEdit { width: 90px; text <=> root.form.newer; edited => { root.form.by-newer = true; } accepted => { root.run(); } }
                             ComboBox { width: 130px; model: root.time-units; current-index <=> root.form.newer-unit; selected => { root.form.by-newer = true; } }
                         }
                         HorizontalLayout {
                             height: root.line;
                             spacing: 8px;
-                            CheckBox { text: @tr("Older than"); width: 130px; checked <=> root.form.by-older; }
+                            CheckBox { text: @tr("Older than"); width: 150px; checked <=> root.form.by-older; }
                             LineEdit { width: 90px; text <=> root.form.older; edited => { root.form.by-older = true; } accepted => { root.run(); } }
                             ComboBox { width: 130px; model: root.time-units; current-index <=> root.form.older-unit; selected => { root.form.by-older = true; } }
                         }
                         HorizontalLayout {
                             height: root.line;
                             spacing: 8px;
-                            CheckBox { text: @tr("File size"); width: 130px; checked <=> root.form.by-size; }
+                            CheckBox { text: @tr("File size"); width: 150px; checked <=> root.form.by-size; }
                             ComboBox { width: 90px; model: ["=", ">", "<", @tr("from…to")]; current-index <=> root.form.size-kind; selected => { root.form.by-size = true; } }
                             LineEdit { width: 90px; text <=> root.form.size; edited => { root.form.by-size = true; } accepted => { root.run(); } }
                             if root.form.size-kind == 3: Label { text: "–"; }

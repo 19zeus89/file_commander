@@ -583,7 +583,7 @@ const ICON_SIZES: [u32; 7] = [16, 20, 24, 32, 40, 48, 64];
 fn form(s: &Settings) -> SettingsForm {
     SettingsForm {
         theme: theme_index(s.theme),
-        language: match i18n::LANGUAGES.iter().position(|l| l.0 == s.language) {
+        language: match i18n::languages().iter().position(|l| l.code == s.language) {
             Some(i) => i as i32 + 1,
             None => 0,
         },
@@ -750,7 +750,7 @@ impl SettingsTool {
     /// Strings that come from the program and not from the markup.
     pub fn texts(&self, app: &App) {
         let mut languages = vec![SharedString::from(tr("Like in the system"))];
-        languages.extend(i18n::LANGUAGES.iter().map(|l| SharedString::from(l.1)));
+        languages.extend(i18n::languages().iter().map(|l| SharedString::from(&l.name)));
         self.win.set_languages(model(languages));
         let lengths = NAME_LENGTHS.iter().map(|&n| match n {
             0 => tr("By the average in the folder").into(),
@@ -781,7 +781,7 @@ impl SettingsTool {
                 _ => Theme::System,
             };
             s.language = match f.language {
-                n if n > 0 => i18n::LANGUAGES[(n - 1) as usize].0.into(),
+                n if n > 0 => i18n::languages()[(n - 1) as usize].code.clone(),
                 _ => "auto".into(),
             };
             s.size_format = if f.size_format == 1 { SizeFormat::Bytes } else { SizeFormat::Human };

@@ -60,10 +60,9 @@ pub fn parse_date_seconds(s: &str) -> Option<SystemTime> {
     let s = s.trim();
     let naive = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
         .or_else(|_| chrono::NaiveDateTime::parse_from_str(&format!("{s}:00"), "%Y-%m-%d %H:%M:%S"))
-        .or_else(|_| {
-            chrono::NaiveDateTime::parse_from_str(&format!("{s} 00:00:00"), "%Y-%m-%d %H:%M:%S")
-        })
-        .ok()?;
+        .ok()
+        // As it is written in the panels, and without a time.
+        .or_else(|| crate::search::parse_date(s).ok().map(|d| d.0))?;
     Local.from_local_datetime(&naive).earliest().map(SystemTime::from)
 }
 
@@ -119,6 +118,8 @@ mod tests {
         let t = parse_date_seconds("2024-05-06 07:08:09").unwrap();
         assert_eq!(date_seconds(Some(t)), "2024-05-06 07:08:09");
         assert_eq!(date_full(Some(t)), "06.05.2024 07:08:09");
+        assert_eq!(parse_date_seconds("06.05.2024 07:08:09"), Some(t));
+        assert_eq!(parse_date_seconds("06.05.2024"), parse_date_seconds("2024-05-06"));
         assert!(parse_date_seconds("2024-05-06").is_some());
         assert!(parse_date_seconds("nonsense").is_none());
     }

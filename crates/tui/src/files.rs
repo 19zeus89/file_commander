@@ -909,12 +909,12 @@ impl App {
             }
             if r.text(0) != date {
                 match format::parse_date_seconds(&r.text(0)) {
-                    Some(t) => change.modified = Some(t),
+                    Some(t) => change.times.modified = Some(t),
                     None => return app.error(tr("Wrong date; use YYYY-MM-DD hh:mm:ss")),
                 }
             }
             change.recursive = has_dirs && r.checked(bits.len() + 1);
-            if change.set | change.clear != 0 || change.modified.is_some() {
+            if !change.is_empty() {
                 app.start_job(Job::Attributes { paths: paths(&targets), change });
             }
         });
@@ -923,8 +923,8 @@ impl App {
     fn options(&mut self) {
         let s = &self.cfg.settings;
         let mut languages = vec![tr("Like in the system")];
-        languages.extend(i18n::LANGUAGES.iter().map(|l| l.1.to_string()));
-        let language = i18n::LANGUAGES.iter().position(|l| l.0 == s.language).map_or(0, |i| i + 1);
+        languages.extend(i18n::languages().iter().map(|l| l.name.clone()));
+        let language = i18n::languages().iter().position(|l| l.code == s.language).map_or(0, |i| i + 1);
         let bytes = (s.size_format == SizeFormat::Bytes) as usize;
         let most = commander_core::threads::available();
         let mut threads = vec![format!("{} ({most})", tr("As many as possible")), tr("Only one thread")];
@@ -943,7 +943,7 @@ impl App {
                 let s = &mut app.cfg.settings;
                 s.language = match r.index(0) {
                     0 => "auto".into(),
-                    n => i18n::LANGUAGES[n - 1].0.into(),
+                    n => i18n::languages()[n - 1].code.clone(),
                 };
                 s.size_format =
                     if r.index(1) == 1 { SizeFormat::Bytes } else { SizeFormat::Human };

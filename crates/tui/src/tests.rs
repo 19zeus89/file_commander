@@ -49,8 +49,10 @@ impl Run {
             std::fs::write(far.join("remote.txt"), "from far away").unwrap();
             // Another computer, and a home without known ones.
             let server = Box::leak(Box::new(TestServer::start(Options::new(&far))));
+            // Only the pictures can be in another language.
+            let language = std::env::var("COMMANDER_TEST_LANGUAGE").unwrap_or("en".into());
             let config = format!(
-                r#"{{"settings":{{"language":"en"}},"servers":[{{"name":"nas","host":"127.0.0.1","port":{},"user":"tester"}}]}}"#,
+                r#"{{"settings":{{"language":"{language}"}},"servers":[{{"name":"nas","host":"127.0.0.1","port":{},"user":"tester"}}]}}"#,
                 server.port
             );
             std::fs::write(dir.join("config.json"), config).unwrap();
@@ -511,7 +513,8 @@ fn every_command_can_be_drawn() {
     }
 }
 
-/// `cargo test -p commander-tui -- --ignored --nocapture pictures`
+/// `cargo test -p commander-tui -- --ignored --nocapture pictures`, in another
+/// language with `COMMANDER_TEST_LANGUAGE=de` and the like.
 #[test]
 #[ignore]
 fn pictures() {

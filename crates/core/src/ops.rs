@@ -432,8 +432,24 @@ pub struct AttrChange {
     /// Bits to set and to clear: Windows attributes or Unix mode bits.
     pub set: u32,
     pub clear: u32,
-    pub modified: Option<SystemTime>,
+    pub times: fs::Times,
     pub recursive: bool,
+    pub only: Only,
+}
+
+/// What is changed in the folders.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Only {
+    #[default]
+    Everything,
+    Files,
+    Folders,
+}
+
+impl AttrChange {
+    pub fn is_empty(&self) -> bool {
+        self.set | self.clear == 0 && self.times.is_empty()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2449,16 +2465,17 @@ fn change_attrs(ctx: &mut Ctx, path: &Path, change: &AttrChange) -> Result<(), C
             }
         }
     }
+    match change.only {
+        Only::Files if is_real_dir(&meta) => return Ok(()),
+        Only::Folders if !is_real_dir(&meta) => return Ok(()),
+        _ => {}
+    }
     ctx.start_file(path, Path::new(""), 0);
     ctx.attempt_io(path, || {
-        // Setting the time first: it fails on files that become read-only.
-        if let Some(t) = change.modified {
-            fsutil::make_writable(path);
-            fs::set_modified(path, t)?;
-        }
+        fs::set_times(path, &change.times)?;
         let old = crate::entry::raw_attrs(&meta);
         let new = (old | change.set) & !change.clear;
-        if new != old || change.modified.is_some() {
+        if new != old {
             fsutil::set_attrs(path, new)?;
         }
         Ok(())

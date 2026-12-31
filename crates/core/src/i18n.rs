@@ -1,34 +1,137 @@
-//! Translations. The strings of the engine and of both interfaces live in one
-//! gettext file per language, `lang/<code>/LC_MESSAGES/commander-ui.po`; the
-//! English text is the key.
+//! Translations. The program itself knows only English; every other language is a
+//! file `lang/<code>.json`, where the English text is the key:
+//!
+//! ```json
+//! { "name": "Deutsch", "formats": { "decimal": "," }, "strings": { "Copy": "Kopieren" } }
+//! ```
 
-use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, RwLock};
 
-const RU: &str = include_str!("../../../lang/ru/LC_MESSAGES/commander-ui.po");
+/// How numbers and dates are written. What is missing is written as in English.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Formats {
+    pub decimal: String,
+    pub thousands: String,
+    /// "dd.mm.yyyy"
+    pub date: String,
+    /// The names of the months after the number of a day.
+    pub months: Vec<String>,
+    pub short_months: Vec<String>,
+    /// From Sunday on.
+    pub days: Vec<String>,
+    pub short_days: Vec<String>,
+}
 
-type Table = HashMap<String, String>;
-static CURRENT: RwLock<Option<&'static Table>> = RwLock::new(None);
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Translation {
+    #[serde(skip)]
+    pub code: String,
+    /// How the language calls itself.
+    pub name: String,
+    pub formats: Formats,
+    pub strings: HashMap<String, String>,
+}
 
-/// Codes and native names of the available languages.
-pub const LANGUAGES: [(&str, &str); 2] = [("en", "English"), ("ru", "Русский")];
+impl Translation {
+    fn find(&self, text: &str) -> Option<&str> {
+        self.strings.get(text).map(String::as_str).filter(|t| !t.is_empty())
+    }
 
-/// "auto" follows the system. Returns the code that was chosen.
+    pub fn tr(&self, text: &str) -> String {
+        self.find(text).unwrap_or(text).to_string()
+    }
+}
+
+/// `None` is English.
+static CURRENT: RwLock<Option<&'static Translation>> = RwLock::new(None);
+
+pub struct Language {
+    pub code: String,
+    pub name: String,
+}
+
+/// The order in lists; other languages follow by their codes.
+const ORDER: [&str; 14] = ["en", "uk", "ru", "de", "fr", "es", "it", "pl", "pt", "ro", "bg", "vi", "zh", "ja"];
+
+/// English and all languages that have a file. They are looked for once.
+pub fn languages() -> &'static [Language] {
+    static ALL: OnceLock<Vec<Language>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut found = BTreeMap::from([("en".to_string(), "English".to_string())]);
+        for dir in folders() {
+            for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = file.path();
+                let code = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                if path.extension().is_some_and(|e| e == "json") && !found.contains_key(&code) {
+                    if let Some(t) = read(&path) {
+                        found.insert(code, t.name);
+                    }
+                }
+            }
+        }
+        let mut all: Vec<Language> = found.into_iter().map(|(code, name)| Language { code, name }).collect();
+        all.sort_by_key(|l| ORDER.iter().position(|o| *o == l.code).unwrap_or(ORDER.len()));
+        all
+    })
+}
+
+/// Where the files may be; the user's own ones come first.
+fn folders() -> Vec<PathBuf> {
+    let mut out = vec![crate::config::Config::dir().join("lang")];
+    let exe = std::env::current_exe().and_then(|e| e.canonicalize()).unwrap_or_default();
+    if let Some(dir) = exe.parent() {
+        out.push(dir.join("lang"));
+        #[cfg(target_os = "macos")]
+        out.push(dir.join("../Resources/lang"));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        out.push(dir.join("../share/commander/lang"));
+    }
+    // The program is tried out from the folder of the sources.
+    #[cfg(debug_assertions)]
+    out.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lang"));
+    out
+}
+
+fn read(path: &Path) -> Option<Translation> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let t: Translation = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    (!t.name.is_empty()).then_some(t)
+}
+
+/// The file of a language. It is read once and stays in the memory: texts of it
+/// may be anywhere.
+pub fn translation(code: &str) -> Option<&'static Translation> {
+    static READ: Mutex<BTreeMap<String, Option<&'static Translation>>> = Mutex::new(BTreeMap::new());
+    // The code comes from the settings and must not lead to another folder.
+    if code == "en" || code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    let mut all = READ.lock().unwrap();
+    *all.entry(code.to_string()).or_insert_with(|| {
+        let mut t = folders().iter().find_map(|d| read(&d.join(format!("{code}.json"))))?;
+        t.code = code.to_string();
+        Some(Box::leak(Box::new(t)))
+    })
+}
+
+/// "auto" follows the system. Returns the code of the language that is used now:
+/// it is English if there is no file.
 pub fn set_language(code: &str) -> &'static str {
-    static RU_TABLE: OnceLock<Table> = OnceLock::new();
-    let system;
-    let code = if code == "auto" || code.is_empty() {
-        system = system_language();
-        system.as_str()
-    } else {
-        code
+    let found = match code {
+        "auto" | "" => {
+            // "pt-BR" is better than "pt", if somebody has made it.
+            let full = sys_locale::get_locale().unwrap_or_default().replace('_', "-");
+            translation(&full).or_else(|| translation(&system_language()))
+        }
+        code => translation(code),
     };
-    let (table, name) = match code {
-        "ru" => (Some(RU_TABLE.get_or_init(|| parse(RU))), "ru"),
-        _ => (None, "en"),
-    };
-    *CURRENT.write().unwrap() = table;
-    name
+    *CURRENT.write().unwrap() = found;
+    found.map_or("en", |t| &t.code)
 }
 
 /// Two-letter code of the system language.
@@ -36,71 +139,12 @@ pub fn system_language() -> String {
     sys_locale::get_locale().unwrap_or_default().chars().take(2).collect::<String>().to_lowercase()
 }
 
+/// The translation, if there is one.
+pub fn find(text: &str) -> Option<&'static str> {
+    let now = *CURRENT.read().unwrap();
+    now.and_then(|t| t.find(text))
+}
+
 pub fn tr(text: &str) -> String {
-    let table = *CURRENT.read().unwrap();
-    match table.and_then(|t| t.get(text)) {
-        Some(t) if !t.is_empty() => t.clone(),
-        _ => text.to_string(),
-    }
-}
-
-fn parse(po: &str) -> Table {
-    let mut out = Table::new();
-    let (mut id, mut text) = (String::new(), String::new());
-    let mut in_text = false;
-    for line in po.lines().map(str::trim).chain(["msgid \"\""]) {
-        if let Some(s) = line.strip_prefix("msgid ") {
-            if !id.is_empty() {
-                out.insert(std::mem::take(&mut id), std::mem::take(&mut text));
-            }
-            text.clear();
-            id = unquote(s);
-            in_text = false;
-        } else if let Some(s) = line.strip_prefix("msgstr ") {
-            text = unquote(s);
-            in_text = true;
-        } else if line.starts_with('"') {
-            if in_text { &mut text } else { &mut id }.push_str(&unquote(line));
-        }
-    }
-    out
-}
-
-fn unquote(s: &str) -> String {
-    let s = s.trim();
-    let s = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(s);
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        match (c, c == '\\') {
-            (_, false) => out.push(c),
-            _ => match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some(c) => out.push(c),
-                None => {}
-            },
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn po_format() {
-        let t = parse("msgid \"\"\nmsgstr \"head\\n\"\n\nmsgid \"a \\\"b\\\"\"\nmsgstr \"\"\n\"x\"\n\"y\"\n");
-        assert_eq!(t["a \"b\""], "xy");
-        assert_eq!(t.len(), 1);
-    }
-
-    #[test]
-    fn shipped_file_is_complete() {
-        let t = parse(RU);
-        assert!(t.len() > 100);
-        let empty: Vec<_> = t.iter().filter(|(_, v)| v.is_empty()).map(|(k, _)| k).collect();
-        assert!(empty.is_empty(), "{empty:?}");
-    }
+    find(text).unwrap_or(text).to_string()
 }

@@ -7,7 +7,10 @@ rust-version.workspace = true
 build = "build.rs"
 
 [dependencies]
-slint = { workspace = true }
+slint = { workspace = true, features = ["unstable-fontique-011"] }
+# Translations at run time: Slint itself has no public way for them yet.
+i-slint-core = { version = "=1.18.1", default-features = false, features = ["tr"] }
+tr = "0.1"
 
 [build-dependencies]
 slint-build = "1.13"

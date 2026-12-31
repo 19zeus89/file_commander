@@ -4,6 +4,7 @@
 use crate::body::label;
 use crate::draw::{Color, Gradient, Matrix, Op, Paint, Path, Shown, Step, BLACK, WHITE};
 use crate::fonts::Fonts;
+use crate::format::tr;
 use crate::geometry::{self, Adjust, Part};
 use crate::metafile::{self, Tools};
 use crate::package::{Link, Links, Package};
@@ -481,10 +482,10 @@ impl<'a> Art<'a> {
             Op::rect(0.0, 0.0, w, h, [0x80, 0x80, 0x80, 0x18]),
             Op::Stroke(Rc::new(Path::rect(0.25, 0.25, w - 0.5, h - 0.5)), grey, 0.5, [].into()),
         ];
-        let words: [&str; 2] = if crate::format::is_russian() { ["Нераспознанный", "объект"] } else { ["Unrecognized", "object"] };
-        let whole = words.join(" ");
+        let whole = tr("Unrecognized object");
+        let words: Vec<&str> = whole.split(' ').collect();
         // In one line if there is enough space for it, otherwise in two.
-        let tries = [vec![whole.as_str()], words.to_vec()].map(|lines| {
+        let tries = [vec![whole.as_str()], words].map(|lines| {
             let wide = lines.iter().map(|l| label(self, l, 1.0, false, BLACK).1).fold(0.01, f32::max);
             let size = ((w - 4.0) / wide).min((h - 2.0) / lines.len() as f32 / 1.2).min(9.0);
             (size, lines)

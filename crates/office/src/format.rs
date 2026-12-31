@@ -1,46 +1,132 @@
 //! Numbers and dates as Excel writes them.
 
 use crate::draw::Color;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeMap;
+use std::sync::{Mutex, RwLock};
 
-/// Numbers have a comma and months have Russian names.
-static RUSSIAN: AtomicBool = AtomicBool::new(false);
+/// How a language writes numbers and dates. What is empty is as in English.
+#[derive(Clone, Debug, Default)]
+pub struct Locale {
+    /// Before the decimals.
+    pub point: String,
+    /// Between the thousands.
+    pub between: String,
+    /// "dd.mm.yyyy"
+    pub date: String,
+    pub months: Vec<String>,
+    /// Many languages have other forms of the names there.
+    pub months_after_day: Vec<String>,
+    pub short_months: Vec<String>,
+    /// From Sunday on.
+    pub days: Vec<String>,
+    pub short_days: Vec<String>,
+}
+
+type Read = fn(&str) -> Option<Locale>;
+
+/// The language of the program.
+struct Language {
+    code: String,
+    locale: &'static Locale,
+    /// Translates a text, and finds out about another language.
+    tr: fn(&str) -> String,
+    read: Read,
+}
+
+static LANGUAGE: RwLock<Option<Language>> = RwLock::new(None);
+static ENGLISH: Locale = Locale {
+    point: String::new(),
+    between: String::new(),
+    date: String::new(),
+    months: Vec::new(),
+    months_after_day: Vec::new(),
+    short_months: Vec::new(),
+    days: Vec::new(),
+    short_days: Vec::new(),
+};
 
 /// The language of the program is that of the numbers and dates, too, as far as
 /// a format does not name another one.
-pub fn set_language(language: &str) {
-    RUSSIAN.store(language.starts_with("ru"), Ordering::Relaxed);
+pub fn set_language(code: &str, tr: fn(&str) -> String, read: Read) {
+    let locale = find(code, read).unwrap_or(&ENGLISH);
+    *LANGUAGE.write().unwrap() = Some(Language { code: code.into(), locale, tr, read });
 }
 
-pub fn is_russian() -> bool {
-    RUSSIAN.load(Ordering::Relaxed)
+/// Every language is read once and stays.
+fn find(code: &str, read: Read) -> Option<&'static Locale> {
+    static FOUND: Mutex<BTreeMap<String, Option<&'static Locale>>> = Mutex::new(BTreeMap::new());
+    if code == "en" {
+        return Some(&ENGLISH);
+    }
+    let mut found = FOUND.lock().unwrap();
+    *found.entry(code.into()).or_insert_with(|| read(code).map(|l| &*Box::leak(Box::new(l))))
 }
 
-const MONTHS: [[&str; 12]; 3] = [
-    [
-        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
-        "December",
-    ],
-    [
-        "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь",
-        "Декабрь",
-    ],
-    // After the number of a day.
-    [
-        "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября",
-        "декабря",
-    ],
+fn locale() -> &'static Locale {
+    LANGUAGE.read().unwrap().as_ref().map_or(&ENGLISH, |l| l.locale)
+}
+
+/// The language that a format asks for; the numbers are those of Windows.
+fn locale_of(id: u32) -> Option<&'static Locale> {
+    let code = match id & 0x3ff {
+        0x02 => "bg",
+        0x04 => "zh",
+        0x07 => "de",
+        0x09 => "en",
+        0x0a => "es",
+        0x0c => "fr",
+        0x10 => "it",
+        0x11 => "ja",
+        0x15 => "pl",
+        0x16 => "pt",
+        0x18 => "ro",
+        0x19 => "ru",
+        0x22 => "uk",
+        0x2a => "vi",
+        _ => return None,
+    };
+    let read = LANGUAGE.read().unwrap().as_ref().map(|l| l.read);
+    find(code, read.unwrap_or(|_| None))
+}
+
+pub fn code() -> String {
+    LANGUAGE.read().unwrap().as_ref().map_or("en".into(), |l| l.code.clone())
+}
+
+/// Translates a text of the program.
+pub fn tr(text: &str) -> String {
+    let tr = LANGUAGE.read().unwrap().as_ref().map(|l| l.tr);
+    tr.map_or(text.into(), |tr| tr(text))
+}
+
+const MONTHS: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+    "December",
 ];
-const DAYS: [[&str; 7]; 2] = [
-    ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
-    ["воскресенье", "понедельник", "вторник", "среда", "четверг", "пятница", "суббота"],
-];
-const SHORT_DAYS: [&str; 7] = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"];
+const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/// The name from the language, otherwise the English one.
+fn name<'a>(list: &'a [String], english: &'a [&str], i: usize) -> &'a str {
+    if list.len() == english.len() { &list[i] } else { english[i] }
+}
+
+/// The date alone, with a time, and a time alone.
+pub fn date_formats() -> [String; 3] {
+    let date = date_format();
+    [date.into(), format!("{date} h:mm"), "h:mm:ss".into()]
+}
+
+fn date_format() -> &'static str {
+    match locale().date.as_str() {
+        "" => "m/d/yyyy",
+        d => d,
+    }
+}
 
 /// The formats that have only a number in the file.
-pub fn built_in(id: u32) -> &'static str {
-    let russian = is_russian();
-    match id {
+pub fn built_in(id: u32) -> String {
+    let points = date_format().contains('.');
+    let format = match id {
         1 => "0",
         2 => "0.00",
         3 => "#,##0",
@@ -52,15 +138,15 @@ pub fn built_in(id: u32) -> &'static str {
         11 => "0.00E+00",
         12 => "# ?/?",
         13 => "# ??/??",
-        14 => if russian { "dd.mm.yyyy" } else { "m/d/yyyy" },
-        15 => if russian { "dd.mmm.yy" } else { "d-mmm-yy" },
-        16 => if russian { "dd.mmm" } else { "d-mmm" },
-        17 => if russian { "mmm.yy" } else { "mmm-yy" },
+        14 => date_format(),
+        15 => if points { "dd.mmm.yy" } else { "d-mmm-yy" },
+        16 => if points { "dd.mmm" } else { "d-mmm" },
+        17 => if points { "mmm.yy" } else { "mmm-yy" },
         18 => "h:mm AM/PM",
         19 => "h:mm:ss AM/PM",
         20 => "h:mm",
         21 => "h:mm:ss",
-        22 => if russian { "dd.mm.yyyy h:mm" } else { "m/d/yyyy h:mm" },
+        22 => return format!("{} h:mm", date_format()),
         27..=36 | 50..=58 => "dd.mm.yyyy",
         37 | 38 => "#,##0;-#,##0",
         39 | 40 => "#,##0.00;-#,##0.00",
@@ -72,7 +158,8 @@ pub fn built_in(id: u32) -> &'static str {
         48 => "##0.0E+0",
         49 => "@",
         _ => "General",
-    }
+    };
+    format.into()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -204,11 +291,11 @@ fn is_date(tokens: &[Token]) -> bool {
 }
 
 fn point() -> char {
-    if is_russian() { ',' } else { '.' }
+    locale().point.chars().next().unwrap_or('.')
 }
 
 fn between() -> char {
-    if is_russian() { '\u{a0}' } else { ',' }
+    locale().between.chars().next().unwrap_or(',')
 }
 
 /// A number with as many digits as are needed.
@@ -257,11 +344,7 @@ fn date(serial: i64, from_1904: bool) -> (i64, u32, u32, usize) {
 }
 
 fn write_date(v: f64, section: &Section, from_1904: bool) -> String {
-    let russian = match section.language {
-        Some(0x419) => true,
-        Some(0x409 | 0x809) => false,
-        _ => is_russian(),
-    };
+    let locale = section.language.and_then(locale_of).unwrap_or_else(locale);
     let tokens = &section.tokens;
     // Parts of a second are written only if there is a place for them.
     let fraction = tokens.iter().skip_while(|t| **t != Token::Point).skip(1).take_while(|t| matches!(t, Token::Digit(_))).count();
@@ -290,11 +373,12 @@ fn write_date(v: f64, section: &Section, from_1904: bool) -> String {
                     continue;
                 }
                 let days = tokens.iter().any(|t| matches!(t, Token::Date('d', 1 | 2)));
-                let names = &MONTHS[if russian { 1 + days as usize } else { 0 }];
-                let name = names[(month as usize - 1) % 12];
+                let names = if days { &locale.months_after_day } else { &locale.months };
+                let month_at = (month as usize - 1) % 12;
+                let name = name(names, &MONTHS, month_at);
                 match long {
                     1 | 2 => out += &pad(month as i64, *long),
-                    3 if russian => out.extend(name.to_lowercase().chars().take(3)),
+                    3 if locale.short_months.len() == 12 => out += &locale.short_months[month_at],
                     3 => out.extend(name.chars().take(3)),
                     5 => out.extend(name.chars().take(1)),
                     _ => out += name,
@@ -306,11 +390,9 @@ fn write_date(v: f64, section: &Section, from_1904: bool) -> String {
                     'y' if *long <= 2 => out += &format!("{:02}", year.rem_euclid(100)),
                     'y' => out += &year.to_string(),
                     'd' if *long <= 2 => out += &pad(number as i64, *long),
-                    'd' if *long == 3 => match russian {
-                        true => out += SHORT_DAYS[week],
-                        false => out.extend(DAYS[0][week].chars().take(3)),
-                    },
-                    'd' => out += DAYS[russian as usize][week],
+                    'd' if *long > 3 => out += name(&locale.days, &DAYS, week),
+                    'd' if locale.short_days.len() == 7 => out += &locale.short_days[week],
+                    'd' => out.extend(DAYS[week].chars().take(3)),
                     'h' => {
                         let h = if half { (hour + 11) % 12 + 1 } else { hour };
                         out += &pad(h as i64, *long);
@@ -612,8 +694,24 @@ mod tests {
         assert_eq!(number(-1.0, "0;[Red]-0", false), ("-1".into(), Some([255, 0, 0, 255])));
     }
 
+    /// What the file of the language says.
+    fn read(code: &str) -> Option<Locale> {
+        let list = |text: &str| text.split(' ').map(String::from).collect();
+        (code == "ru").then(|| Locale {
+            point: ",".into(),
+            between: "\u{a0}".into(),
+            date: "dd.mm.yyyy".into(),
+            months: list("Январь Февраль Март Апрель Май Июнь Июль Август Сентябрь Октябрь Ноябрь Декабрь"),
+            months_after_day: list("января февраля марта апреля мая июня июля августа сентября октября ноября декабря"),
+            short_months: list("янв фев мар апр май июн июл авг сен окт ноя дек"),
+            ..Default::default()
+        })
+    }
+
     #[test]
     fn dates() {
+        // The other tests of this file expect English.
+        set_language("en", str::to_string, read);
         all(&[
             (45658.0, "yyyy-mm-dd", "2025-01-01"),
             (45658.0, "dddd, mmmm d", "Wednesday, January 1"),
@@ -626,6 +724,7 @@ mod tests {
             (0.000011574, "mm:ss.0", "00:01.0"),
             (45658.0, "[$-419]d mmmm yyyy", "1 января 2025"),
             (45658.0, "[$-419]mmmm yyyy;@", "Январь 2025"),
+            (45658.0, "[$-419]dd mmm dddd", "01 янв Wednesday"),
             (-1.0, "d.m.yyyy", "#######"),
         ]);
         assert_eq!(number(0.0, "yyyy", true).0, "1904");

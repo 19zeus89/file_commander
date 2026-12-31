@@ -19,6 +19,7 @@ use std::rc::Rc;
 pub const QUICK: &[&str] = &[
     "CutToClipboard", "CopyToClipboard", "PasteFromClipboard", "RenameOnly", "Delete", "Copy", "Rename", "View",
     "Edit", "PackFiles", "ExtractFiles", "CompareContents", "CheckSumCalc", "CopyFullNamesToClip", "FileProperties",
+    "SetFileProperties",
 ];
 
 /// The short name of a command for a button.
@@ -69,6 +70,7 @@ commands! {
     "FileSpliter", "Split a file";
     "FileLinker", "Combine files";
     "FileProperties", "Properties", "Alt+Enter";
+    "SetFileProperties", "Change attributes", "Ctrl+Shift+A";
     "GoToFile", "Go to the folder of the file";
     "GoToTarget", "Go to the target of the link";
     "CalculateSpace", "Occupied space", "Ctrl+L";
@@ -169,6 +171,7 @@ pub fn about(name: &str) -> &'static str {
         "TransferLeft" | "TransferRight" => "Opens the folder under the cursor there",
         "TargetEqualSource" => "Opens the current folder there",
         "LockTab" => "It stays in its folder",
+        "SetFileProperties" => "Also the date and the time, also for all files of a folder",
         "Palette" => "Finds a command by its name or key",
         _ => "",
     }
@@ -178,7 +181,8 @@ pub const MENUS: &[(&str, &[&str])] = &[
     ("Files", &[
         "Open", "View", "Edit", "EditNew", "-", "Copy", "Rename", "RenameOnly", "MakeDir", "Delete",
         "Wipe", "-", "PackFiles", "ExtractFiles", "TestArchive", "-", "CheckSumCalc",
-        "CheckSumVerify", "FileSpliter", "FileLinker", "-", "FileProperties", "CalculateSpace",
+        "CheckSumVerify", "FileSpliter", "FileLinker", "-", "SetFileProperties", "FileProperties",
+        "CalculateSpace",
         "-", "Exit",
     ]),
     ("Mark", &[
@@ -906,6 +910,7 @@ impl App {
             "FileSpliter" => self.split_dialog(),
             "FileLinker" => self.combine_dialog(),
             "FileProperties" => self.properties_dialog(),
+            "SetFileProperties" => crate::attributes::open(self),
             "GoToFile" => self.go_to_file(),
             "GoToTarget" => self.go_to_target(),
             "CalculateSpace" => self.calculate_space(),

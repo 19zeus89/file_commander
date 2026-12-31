@@ -3,13 +3,14 @@
     Собирает Commander под Windows.
 .DESCRIPTION
     Готовые программы: target\release\commander.exe и commander-tui.exe.
+    Рядом с ними должна лежать папка lang с переводами, без неё программа говорит только по-английски.
     Другие файлы для запуска не нужны.
 .PARAMETER Test
     Перед сборкой прогнать тесты.
 .PARAMETER Jobs
     Сколько потоков компилирует. По умолчанию один поток процессора остаётся свободным.
 .PARAMETER Out
-    Папка, куда скопировать готовые программы.
+    Папка, куда скопировать готовые программы и переводы.
 .EXAMPLE
     .\build.ps1
 .EXAMPLE
@@ -28,6 +29,13 @@ $programs = 'commander.exe', 'commander-tui.exe'
 function Stop-Build([string]$Text) {
     Write-Host $Text -ForegroundColor Red
     exit 1
+}
+
+# Every language is a file beside the programs, only English is inside of them.
+function Copy-Languages([string]$Folder) {
+    $lang = Join-Path $Folder 'lang'
+    New-Item -ItemType Directory -Force -Path $lang | Out-Null
+    Copy-Item -Path (Join-Path $PSScriptRoot 'lang\*.json') -Destination $lang -Force
 }
 
 function Invoke-Cargo([string[]]$Arguments) {
@@ -70,9 +78,11 @@ try {
             Stop-Build "Программе нужна VCRUNTIME140.dll, на чистой Windows она не запустится: $file"
         }
     }
+    Copy-Languages (Join-Path $target 'release')
     if ($Out) {
         New-Item -ItemType Directory -Force -Path $Out | Out-Null
         Copy-Item -LiteralPath $built -Destination $Out -Force
+        Copy-Languages $Out
         $built = $programs | ForEach-Object { Join-Path $Out $_ }
     }
 

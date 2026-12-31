@@ -1,5 +1,6 @@
 //! State of the main window and everything that connects it to the engine.
 
+use crate::calendar::MONTHS;
 use crate::dialogs::{Dialog, Menu};
 use crate::viewer::Viewer;
 use crate::icons::Icons;
@@ -108,6 +109,22 @@ thread_local! {
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
     /// What has to be done after the work of other threads.
     static WAITING: RefCell<(u64, HashMap<u64, Finish>)> = RefCell::default();
+}
+
+/// How a language writes numbers and dates in documents.
+fn locale(code: &str) -> Option<commander_office::Locale> {
+    let t = commander_core::i18n::translation(code)?;
+    let f = t.formats.clone();
+    Some(commander_office::Locale {
+        point: f.decimal,
+        between: f.thousands,
+        date: f.date,
+        months: MONTHS.map(|m| t.tr(m)).to_vec(),
+        months_after_day: f.months,
+        short_months: f.short_months,
+        days: f.days,
+        short_days: f.short_days,
+    })
 }
 
 /// Does something slow in another thread and the rest in the UI thread, where it
@@ -372,8 +389,9 @@ impl App {
             let cfg = self.cfg.borrow();
             let set = &cfg.settings;
             let lang = commander_core::i18n::set_language(&set.language);
-            let _ = slint::select_bundled_translation(lang);
-            commander_office::set_language(lang);
+            commander_ui::translate_with(commander_core::i18n::find);
+            commander_ui::east_asian_fonts(lang);
+            commander_office::set_language(lang, commander_core::tr, locale);
             commander_core::threads::set(set.threads);
             self.win.set_show_command_line(set.show_command_line);
             self.win.global::<Panels>().set_drag_moves(set.drag_moves.unwrap_or(false));

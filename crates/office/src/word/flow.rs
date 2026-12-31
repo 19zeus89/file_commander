@@ -1131,11 +1131,8 @@ impl Pager<'_, '_> {
         // The reader must not take this for the end of the document.
         if out.len() > MOST_PAGES {
             out.truncate(MOST_PAGES);
-            let text = if crate::format::is_russian() {
-                format!("Показаны только первые {MOST_PAGES} страниц документа")
-            } else {
-                format!("Only the first {MOST_PAGES} pages of the document are shown")
-            };
+            let text = crate::format::tr("Only the first {} pages of the document are shown");
+            let text = text.replace("{}", &MOST_PAGES.to_string());
             let links = Links::new();
             let (text, _) = crate::body::label(&self.document.art(&links), &text, 14.0, true, crate::draw::BLACK);
             let (width, height) = (self.section.width, self.section.height);

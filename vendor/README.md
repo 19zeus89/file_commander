@@ -17,3 +17,9 @@ with large pictures on every page took seconds per page:
 Examples, changelogs and the tests that need other crates or files are left out. To go back to the published
 crates remove `[patch.crates-io]` in the main `Cargo.toml`; `commander-pdf` uses `Pictures`,
 `decode_pictures` and `RenderCache::with_pictures` of this version.
+
+## tr
+
+Not a copy but a replacement: only the trait `Translator`, which Slint 1.18 wants for translations that come
+from outside of the program. The published crate brings gettext along, and nothing here reads such files: the
+languages are `lang/*.json`, see `crates/core/src/i18n.rs` and `translate_with` in `crates/ui/src/lib.rs`.

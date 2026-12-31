@@ -3,6 +3,8 @@
 
 mod app;
 mod article;
+mod attributes;
+mod calendar;
 mod commands;
 mod computers;
 #[cfg(windows)]

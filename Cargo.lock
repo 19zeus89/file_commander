@@ -1367,8 +1367,10 @@ dependencies = [
 name = "commander-ui"
 version = "0.1.0"
 dependencies = [
+ "i-slint-core",
  "slint",
  "slint-build",
+ "tr",
 ]
 
 [[package]]
@@ -3342,6 +3344,7 @@ dependencies = [
  "swash",
  "sys-locale",
  "taffy",
+ "tr",
  "unicode-linebreak",
  "unicode-script",
  "unicode-segmentation",
@@ -8055,6 +8058,10 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
+name = "tr"
+version = "0.1.99"
 
 [[package]]
 name = "tracing"

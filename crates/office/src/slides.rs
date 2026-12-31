@@ -56,8 +56,8 @@ pub fn read(package: Package, stop: &dyn Fn() -> bool) -> Result<Paper, Trouble>
     if slides.is_empty() {
         let (theme, map, links) = (Theme::new(None), HashMap::new(), Links::new());
         let art = Art { package: &package, fonts: &fonts, theme: &theme, map: &map, links: &links };
-        let text = if crate::format::is_russian() { "В презентации нет слайдов" } else { "The presentation has no slides" };
-        let (text, _) = crate::body::label(&art, text, 18.0, false, crate::draw::BLACK);
+        let text = crate::format::tr("The presentation has no slides");
+        let (text, _) = crate::body::label(&art, &text, 18.0, false, crate::draw::BLACK);
         return Ok(Paper::new(vec![Page { width, height, ops: vec![Op::moved(36.0, 36.0, text)] }], package));
     }
     let show = Show {

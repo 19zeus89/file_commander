@@ -636,6 +636,76 @@ pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     ssh::set_stat(&name, &p, Some(mode & 0o7777), None).map_err(readable)
 }
 
+/// The times of a file; `None` leaves one as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Times {
+    pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    pub accessed: Option<SystemTime>,
+}
+
+impl Times {
+    pub fn is_empty(&self) -> bool {
+        *self == Times::default()
+    }
+}
+
+/// Works for folders and for files that are read-only, too.
+pub fn set_times(path: &Path, times: &Times) -> io::Result<()> {
+    if times.is_empty() {
+        return Ok(());
+    }
+    if is_remote(path) {
+        return match times {
+            Times { modified: Some(t), created: None, accessed: None } => set_modified(path, *t),
+            _ => Err(unsupported()),
+        };
+    }
+    set_local_times(path, times)
+}
+
+#[cfg(windows)]
+fn set_local_times(path: &Path, times: &Times) -> io::Result<()> {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    const WRITE_ATTRIBUTES: u32 = 0x100;
+    // Needed for folders, and the times of a link are its own.
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let mut new = std::fs::FileTimes::new();
+    if let Some(t) = times.modified {
+        new = new.set_modified(t);
+    }
+    if let Some(t) = times.created {
+        new = new.set_created(t);
+    }
+    if let Some(t) = times.accessed {
+        new = new.set_accessed(t);
+    }
+    let mut how = std::fs::OpenOptions::new();
+    how.access_mode(WRITE_ATTRIBUTES).custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT);
+    how.open(path)?.set_times(new)
+}
+
+#[cfg(not(windows))]
+fn set_local_times(path: &Path, times: &Times) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if let Some(t) = times.created {
+        use std::os::macos::fs::FileTimesExt;
+        std::fs::File::open(path)?.set_times(std::fs::FileTimes::new().set_created(t))?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    if times.created.is_some() {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, tr("The system cannot change this time")));
+    }
+    if let Some(t) = times.accessed {
+        filetime::set_file_atime(path, t.into())?;
+    }
+    if let Some(t) = times.modified {
+        filetime::set_file_mtime(path, t.into())?;
+    }
+    Ok(())
+}
+
 pub fn set_modified(path: &Path, time: SystemTime) -> io::Result<()> {
     match split(path) {
         Some((Host::Computer(n), p)) => ssh::set_stat(&n, &p, None, Some(time)).map_err(readable),

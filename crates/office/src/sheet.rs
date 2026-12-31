@@ -146,12 +146,12 @@ impl Sheet {
         };
         let style = self.info.styles.get(cell.style as usize);
         let format = style.map_or("General", |s| &s.format);
-        let words = if format::is_russian() { ["ЛОЖЬ", "ИСТИНА"] } else { ["FALSE", "TRUE"] };
         let shown = match cell.value {
             Value::Number(v) => format::number(v, format, self.info.from_1904).0,
             Value::Text(n) => format::text(text(n), format),
             Value::Error(n) => text(n).to_string(),
-            Value::Flag(v) => words[v as usize].to_string(),
+            Value::Flag(false) => format::tr("FALSE"),
+            Value::Flag(true) => format::tr("TRUE"),
         };
         // Every row has one line.
         let text = shown.replace(['\n', '\t'], " ").replace('\r', "");
@@ -324,8 +324,8 @@ fn open(path: &Path) -> Result<(Info, Source), Trouble> {
 }
 
 fn other<R: std::io::Read + std::io::Seek + 'static, B: calamine::Reader<R> + 'static>(mut book: B) -> (Info, Source) {
-    let formats = if format::is_russian() { ["dd.mm.yyyy", "dd.mm.yyyy h:mm", "h:mm:ss"] } else { ["m/d/yyyy", "m/d/yyyy h:mm", "h:mm:ss"] };
-    let formats = ["General"].into_iter().chain(formats).chain(["[h]:mm:ss"]);
+    let formats = format::date_formats();
+    let formats = ["General".into()].into_iter().chain(formats).chain(["[h]:mm:ss".into()]);
     let visible = |s: &&calamine::Sheet| s.visible == calamine::SheetVisible::Visible;
     let info = Info {
         names: book.sheets_metadata().iter().filter(visible).map(|s| s.name.clone()).collect(),
@@ -387,7 +387,7 @@ fn read_styles(root: &Node) -> Vec<Style> {
     let style = |xf: &Node| {
         let number = |name| xf.number(name).unwrap_or(0.0) as u32;
         let id = number("numFmtId");
-        let format = own(id).unwrap_or_else(|| format::built_in(id).to_string());
+        let format = own(id).unwrap_or_else(|| format::built_in(id));
         Style { format: format.into(), bold: bold.get(number("fontId") as usize) == Some(&true) }
     };
     list("cellXfs").iter().map(style).collect()

@@ -7,7 +7,7 @@ use commander_core::config::Template;
 use commander_core::drives::DriveKind;
 use commander_core::search::{self, Found, Query, Search};
 use commander_core::{format, fs, tr, vfs, Entry, Location};
-use commander_ui::{Calendar, SearchAttribute, SearchCard, SearchForm, SearchPlace, SearchRow, SearchWindow};
+use commander_ui::{SearchAttribute, SearchCard, SearchForm, SearchPlace, SearchRow, SearchWindow};
 use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -111,9 +111,6 @@ pub struct SearchTool {
     folder: String,
     /// The conditions of what is shown.
     last: RefCell<(Query, bool)>,
-    /// The year and the month that the calendar shows, and the chosen day.
-    month: Cell<(i32, u32)>,
-    day: Cell<Option<(i32, u32, u32)>>,
     timer: Timer,
 }
 
@@ -239,7 +236,7 @@ pub fn open(app: &Rc<App>) {
     win.set_depths(list([tr("All (unlimited)"), tr("Only this folder")].into_iter().chain(levels)));
     win.set_time_units(list(search::TIME_UNITS.map(tr)));
     win.set_size_units(list(search::SIZE_UNITS.map(tr)));
-    win.global::<Calendar>().set_week(list(["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map(tr)));
+    crate::calendar::connect(&win);
     let rows = Rc::new(Rows::default());
     win.set_results(ModelRc::from(rows.clone()));
     let t = Rc::new(SearchTool {
@@ -252,8 +249,6 @@ pub fn open(app: &Rc<App>) {
         selected,
         folder,
         last: Default::default(),
-        month: Default::default(),
-        day: Default::default(),
         timer: Timer::default(),
     });
     t.show_query(&Query { folder: t.folder.clone(), archives: in_archive, ..Default::default() });
@@ -289,30 +284,6 @@ pub fn open(app: &Rc<App>) {
     on!(on_load_template, |me, i| me.load_template(i));
     on!(on_delete_template, |me, i| me.delete_template(i));
 
-    let calendar = t.win.global::<Calendar>();
-    let me = Rc::downgrade(&t);
-    calendar.on_open(move |text| {
-        if let Some(me) = me.upgrade() {
-            let date = search::parse_date(&text).ok().map(|d| ymd(d.0.date()));
-            me.day.set(date);
-            let (y, m, _) = date.unwrap_or_else(|| ymd(today()));
-            me.show_month(y, m);
-        }
-    });
-    let me = Rc::downgrade(&t);
-    calendar.on_turn(move |by| {
-        if let Some(me) = me.upgrade() {
-            let (y, m) = me.month.get();
-            let n = (y * 12 + m as i32 - 1 + by).clamp(12 * 1601, 12 * 9999);
-            me.show_month(n.div_euclid(12), n.rem_euclid(12) as u32 + 1);
-        }
-    });
-    let me = Rc::downgrade(&t);
-    calendar.on_pick(move |day| {
-        let (y, m) = me.upgrade().map(|me| me.month.get()).unwrap_or_default();
-        format!("{day:02}.{m:02}.{y}").into()
-    });
-    drop(calendar);
     t.show(app);
 }
 
@@ -334,24 +305,6 @@ pub fn on_card(app: &Rc<App>, id: i32, what: Card) {
         }
         Card::Close => me.drop_card(app),
     }
-}
-
-fn today() -> chrono::NaiveDate {
-    chrono::Local::now().date_naive()
-}
-
-fn ymd(d: chrono::NaiveDate) -> (i32, u32, u32) {
-    use chrono::Datelike;
-    (d.year(), d.month(), d.day())
-}
-
-/// The days of a month in rows of seven, zeros before the first one.
-fn days_of(year: i32, month: u32) -> Vec<i32> {
-    use chrono::Datelike;
-    let Some(first) = chrono::NaiveDate::from_ymd_opt(year, month, 1) else { return Vec::new() };
-    let count = first.iter_days().take_while(|d| d.month() == month).count() as i32;
-    let empty = first.weekday().num_days_from_monday() as usize;
-    std::iter::repeat_n(0, empty).chain(1..=count).collect()
 }
 
 impl SearchTool {
@@ -386,20 +339,6 @@ impl SearchTool {
         self.win.set_old_texts(list(cfg.search_texts.iter().map(|s| s.as_str())));
         self.win.set_old_folders(list(cfg.dir_history.iter().map(|d| fs::show(d))));
         self.win.set_templates(list(cfg.searches.iter().map(|t| t.name.as_str())));
-    }
-
-    fn show_month(&self, year: i32, month: u32) {
-        const NAMES: [&str; 12] = [
-            "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
-            "November", "December",
-        ];
-        self.month.set((year, month));
-        let c = self.win.global::<Calendar>();
-        c.set_title(format!("{} {year}", tr(NAMES[(month as usize - 1) % 12])).into());
-        c.set_days(ModelRc::new(VecModel::from(days_of(year, month))));
-        let here = |d: Option<(i32, u32, u32)>| d.filter(|d| (d.0, d.1) == (year, month)).map_or(0, |d| d.2 as i32);
-        c.set_today(here(Some(ymd(today()))));
-        c.set_chosen(here(self.day.get()));
     }
 
     fn set_folder(&self, text: String) {
@@ -743,14 +682,6 @@ mod tests {
         };
         assert_eq!(query(&form(&q)), q);
         assert_eq!(query(&form(&Query::default())), Query::default());
-    }
-
-    #[test]
-    fn months() {
-        // The first of February 2024 was a Thursday.
-        let days = days_of(2024, 2);
-        assert_eq!((days.len(), &days[..5], days.last()), (3 + 29, &[0, 0, 0, 1, 2][..], Some(&29)));
-        assert_eq!(days_of(2026, 6)[0], 1);
     }
 
     #[test]

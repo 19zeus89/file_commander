@@ -1,0 +1,205 @@
+import { Button, CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
+import { Keys, Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Card } from "widgets.slint";
+import { DateEdit, SearchAttribute, TriBox } from "search.slint";
+
+export struct AttributesForm {
+    modified-on: bool,
+    modified-date: string,
+    modified-time: string,
+    created-on: bool,
+    created-date: string,
+    created-time: string,
+    accessed-on: bool,
+    accessed-date: string,
+    accessed-time: string,
+    // The files in the chosen folders too.
+    inside: bool,
+    // 0: files and folders, 1: only files, 2: only folders
+    only: int,
+}
+
+component Caption inherits Text {
+    font-weight: 600;
+    color: Theme.text;
+    vertical-alignment: center;
+    height: 24px;
+}
+
+component TimeRow inherits HorizontalLayout {
+    in property <string> title;
+    in-out property <bool> on;
+    in-out property <string> date <=> day.text;
+    in-out property <string> time <=> clock.text;
+    callback accepted;
+    spacing: 8px;
+    CheckBox { text: root.title; checked <=> root.on; horizontal-stretch: 1; }
+    // Whoever writes a date wants it to be set.
+    day := DateEdit { edited => { root.on = true; } accepted => { root.accepted(); } }
+    clock := LineEdit {
+        width: 96px;
+        placeholder-text: "00:00:00";
+        edited => { root.on = true; }
+        accepted => { root.accepted(); }
+    }
+}
+
+export component AttributesWindow inherits Window {
+    title: @tr("Change attributes");
+    icon: Icons.app;
+    min-width: 520px;
+    min-height: 420px;
+    background: Theme.window;
+    default-font-size: 13px;
+    default-font-family: Theme.font;
+
+    in property <string> name;
+    in property <string> place;
+    in-out property <[SearchAttribute]> attributes;
+    // Some of the boxes can have a dash.
+    in property <bool> dashes;
+    in-out property <AttributesForm> form;
+    // Another computer only knows when a file was changed.
+    in property <bool> all-times;
+    in property <bool> has-folders;
+    in property <string> error;
+    callback toggled(int);
+    callback inside-toggled();
+    callback now();
+    // From the file under the cursor: 0: of this panel, 1: of the other one
+    callback take(int);
+    callback run();
+    callback leave();
+
+    forward-focus: keys;
+    keys := FocusScope {
+        capture-key-pressed(e) => {
+            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+        }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.leave(); return accept; }
+            if (e.text == Key.Return) { root.run(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            VerticalLayout {
+                spacing: 2px;
+                vertical-stretch: 0;
+                Text { text: root.name; font-size: 16px; font-weight: 600; color: Theme.text; overflow: elide; }
+                Text { text: root.place; font-size: 12px; color: Theme.text-secondary; overflow: elide; }
+            }
+            Card {
+                vertical-stretch: 0;
+                VerticalLayout {
+                    padding: 14px;
+                    padding-top: 10px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Caption { text: @tr("Attributes"); }
+                        Text {
+                            text: root.dashes ? @tr("a dash leaves the attribute as it is") : "";
+                            font-size: 12px;
+                            color: Theme.text-tertiary;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                    }
+                    list := Rectangle {
+                        // The nine of Unix are three for each kind of user.
+                        property <int> per-column: root.attributes.length > 6 ? 3 : ceil(root.attributes.length / 2);
+                        property <int> columns: ceil(root.attributes.length / self.per-column);
+                        // The long names of Windows are in the second of two.
+                        property <length> first: self.width * (self.columns == 2 ? 0.42 : 1 / self.columns);
+                        height: self.per-column * 28px;
+                        for a[i] in root.attributes: TriBox {
+                            property <int> column: floor(i / list.per-column);
+                            x: self.column * list.first;
+                            y: mod(i, list.per-column) * 28px;
+                            width: (self.column == 0 || list.columns != 2 ? list.first : list.width - list.first) - 8px;
+                            text: a.title;
+                            state: a.state;
+                            clicked => { root.toggled(i); }
+                        }
+                    }
+                }
+            }
+            Card {
+                vertical-stretch: 0;
+                VerticalLayout {
+                    padding: 14px;
+                    padding-top: 10px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        Caption { text: @tr("Date and time"); horizontal-stretch: 1; }
+                        Button { text: @tr("Now"); clicked => { root.now(); } }
+                    }
+                    TimeRow {
+                        title: @tr("Modified");
+                        on <=> root.form.modified-on;
+                        date <=> root.form.modified-date;
+                        time <=> root.form.modified-time;
+                        accepted => { root.run(); }
+                    }
+                    if root.all-times: TimeRow {
+                        title: @tr("Created");
+                        on <=> root.form.created-on;
+                        date <=> root.form.created-date;
+                        time <=> root.form.created-time;
+                        accepted => { root.run(); }
+                    }
+                    if root.all-times: TimeRow {
+                        title: @tr("Opened");
+                        on <=> root.form.accessed-on;
+                        date <=> root.form.accessed-date;
+                        time <=> root.form.accessed-time;
+                        accepted => { root.run(); }
+                    }
+                }
+            }
+            Card {
+                vertical-stretch: 0;
+                VerticalLayout {
+                    padding: 14px;
+                    padding-top: 10px;
+                    spacing: 8px;
+                    Caption { text: @tr("Take all this from the file under the cursor"); }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button { text: @tr("In this panel"); horizontal-stretch: 1; clicked => { root.take(0); } }
+                        Button { text: @tr("In the other panel"); horizontal-stretch: 1; clicked => { root.take(1); } }
+                    }
+                }
+            }
+            if root.has-folders: HorizontalLayout {
+                spacing: 12px;
+                vertical-stretch: 0;
+                CheckBox {
+                    text: @tr("Including the contents of folders");
+                    checked <=> root.form.inside;
+                    horizontal-stretch: 1;
+                    toggled => { root.inside-toggled(); }
+                }
+                ComboBox {
+                    width: 200px;
+                    enabled: root.form.inside;
+                    model: [@tr("Files and folders"), @tr("Only files"), @tr("Only folders")];
+                    current-index <=> root.form.only;
+                }
+            }
+            Rectangle { vertical-stretch: 1; min-height: 0px; }
+            HorizontalLayout {
+                spacing: 8px;
+                vertical-stretch: 0;
+                Text { text: root.error; color: Theme.danger; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                Button { text: @tr("Change"); primary: true; clicked => { root.run(); } }
+                Button { text: @tr("Cancel"); clicked => { root.leave(); } }
+            }
+        }
+    }
+}

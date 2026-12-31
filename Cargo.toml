@@ -24,6 +24,7 @@ slint = { version = "1.13", default-features = false, features = ["std", "compat
 hayro = { path = "vendor/hayro" }
 hayro-interpret = { path = "vendor/hayro-interpret" }
 hayro-syntax = { path = "vendor/hayro-syntax" }
+tr = { path = "vendor/tr" }
 
 [profile.dev]
 debug = false

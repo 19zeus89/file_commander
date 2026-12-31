@@ -132,17 +132,17 @@ export component RenameWindow inherits Window {
                         Label { text: @tr("Counter"); }
                         HorizontalLayout {
                             spacing: 8px;
-                            Label { text: @tr("Start at"); width: 64px; }
+                            Label { text: @tr("Start at"); width: 76px; }
                             LineEdit { text <=> root.form.start; min-width: 80px; edited => { root.changed(); } }
                         }
                         HorizontalLayout {
                             spacing: 8px;
-                            Label { text: @tr("Step"); width: 64px; }
+                            Label { text: @tr("Step"); width: 76px; }
                             LineEdit { text <=> root.form.step; min-width: 80px; edited => { root.changed(); } }
                         }
                         HorizontalLayout {
                             spacing: 8px;
-                            Label { text: @tr("Digits"); width: 64px; }
+                            Label { text: @tr("Digits"); width: 76px; }
                             SpinBox { minimum: 1; maximum: 12; value <=> root.form.width; edited => { root.changed(); } }
                         }
                     }
@@ -485,7 +485,7 @@ component NavItem inherits Rectangle {
         padding-left: 14px;
         spacing: 12px;
         VerticalLayout { alignment: center; Icon { source: root.icon; } }
-        Text { text: root.text; font-size: 14px; color: Theme.text; vertical-alignment: center; }
+        Text { text: root.text; font-size: 14px; color: Theme.text; vertical-alignment: center; overflow: elide; }
     }
     t := TouchArea { clicked => { root.clicked(); } }
 }
@@ -708,7 +708,7 @@ export component SettingsWindow inherits Window {
                             SettingRow {
                                 title: @tr("Context menu");
                                 description: root.menu-hint;
-                                ComboBox { width: 220px; model: [@tr("Of Commander"), @tr("Combined, with quick actions"), @tr("Of the system")]; current-index <=> root.form.context-menu; selected => { root.changed(); } }
+                                ComboBox { width: 260px; model: [@tr("Of Commander"), @tr("Combined, with quick actions"), @tr("Of the system")]; current-index <=> root.form.context-menu; selected => { root.changed(); } }
                             }
                             if root.form.context-menu == 1: Card {
                                 border-radius: 4px;

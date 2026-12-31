@@ -125,7 +125,8 @@ impl App {
             &[
                 "Open", "View", "Edit", "GoToFile", "GoToTarget", "-", "Copy", "Rename", "RenameOnly", "Delete", "-",
                 "CutToClipboard", "CopyToClipboard", "PasteFromClipboard", "CopyFullNamesToClip", "-",
-                "CompareContents", "PackFiles", "ExtractFiles", "CheckSumCalc", "-", "FileProperties",
+                "CompareContents", "PackFiles", "ExtractFiles", "CheckSumCalc", "-", "SetFileProperties",
+                "FileProperties",
             ]
         } else {
             &[
@@ -197,8 +198,8 @@ impl App {
             name,
             "View" | "Edit" | "Copy" | "CopySamePanel" | "Rename" | "Delete" | "DeleteOther" | "Wipe" | "RenameOnly"
                 | "PackFiles" | "ExtractFiles" | "TestArchive" | "OpenArchive" | "CheckSumCalc" | "CheckSumVerify"
-                | "FileSpliter" | "FileLinker" | "FileProperties" | "GoToFile" | "GoToTarget" | "CopyToClipboard"
-                | "CutToClipboard" | "CopyNamesToClip" | "CopyFullNamesToClip" | "MultiRename"
+                | "FileSpliter" | "FileLinker" | "FileProperties" | "SetFileProperties" | "GoToFile" | "GoToTarget"
+                | "CopyToClipboard" | "CutToClipboard" | "CopyNamesToClip" | "CopyFullNamesToClip" | "MultiRename"
         ) || self.cfg.borrow().programs.iter().any(|p| p.id == name && commander_core::launch::needs_file(p));
         if of_files && (!on_file || targets.is_empty()) {
             return Some("no file is chosen");
@@ -206,7 +207,8 @@ impl App {
         if let Location::Archive { file, .. } = &location {
             match name {
                 "Edit" | "Rename" | "RenameOnly" | "CutToClipboard" | "CopyToClipboard" | "PackFiles"
-                | "ExtractFiles" | "CheckSumCalc" | "CompareContents" | "MakeDir" | "EditNew" | "MultiRename" => {
+                | "ExtractFiles" | "CheckSumCalc" | "CompareContents" | "SetFileProperties" | "MakeDir" | "EditNew"
+                | "MultiRename" => {
                     return Some("not inside an archive");
                 }
                 "Delete" | "PasteFromClipboard" if !archive::is_editable(file) => {

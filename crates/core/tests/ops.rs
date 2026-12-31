@@ -616,3 +616,40 @@ fn broken_archives_are_told_in_our_words() {
         }
     }
 }
+
+/// Times and attributes of a folder with everything in it; read-only files are no
+/// obstacle.
+#[test]
+#[cfg(windows)]
+fn attributes_and_times() {
+    use commander_core::fs::Times;
+    use std::os::windows::fs::MetadataExt;
+    let d = Dir::new();
+    let f = d.put("dir/sub/a.txt", "x");
+    let mut p = fs::metadata(&f).unwrap().permissions();
+    p.set_readonly(true);
+    fs::set_permissions(&f, p).unwrap();
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let older = SystemTime::UNIX_EPOCH + Duration::from_secs(900_000_000);
+    let run = |change: AttrChange| ok(Op::spawn(Job::Attributes { paths: vec![d.p("dir")], change }).wait());
+    let bits = |rel: &str| fs::metadata(d.p(rel)).unwrap().file_attributes() & 0x27;
+    let before = bits("dir/sub");
+
+    let times = Times { modified: Some(old), created: Some(older), accessed: None };
+    run(AttrChange { set: 0x2, times, recursive: true, only: Only::Files, ..Default::default() });
+    let m = fs::metadata(&f).unwrap();
+    assert_eq!((m.modified().unwrap(), m.created().unwrap()), (old, older));
+    assert_eq!((bits("dir/sub/a.txt"), bits("dir/sub"), bits("dir")), (0x23, before, before));
+    assert_ne!(fs::metadata(d.p("dir")).unwrap().modified().unwrap(), old);
+
+    run(AttrChange { clear: 0x3, recursive: true, ..Default::default() });
+    assert_eq!(bits("dir/sub/a.txt"), 0x20);
+    let times = Times { modified: Some(old), ..Default::default() };
+    run(AttrChange { times, recursive: true, only: Only::Folders, ..Default::default() });
+    assert_eq!(fs::metadata(d.p("dir")).unwrap().modified().unwrap(), old);
+    assert_eq!(fs::metadata(d.p("dir/sub")).unwrap().modified().unwrap(), old);
+    // Without the contents only the folder itself is changed.
+    run(AttrChange { set: 0x2, ..Default::default() });
+    assert_eq!((bits("dir") & 0x2, bits("dir/sub") & 0x2), (0x2, 0));
+    run(AttrChange { clear: 0x2, ..Default::default() });
+}

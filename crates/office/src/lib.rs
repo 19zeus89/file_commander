@@ -24,7 +24,7 @@ mod word;
 mod xml;
 
 pub use csv::LIMIT as TEXT_LIMIT;
-pub use format::set_language;
+pub use format::{set_language, Locale};
 pub use media::{load, Media, Picture};
 pub use sheet::{letters, Book, Sheet, Shown};
 

@@ -83,7 +83,7 @@ pub enum SizeFormat {
 #[serde(default)]
 pub struct Settings {
     pub theme: Theme,
-    /// "auto" or a code from [`crate::i18n::LANGUAGES`].
+    /// "auto" or a code from [`crate::i18n::languages`].
     pub language: String,
     pub show_hidden: bool,
     pub natural_sort: bool,
