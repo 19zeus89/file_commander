@@ -18,7 +18,7 @@ use commander_core::lines::{places, search, Hit, Lines, Needle, Place, Rules};
 use commander_core::markdown::{is_markdown, Doc, Target};
 use commander_core::replace::Change;
 use commander_core::view::{changed, unfit, FileView, TextDoc, ENCODINGS};
-use commander_core::{clip, format, fs, fsutil, ops, programs, tr};
+use commander_core::{clip, detect, format, fs, fsutil, ops, programs, tr};
 use commander_pdf::{is_pdf, Document, Trouble};
 use commander_ui::{EditorWindow, FindRules, MainWindow, PageBox, PagePicture, PageRun, View, ViewerWindow};
 use slint::platform::WindowEvent;
@@ -2150,7 +2150,10 @@ impl Sight {
         let long = self.lines.windows(2).any(|l| l[1] - l[0] > 4000);
         self.colours = None;
         if text.len() <= COLOUR_LIMIT && !long {
-            self.colours = Colours::new(name, &tabs.hide(line_at(&text, &self.lines, 0)), self.lines.len());
+            // The name may be wrong or say nothing, as in the viewer.
+            let head = tabs.hide(&text[..text.floor_char_boundary(2 * detect::HEAD)]);
+            let name = detect::typed(name, &head);
+            self.colours = Colours::new(&name, &tabs.hide(line_at(&text, &self.lines, 0)), self.lines.len());
         }
         self.text = text;
     }
@@ -3049,6 +3052,27 @@ mod tests {
             assert_eq!(s.lines, new.lines);
             assert_eq!(all(&mut s), all(&mut new), "{text:?}");
         }
+    }
+
+    /// The editor looks at the contents, too, and not only at the name.
+    #[test]
+    fn colours_of_files_with_wrong_names() {
+        // Whether the second line begins with a keyword.
+        let is_code = |name: &str, text: &str| {
+            let (mut s, tabs) = (Sight::default(), Tabs::new(text));
+            s.start(Path::new(name), tabs.show(text).into(), tabs);
+            let Sight { text, lines, colours, .. } = &mut s;
+            colours.as_mut().is_some_and(|c| {
+                assert!(!c.work(|n| tabs.hide(line_at(text, lines, n)), || false));
+                c.tones(1).first() == Some(&(0, commander_core::highlight::Tone::Keyword))
+            })
+        };
+        let code = "`timescale 1ns/1ps\nmodule top(\n\tinput clk);\nendmodule\n";
+        for name in ["a.v", "a.png", "a.v.bak", "a"] {
+            assert!(is_code(name, code), "{name}");
+        }
+        // A log has colours of its own, and words have none.
+        assert!(!is_code("a.log", code) && !is_code("a.png", "Only words.\nmodule\n"));
     }
 
     #[test]

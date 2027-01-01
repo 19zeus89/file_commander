@@ -245,6 +245,13 @@ fn detect_with(name: &str, head: &[u8], tail: &[u8], size: u64) -> Option<Found>
     found(by_words(text)?)
 }
 
+/// The path with the extension that fits to a text, for one that is being edited.
+pub fn typed(path: &Path, text: &str) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let head = &text[..text.floor_char_boundary(HEAD)];
+    detect(&name, head.as_bytes(), text.len() as u64).map_or_else(|| path.to_path_buf(), |f| f.name(path))
+}
+
 /// What the beginning of a file tells.
 pub struct Look {
     pub found: Option<Found>,
@@ -784,6 +791,20 @@ mod tests {
         for text in ["module by module the work goes on\nand on\n", "Dear friends, hello, all\nThis is a letter.\nBye.\n", "a\nb\nc\n", "10:30: start\n10:31: end\n"] {
             right("a.dat", text);
         }
+    }
+
+    #[test]
+    fn texts_that_are_edited() {
+        let code = "`timescale 1ns/1ps\nmodule top(input clk);\nendmodule\n";
+        let name = |name: &str, text: &str| typed(&Path::new("dir").join(name), text).file_name().unwrap().to_owned();
+        assert_eq!(name("a.png", code), "a.png.v");
+        assert_eq!(name("a.v", code), "a.v");
+        // A log stays a log.
+        assert_eq!(name("a.log", code), "a.log");
+        assert_eq!(name("a.png", ""), "a.png");
+        // The text is not cut in the middle of a letter.
+        assert_eq!(name("main.rs.bak", &"ж".repeat(HEAD)), "main.rs.bak.rs");
+        assert_eq!(name("main.rs.bak", &format!("x{}", "ж".repeat(HEAD))), "main.rs.bak.rs");
     }
 
     #[test]
