@@ -5,6 +5,7 @@
 
 use crate::fs;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
+use std::collections::{BTreeSet, HashMap};
 use std::hash::Hasher;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -26,7 +27,9 @@ pub struct Witness {
     /// The system has told about a change.
     told: Option<Arc<AtomicBool>>,
     /// Keeps the system telling.
-    _watcher: Option<Mutex<RecommendedWatcher>>,
+    _watcher: Option<Arc<Mutex<RecommendedWatcher>>>,
+    /// It is one of many, so nobody waits for the system at each of them.
+    hurries: bool,
     /// Or the contents are compared.
     read: Option<Pieces>,
 }
@@ -47,10 +50,45 @@ impl Witness {
         if !is_far(path) {
             let told = Arc::new(AtomicBool::new(false));
             if let Ok(w) = watch(path, told.clone()) {
-                return Some(Witness { told: Some(told), _watcher: Some(Mutex::new(w)), read: None });
+                return Some(Witness { told: Some(told), _watcher: Some(Arc::new(Mutex::new(w))), hurries: false, read: None });
             }
         }
-        Some(Witness { told: None, _watcher: None, read: Some(Pieces::new(path, size)) })
+        Some(Witness::reading(Pieces::new(path, size)))
+    }
+
+    fn reading(pieces: Pieces) -> Witness {
+        Witness { told: None, _watcher: None, hurries: true, read: Some(pieces) }
+    }
+
+    /// The same for many files with their sizes. Those of other computers are read one after
+    /// the other as long as nobody asks, so the last ones may stay without a witness.
+    pub fn of_many(files: &[(PathBuf, u64)]) -> Vec<Option<Witness>> {
+        let (mut far, mut near) = (Vec::new(), HashMap::new());
+        let told: Vec<Arc<AtomicBool>> = files.iter().map(|_| Default::default()).collect();
+        for (i, (path, _)) in files.iter().enumerate().filter(|f| !fs::is_phone(&f.1 .0)) {
+            match is_far(path) {
+                true => far.push(i),
+                false => _ = near.insert(low(path), told[i].clone()),
+            }
+        }
+        let watcher = (!near.is_empty()).then(|| watch_many(files, near).ok()).flatten().map(|w| Arc::new(Mutex::new(w)));
+        let mut pieces: HashMap<usize, Pieces> = far.iter().map(|&i| (i, Pieces::idle(&files[i].0))).collect();
+        let work: Vec<_> = far.iter().map(|i| (files[*i].clone(), pieces[i].stop.clone(), pieces[i].seen.clone())).collect();
+        std::thread::spawn(move || {
+            // The first piece is the whole of most files.
+            for all in [false, true] {
+                for ((path, size), stop, seen) in &work {
+                    let places = places(*size).skip(all as usize).take(if all { usize::MAX } else { 1 });
+                    read(path, places, stop, seen, || {});
+                }
+            }
+        });
+        let one = |(i, told): (usize, Arc<AtomicBool>)| match pieces.remove(&i) {
+            Some(p) => Some(Witness::reading(p)),
+            None if fs::is_phone(&files[i].0) => None,
+            None => watcher.clone().map(|w| Witness { told: Some(told), _watcher: Some(w), hurries: true, read: None }),
+        };
+        told.into_iter().enumerate().map(one).collect()
     }
 
     /// Whether a change is known already. This takes no time.
@@ -64,7 +102,9 @@ impl Witness {
             Some(r) => r.changed(),
             None => {
                 // The system needs a moment to tell.
-                std::thread::sleep(Duration::from_millis(30));
+                if !self.hurries {
+                    std::thread::sleep(Duration::from_millis(30));
+                }
                 self.told()
             }
         }
@@ -103,45 +143,87 @@ fn watch(path: &Path, told: Arc<AtomicBool>) -> notify::Result<RecommendedWatche
     Ok(w)
 }
 
+/// One way to write a path.
+fn low(path: &Path) -> String {
+    path.components().collect::<PathBuf>().to_string_lossy().to_lowercase()
+}
+
+/// One watcher for files in many folders.
+fn watch_many(files: &[(PathBuf, u64)], told: HashMap<String, Arc<AtomicBool>>) -> notify::Result<RecommendedWatcher> {
+    let folders: BTreeSet<PathBuf> =
+        files.iter().filter(|f| told.contains_key(&low(&f.0))).filter_map(|f| fs::parent(&f.0)).map(Path::to_path_buf).collect();
+    let mut w = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let paths = match event {
+            Ok(e) if matches!(e.kind, notify::EventKind::Access(_)) => return,
+            Ok(e) if !e.need_rescan() => e.paths,
+            // Some changes have been lost.
+            _ => return told.values().for_each(|t| t.store(true, Ordering::SeqCst)),
+        };
+        for p in paths {
+            // FAT may tell the short name.
+            let long = || Some(p.parent()?.join(p.canonicalize().ok()?.file_name()?));
+            if let Some(t) = told.get(&low(&p)).or_else(|| told.get(&low(&long()?))) {
+                t.store(true, Ordering::SeqCst);
+            }
+        }
+    })?;
+    for f in folders {
+        w.watch(&f, RecursiveMode::NonRecursive)?;
+    }
+    Ok(w)
+}
+
+type Seen = Arc<Mutex<Vec<(u64, u64)>>>;
+
+/// Notes what is at these places, until somebody wants it to stop.
+fn read(path: &Path, places: impl Iterator<Item = u64>, stop: &AtomicBool, seen: &Seen, mut noted: impl FnMut()) {
+    let mut places = places.peekable();
+    if stop.load(Ordering::SeqCst) || places.peek().is_none() {
+        return;
+    }
+    let Ok(mut f) = fs::File::open(path) else { return };
+    let start = Instant::now();
+    for at in places {
+        if stop.load(Ordering::SeqCst) || start.elapsed() > LONGEST {
+            return;
+        }
+        let Ok(sum) = piece(&mut f, at) else { return };
+        seen.lock().unwrap_or_else(|e| e.into_inner()).push((at, sum));
+        noted();
+    }
+}
+
 /// Reads the file in the background as long as nobody asks, and the same pieces again
 /// then.
 struct Pieces {
     path: PathBuf,
     stop: Arc<AtomicBool>,
     /// Where they are, and what stands for their contents.
-    seen: Arc<Mutex<Vec<(u64, u64)>>>,
-    reader: Mutex<Option<std::thread::JoinHandle<()>>>,
+    seen: Seen,
 }
 
 impl Pieces {
+    fn idle(path: &Path) -> Pieces {
+        Pieces { path: path.to_path_buf(), stop: Default::default(), seen: Default::default() }
+    }
+
     fn new(path: &Path, size: u64) -> Pieces {
-        let (stop, seen) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Vec::new())));
-        let (file, ends, into) = (path.to_path_buf(), stop.clone(), seen.clone());
+        let new = Pieces::idle(path);
+        let (file, stop, seen) = (new.path.clone(), new.stop.clone(), new.seen.clone());
         let (first, begun) = mpsc::channel::<()>();
-        let reader = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let mut first = Some(first);
-            let Ok(mut f) = fs::File::open(&file) else { return };
-            let start = Instant::now();
-            for at in places(size) {
-                if ends.load(Ordering::SeqCst) || start.elapsed() > LONGEST {
-                    return;
-                }
-                let Ok(sum) = piece(&mut f, at) else { return };
-                into.lock().unwrap_or_else(|e| e.into_inner()).push((at, sum));
-                first.take();
-            }
+            read(&file, places(size), &stop, &seen, || _ = first.take());
         });
         // Nothing is sent, the other end goes when there is something.
         let _ = begun.recv_timeout(FIRST);
-        Pieces { path: path.to_path_buf(), stop, seen, reader: Mutex::new(Some(reader)) }
+        new
     }
 
     fn changed(&self) -> bool {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(r) = self.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = r.join();
-        }
-        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        // What the reader gets now may be new already.
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // A file that could not be read before tells nothing now.
         if seen.is_empty() {
             return false;
@@ -232,5 +314,32 @@ mod tests {
             assert!(w.changed(), "{kind}");
             std::fs::write(&file, vec![1; 600_000]).unwrap();
         }
+    }
+
+    #[test]
+    fn many_files_at_once() {
+        let t = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        for kind in ["like-fat", "like-far"] {
+            for i in 0..40 {
+                let dir = t.path().join(kind).join(format!("Folder {}", i % 4));
+                std::fs::create_dir_all(&dir).unwrap();
+                let file = dir.join(format!("{i}.txt"));
+                std::fs::write(&file, vec![1; 300_000]).unwrap();
+                files.push((file, 300_000));
+            }
+        }
+        // What the system has to tell about the new files.
+        std::thread::sleep(Duration::from_millis(200));
+        let all = Witness::of_many(&files);
+        std::thread::sleep(Duration::from_millis(1500));
+        for i in [7, 51] {
+            let mut new = vec![1; 300_000];
+            new[i * 5000] = 2;
+            swap(&files[i].0, &new);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let changed: Vec<usize> = (0..files.len()).filter(|i| all[*i].as_ref().unwrap().changed()).collect();
+        assert_eq!(changed, [7, 51]);
     }
 }

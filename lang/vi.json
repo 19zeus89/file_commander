@@ -954,7 +954,6 @@
     "Names of the existing file (hard links)": "Số tên của tệp đang có (liên kết cứng)",
     "Names or numbers. Usually only the administrator may change the owner.": "Tên hoặc số. Thường chỉ quản trị viên mới được đổi chủ sở hữu.",
     "Names, one in each line": "Các tên, mỗi dòng một tên",
-    "No": "Không",
     "Not possible": "Không thể thực hiện",
     "Nothing has been changed": "Không có gì thay đổi",
     "Nothing has failed": "Không có gì thất bại",
@@ -1349,6 +1348,19 @@
     "Pictures, documents, archives and so on": "Hình ảnh, tài liệu, tệp nén, v.v.",
     "Ends the filter by name, by type and by selection": "Bỏ lọc theo tên, theo loại và theo lựa chọn",
     "What is in pictures, documents and videos": "Cho thấy nội dung của hình ảnh, tài liệu và video",
-    "The tab shows the folders of the drive, Enter opens one in the other panel": "Thẻ hiện các thư mục của ổ đĩa, Enter mở một thư mục ở bảng kia"
+    "The tab shows the folders of the drive, Enter opens one in the other panel": "Thẻ hiện các thư mục của ổ đĩa, Enter mở một thư mục ở bảng kia",
+    "Comparing the copy": "Đang so sánh bản sao",
+    "The existing file has changed": "Tệp hiện có đã thay đổi",
+    "The old file has not been changed": "Tệp cũ không bị thay đổi",
+    "This is a pipe, a socket or a device and not a file with contents": "Đây là ống dẫn, socket hoặc thiết bị, không phải tệp có nội dung",
+    "Somebody has changed it after your last answer. It has not been replaced.": "Ai đó đã thay đổi tệp sau câu trả lời cuối cùng của bạn. Tệp chưa bị thay thế.",
+    "Somebody has changed it since the folders were compared. It has not been replaced.": "Ai đó đã thay đổi tệp sau khi so sánh các thư mục. Tệp chưa bị thay thế.",
+    "It was not there when the folders were compared.": "Tệp này chưa có khi so sánh các thư mục.",
+    "The data of “{}” in the archive is damaged: the checksum does not match": "Dữ liệu của “{}” trong tệp nén bị hỏng: tổng kiểm tra không khớp",
+    "The data of “{}” in the archive is damaged or not complete": "Dữ liệu của “{}” trong tệp nén bị hỏng hoặc không đầy đủ",
+    "Except": "Ngoại trừ",
+    "The copy is read again and compared": "Bản sao được đọc lại và so sánh",
+    "Without the attributes": "Không có thuộc tính",
+    "Without the dates of folders": "Không có ngày của thư mục"
   }
 }

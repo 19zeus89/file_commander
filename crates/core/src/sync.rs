@@ -9,6 +9,7 @@ use crate::links::under;
 use crate::mask::MaskList;
 use crate::ops::SyncStep;
 use crate::tr;
+use crate::witness::Witness;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufRead, Write};
@@ -166,6 +167,26 @@ impl Item {
             self.action = action;
         }
         ok
+    }
+
+    /// Notes exactly which versions these are, so that new contents under the old date are
+    /// found later. A file that is not as in the listing any more keeps its old mark.
+    fn note_versions(&mut self, left: &Path, right: &Path) {
+        for (root, stat) in [(left, &mut self.left), (right, &mut self.right)] {
+            let Some(s) = stat.as_mut().filter(|s| !fs::is_remote(root) && !s.stamp.is_exact()) else { continue };
+            if let Some(now) = Stamp::exact(&root.join(&self.rel)).filter(|now| *now == s.stamp) {
+                s.stamp = now;
+            }
+        }
+    }
+
+    /// The side that would be replaced or deleted: whether it is the left one.
+    fn at_stake(&self) -> Option<bool> {
+        match self.action {
+            Action::ToRight | Action::DeleteRight => self.right.is_some().then_some(false),
+            Action::ToLeft | Action::DeleteLeft => self.left.is_some().then_some(true),
+            _ => None,
+        }
     }
 
     /// The newer one replaces the older one, if there are two files.
@@ -420,6 +441,10 @@ pub fn scan(
         }
         if item.action != Action::Unchecked && !mixed.contains(&k) {
             let known = base.and_then(|b| b.of(&k));
+            // Before they are read.
+            if opt.by_content && matches!((&item.left, &item.right), (Some(a), Some(b)) if a.size == b.size) {
+                item.note_versions(left, right);
+            }
             let judge = Judge { left, right, opt, cancel };
             let mut res = judge.item(&item, known);
             // A listing may be older than the file itself.
@@ -443,6 +468,8 @@ pub fn scan(
         i.action = if i.action == Action::DeleteLeft { Action::ToRight } else { Action::ToLeft };
         i.usual = i.action;
     }
+    let uncertain = items.iter_mut().filter(|i| !matches!(i.action, Action::Equal | Action::Unchecked));
+    note_all(left, right, &mut uncertain.collect::<Vec<_>>(), cancel);
     Ok(Scan {
         items,
         left_out: l.left_out + r.left_out,
@@ -450,6 +477,67 @@ pub fn scan(
         folders: both,
         options: opt.clone(),
     })
+}
+
+/// [`Item::note_versions`] for many of them. Each file has to be opened.
+fn note_all(left: &Path, right: &Path, items: &mut [&mut Item], cancel: &AtomicBool) {
+    let part = items.len().div_ceil(crate::threads::reading(left)).max(64);
+    std::thread::scope(|s| {
+        for part in items.chunks_mut(part) {
+            s.spawn(move || {
+                for i in part.iter_mut().take_while(|_| !cancel.load(Ordering::Relaxed)) {
+                    i.note_versions(left, right);
+                }
+            });
+        }
+    });
+}
+
+/// A file that will be replaced or deleted, and about which the comparison does not know
+/// enough to notice every change.
+pub struct Stake {
+    index: usize,
+    left: bool,
+    path: PathBuf,
+    stamp: Stamp,
+}
+
+/// `only`: just these rows.
+pub fn stakes(left: &Path, right: &Path, items: &[Item], only: Option<&HashSet<usize>>) -> Vec<Stake> {
+    let marked = items.iter().enumerate().filter(|(i, _)| only.is_none_or(|o| o.contains(i)));
+    let stake = |(index, i): (usize, &Item)| {
+        let is_left = i.at_stake()?;
+        let (root, stat) = if is_left { (left, &i.left) } else { (right, &i.right) };
+        let stamp = stat.as_ref().map(|s| &s.stamp).filter(|s| !s.is_exact())?;
+        Some(Stake { index, left: is_left, path: root.join(&i.rel), stamp: stamp.clone() })
+    };
+    marked.filter_map(stake).collect()
+}
+
+/// From now on their changes are noticed. This looks at the files, so it takes its time.
+pub fn guard(mut stakes: Vec<Stake>) -> Vec<Stake> {
+    for s in stakes.iter_mut().filter(|s| !fs::is_remote(&s.path)) {
+        if let Some(now) = Stamp::exact(&s.path).filter(|now| *now == s.stamp) {
+            s.stamp = now;
+        }
+    }
+    let (mut done, rest): (Vec<Stake>, Vec<Stake>) = stakes.into_iter().partition(|s| s.stamp.is_exact());
+    let files: Vec<(PathBuf, u64)> = rest.iter().map(|s| (s.path.clone(), s.stamp.size())).collect();
+    let witnesses = Witness::of_many(&files);
+    done.extend(rest.into_iter().zip(witnesses).map(|(s, w)| Stake { stamp: s.stamp.watched(w), ..s }));
+    done
+}
+
+impl Scan {
+    /// Takes over what [`guard`] knows about its files.
+    pub fn watch(&mut self, stakes: Vec<Stake>) {
+        for s in stakes {
+            let Some(item) = self.items.get_mut(s.index) else { continue };
+            if let Some(stat) = if s.left { &mut item.left } else { &mut item.right } {
+                stat.stamp = s.stamp;
+            }
+        }
+    }
 }
 
 struct Judge<'a> {
@@ -935,6 +1023,52 @@ mod tests {
         fn look(&self, opt: &Options, base: Option<&Base>) -> BTreeMap<String, (Action, Note)> {
             let all = self.scan(opt, base).items;
             all.into_iter().map(|i| (i.rel.to_string_lossy().replace('\\', "/"), (i.action, i.note))).collect()
+        }
+    }
+
+    /// Where the file system does not tell about a change, the question does.
+    #[test]
+    fn changes_during_the_question() {
+        use crate::ops::{Answer, Job, Op, Phase, Question, Since};
+        for kind in ["like-fat", "like-far"] {
+            let d = Dir::new();
+            let (l, r) = (d.p("l"), d.p(&format!("r/{kind}")));
+            for name in ["edited", "kept", "gone", "stays"] {
+                if !["gone", "stays"].contains(&name) {
+                    d.put(&format!("l/{name}"), "NEW1", 0);
+                }
+                d.put(&format!("r/{kind}/{name}"), "BASE", 9);
+            }
+            let mut all = scan(&l, &r, &mode(Direction::ToRight, true), None, &AtomicBool::new(false), &AtomicU64::new(0)).unwrap();
+            let open = stakes(&l, &r, &all.items, None);
+            assert_eq!(open.len(), 4, "{kind}");
+            // What the system has to tell about the new files.
+            std::thread::sleep(Duration::from_millis(200));
+            all.watch(guard(open));
+            std::thread::sleep(Duration::from_millis(500));
+            for name in ["edited", "stays"] {
+                let time = std::fs::metadata(r.join(name)).unwrap().modified().unwrap();
+                std::fs::write(r.join(name), "EDIT").unwrap();
+                fs::set_modified(&r.join(name), time).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            let op = Op::spawn(Job::Sync { steps: steps(&l, &r, &all.items, None), trash: false });
+            let mut asked = Vec::new();
+            let p = loop {
+                let s = op.snapshot();
+                if s.phase == Phase::Finished {
+                    break s;
+                }
+                if let Some(Question::FileExists { target, since, .. }) = s.question {
+                    asked.push((target.path.file_name().unwrap().to_owned(), since));
+                    op.answer(Answer::Skip);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(asked, [("edited".into(), Some(Since::Comparison))], "{kind}");
+            assert!(p.errors.len() == 1 && p.errors[0].contains("stays"), "{kind} {p:?}");
+            let read = |n: &str| std::fs::read_to_string(r.join(n)).unwrap_or_default();
+            assert_eq!(["edited", "kept", "gone", "stays"].map(read), ["EDIT", "NEW1", "", "EDIT"], "{kind}");
         }
     }
 

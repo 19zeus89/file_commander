@@ -1,6 +1,5 @@
 //! What is written about a program, a song, a film or a photo in the file itself.
 
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -28,7 +27,7 @@ pub fn read(path: &Path) -> Vec<Fact> {
 
 /// The kind of processor that a program is made for.
 fn machine(path: &Path) -> Option<Fact> {
-    let mut f = File::open(path).ok()?;
+    let mut f = crate::fs::open_local(path).ok()?;
     let mut head = [0; 64];
     f.read_exact(&mut head).ok()?;
     if &head[..2] != b"MZ" {
@@ -183,7 +182,7 @@ pub use system::photo;
 /// How the camera was held: a number from 1 to 8 as in EXIF, 1 means upright.
 pub fn orientation(path: &Path) -> u8 {
     let mut head = Vec::new();
-    if File::open(path).and_then(|f| f.take(1 << 17).read_to_end(&mut head)).is_err() {
+    if crate::fs::open_local(path).and_then(|f| f.take(1 << 17).read_to_end(&mut head)).is_err() {
         return 1;
     }
     exif(&head).unwrap_or(1)

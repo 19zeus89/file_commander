@@ -26,8 +26,6 @@ const EXISTS: [(&str, Exists); 5] = [
     ("Rename", Exists::AutoRename),
 ];
 
-/// The ways to check a copy.
-const CHECKS: [Algo; 5] = [Algo::Sha256, Algo::Sha512, Algo::Sha1, Algo::Md5, Algo::Crc32];
 /// The choices for the history.
 const HISTORY_DAYS: [u32; 5] = [0, 7, 30, 90, 365];
 
@@ -60,7 +58,7 @@ fn exists_options() -> Vec<String> {
 
 fn what(list: &[Entry]) -> String {
     match list {
-        [one] => one.name.clone(),
+        [one] => commander_core::entry::printable(&one.name).into(),
         _ => format!("{}: {}", tr("Items"), list.len()),
     }
 }
@@ -634,6 +632,10 @@ impl App {
         }
         let action = if form.moving { "Move" } else { "Copy" };
         let archived = form.from.is_archive();
+        // Nothing unusual may work unseen.
+        for line in only.told().iter().filter(|_| !archived) {
+            message += &format!("\n• {line}");
+        }
         if archived && form.moving {
             message += &format!("\n{}", tr("The files leave the archive only when they are safely on the disk."));
         }
@@ -678,13 +680,10 @@ impl App {
 
     fn copy_options(&mut self, form: CopyForm) {
         let o = &form.options;
-        let mut checks = vec![tr("No")];
-        checks.extend(CHECKS.iter().map(|a| a.name().to_string()));
-        let check = o.verify.and_then(|v| CHECKS.iter().position(|c| *c == v)).map_or(0, |i| i + 1);
         Dialog::new(tr("More options"))
             .text(&tr("Only these files, for example *.jpg; *.png"), &o.only)
             .text(&tr("Except these files and folders"), &o.except)
-            .choice(&tr("Read the copy again and compare it"), checks, check)
+            .check(&tr("Read the copy again and compare it"), o.verify)
             .check(&tr("Keep the attributes"), o.attributes)
             .check(&tr("Keep the dates of folders"), o.folder_times)
             .buttons(&["OK", "Cancel"])
@@ -694,7 +693,7 @@ impl App {
                     form.options = CopyOptions {
                         only: r.text(0).trim().into(),
                         except: r.text(1).trim().into(),
-                        verify: r.index(2).checked_sub(1).map(|i| CHECKS[i]),
+                        verify: r.checked(2),
                         attributes: r.checked(3),
                         folder_times: r.checked(4),
                     };

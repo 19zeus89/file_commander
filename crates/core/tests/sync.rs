@@ -1,6 +1,6 @@
 //! Two folders are compared, synchronised and compared again.
 
-use commander_core::ops::{Answer, Job, Op, Phase, Progress, Question, SyncStep};
+use commander_core::ops::{Answer, Exists, Job, Op, Phase, Progress, Question, Since, SyncStep};
 use commander_core::sync::{self, Action, Base, Direction, Item, Note, Options, Scan};
 use std::collections::HashSet;
 use std::fs;
@@ -178,6 +178,107 @@ fn changes_after_the_comparison() {
 }
 
 /// The disk of the source is pulled out: nothing goes on the other side.
+/// Other contents of the same size, and the old date.
+fn edit(p: &std::path::Path, text: &str) {
+    let time = fs::metadata(p).unwrap().modified().unwrap();
+    assert_eq!(fs::read(p).unwrap().len(), text.len());
+    fs::write(p, text).unwrap();
+    commander_core::fs::set_modified(p, time).unwrap();
+    assert_eq!(fs::metadata(p).unwrap().modified().unwrap(), time);
+}
+
+/// The plan is for what was there, whatever a file looks like from outside.
+#[test]
+fn other_contents_under_the_old_date_are_not_replaced() {
+    for by_content in [false, true] {
+        for (action, source, target) in [(Action::ToRight, "l/f", "r/f"), (Action::ToLeft, "r/f", "l/f")] {
+            for answer in [Exists::Skip, Exists::Overwrite] {
+                let d = Dir::new();
+                d.put(source, "NEW1", 0);
+                d.put(target, "BASE", 9);
+                let opt = Options { by_content, ..Default::default() };
+                let mut items = d.scan(&opt, None).items;
+                assert!(items[0].set(action));
+                edit(&d.p(target), "EDIT");
+                let op = Op::spawn(Job::Sync { steps: d.steps(&items, None), trash: false });
+                let q = loop {
+                    let s = op.snapshot();
+                    assert!(s.phase != Phase::Finished, "{s:?}");
+                    if let Some(q) = s.question {
+                        break q;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                assert!(matches!(&q, Question::FileExists { since: Some(Since::Comparison), .. }), "{q:?}");
+                assert_eq!(d.get(target), "EDIT");
+                op.answer(Answer::Exists(answer, false));
+                clean(&op.wait());
+                assert_eq!(d.get(target), if answer == Exists::Skip { "EDIT" } else { "NEW1" });
+                assert_eq!(d.get(source), "NEW1");
+            }
+        }
+    }
+}
+
+/// A source that is not the same any more is not copied, and nothing that has changed is
+/// deleted. What has not changed needs no question.
+#[test]
+fn nothing_else_happens_to_changed_files() {
+    for right in [true, false] {
+        let (here, there) = if right { ("l", "r") } else { ("r", "l") };
+        let d = Dir::new();
+        for name in ["edited", "kept"] {
+            d.put(&format!("{here}/{name}"), "NEW1", 0);
+            d.put(&format!("{there}/{name}"), "BASE", 9);
+            d.put(&format!("{there}/only {name}"), "LAST", 9);
+        }
+        let items = d.scan(&mirror(if right { Direction::ToRight } else { Direction::ToLeft }), None).items;
+        assert_eq!(items.len(), 4);
+        edit(&d.p(&format!("{here}/edited")), "NEW2");
+        edit(&d.p(&format!("{there}/only edited")), "MORE");
+        let p = run(d.steps(&items, None), &[]);
+        assert!(p.errors.len() == 2 && p.errors.iter().all(|e| e.contains("edited")), "{p:?}");
+        let now = ["edited", "kept", "only edited"].map(|n| d.get(&format!("{there}/{n}")));
+        assert_eq!(now, ["BASE", "NEW1", "MORE"]);
+        assert!(!d.p(&format!("{there}/only kept")).exists());
+    }
+}
+
+/// A file that comes while the plan is on the screen.
+#[test]
+fn a_new_file_is_told_as_such() {
+    let d = Dir::new();
+    d.put("l/f", "NEW1", 0);
+    let items = d.scan(&Options::default(), None).items;
+    d.put("r/f", "EDIT", 0);
+    let op = Op::spawn(Job::Sync { steps: d.steps(&items, None), trash: false });
+    while op.snapshot().question.is_none() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let q = op.snapshot().question.unwrap();
+    assert!(matches!(&q, Question::FileExists { since: Some(Since::Nothing), .. }), "{q:?}");
+    op.answer(Answer::Exists(Exists::Skip, false));
+    op.wait();
+    assert_eq!(d.get("r/f"), "EDIT");
+}
+
+/// Equal files get no mark by the comparison, it comes with the question.
+#[test]
+fn an_equal_file_that_the_user_wants_to_replace() {
+    let d = Dir::new();
+    d.put("l/f", "NEW1", 0);
+    d.put("r/f", "BASE", 0);
+    let mut scan = d.scan(&Options::default(), None);
+    assert!(scan.items[0].action == Action::Equal && scan.items[0].set(Action::ToRight));
+    let stakes = sync::stakes(&d.p("l"), &d.p("r"), &scan.items, None);
+    assert_eq!(stakes.len(), 1);
+    scan.watch(sync::guard(stakes));
+    assert!(sync::stakes(&d.p("l"), &d.p("r"), &scan.items, None).is_empty());
+    edit(&d.p("r/f"), "EDIT");
+    run(d.steps(&scan.items, None), &[Answer::Exists(Exists::Skip, false)]);
+    assert_eq!(d.get("r/f"), "EDIT");
+}
+
 #[test]
 fn a_side_that_has_gone() {
     let d = Dir::new();

@@ -954,7 +954,6 @@
     "Names of the existing file (hard links)": "Имён у существующего файла (жёсткие ссылки)",
     "Names or numbers. Usually only the administrator may change the owner.": "Имена или числа. Обычно менять владельца может только администратор.",
     "Names, one in each line": "Имена, по одному в строке",
-    "No": "Нет",
     "Not possible": "Невозможно",
     "Nothing has been changed": "Ничего не изменено",
     "Nothing has failed": "Неудачных файлов нет",
@@ -1349,6 +1348,19 @@
     "Pictures, documents, archives and so on": "Картинки, документы, архивы и так далее",
     "Ends the filter by name, by type and by selection": "Снимает фильтр по имени, по типу и по выделению",
     "What is in pictures, documents and videos": "Показывает содержимое картинок, документов и видео",
-    "The tab shows the folders of the drive, Enter opens one in the other panel": "Вкладка показывает папки диска, Enter открывает папку в другой панели"
+    "The tab shows the folders of the drive, Enter opens one in the other panel": "Вкладка показывает папки диска, Enter открывает папку в другой панели",
+    "Comparing the copy": "Сравнение копии",
+    "The existing file has changed": "Существующий файл изменился",
+    "The old file has not been changed": "Прежний файл не изменён",
+    "This is a pipe, a socket or a device and not a file with contents": "Это канал, сокет или устройство, а не файл с содержимым",
+    "Somebody has changed it after your last answer. It has not been replaced.": "Его изменили уже после вашего последнего ответа. Он не заменён.",
+    "Somebody has changed it since the folders were compared. It has not been replaced.": "Его изменили после сравнения папок. Он не заменён.",
+    "It was not there when the folders were compared.": "Когда сравнивались папки, этого файла не было.",
+    "The data of “{}” in the archive is damaged: the checksum does not match": "Данные файла «{}» в архиве повреждены: контрольная сумма не совпадает",
+    "The data of “{}” in the archive is damaged or not complete": "Данные файла «{}» в архиве повреждены или неполны",
+    "Except": "Кроме",
+    "The copy is read again and compared": "Копия читается заново и сравнивается",
+    "Without the attributes": "Без атрибутов",
+    "Without the dates of folders": "Без дат папок"
   }
 }

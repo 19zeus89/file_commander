@@ -954,7 +954,6 @@
     "Names of the existing file (hard links)": "Имена на съществуващия файл (твърди връзки)",
     "Names or numbers. Usually only the administrator may change the owner.": "Имена или числа. Обикновено само администраторът може да смени собственика.",
     "Names, one in each line": "Имена, по едно на ред",
-    "No": "Не",
     "Not possible": "Невъзможно",
     "Nothing has been changed": "Нищо не е променено",
     "Nothing has failed": "Няма неуспешни файлове",
@@ -1349,6 +1348,19 @@
     "Pictures, documents, archives and so on": "Изображения, документи, архиви и така нататък",
     "Ends the filter by name, by type and by selection": "Премахва филтъра по име, по тип и по избор",
     "What is in pictures, documents and videos": "Показва какво има в изображения, документи и видео",
-    "The tab shows the folders of the drive, Enter opens one in the other panel": "Разделът показва папките на диска, Enter отваря една в другия панел"
+    "The tab shows the folders of the drive, Enter opens one in the other panel": "Разделът показва папките на диска, Enter отваря една в другия панел",
+    "Comparing the copy": "Сравняване на копието",
+    "The existing file has changed": "Съществуващият файл е променен",
+    "The old file has not been changed": "Старият файл не е променен",
+    "This is a pipe, a socket or a device and not a file with contents": "Това е канал, сокет или устройство, а не файл със съдържание",
+    "Somebody has changed it after your last answer. It has not been replaced.": "Някой го е променил след последния ви отговор. Не е заменен.",
+    "Somebody has changed it since the folders were compared. It has not been replaced.": "Някой го е променил след сравняването на папките. Не е заменен.",
+    "It was not there when the folders were compared.": "Не е съществувал, когато папките са били сравнени.",
+    "The data of “{}” in the archive is damaged: the checksum does not match": "Данните на „{}“ в архива са повредени: контролната сума не съвпада",
+    "The data of “{}” in the archive is damaged or not complete": "Данните на „{}“ в архива са повредени или непълни",
+    "Except": "Освен",
+    "The copy is read again and compared": "Копието се чете отново и се сравнява",
+    "Without the attributes": "Без атрибутите",
+    "Without the dates of folders": "Без датите на папките"
   }
 }

@@ -954,7 +954,6 @@
     "Names of the existing file (hard links)": "既存ファイルの名前の数 (ハードリンク)",
     "Names or numbers. Usually only the administrator may change the owner.": "名前または番号です。通常、所有者を変更できるのは管理者だけです。",
     "Names, one in each line": "名前 (1 行に 1 つ)",
-    "No": "しない",
     "Not possible": "実行できません",
     "Nothing has been changed": "何も変更されていません",
     "Nothing has failed": "失敗したものはありません",
@@ -1349,6 +1348,19 @@
     "Pictures, documents, archives and so on": "画像、ドキュメント、書庫など",
     "Ends the filter by name, by type and by selection": "名前、種類、選択による絞り込みを終了します",
     "What is in pictures, documents and videos": "画像、ドキュメント、動画の内容を表示します",
-    "The tab shows the folders of the drive, Enter opens one in the other panel": "タブにドライブのフォルダーが表示され、Enter で反対側のパネルに開きます"
+    "The tab shows the folders of the drive, Enter opens one in the other panel": "タブにドライブのフォルダーが表示され、Enter で反対側のパネルに開きます",
+    "Comparing the copy": "コピーを比較中",
+    "The existing file has changed": "既存のファイルが変更されました",
+    "The old file has not been changed": "元のファイルは変更されていません",
+    "This is a pipe, a socket or a device and not a file with contents": "これはパイプ、ソケット、またはデバイスで、内容を持つファイルではありません",
+    "Somebody has changed it after your last answer. It has not been replaced.": "最後の回答の後に変更されました。置き換えられていません。",
+    "Somebody has changed it since the folders were compared. It has not been replaced.": "フォルダーの比較後に変更されました。置き換えられていません。",
+    "It was not there when the folders were compared.": "フォルダーを比較したときには存在しませんでした。",
+    "The data of “{}” in the archive is damaged: the checksum does not match": "書庫内の「{}」のデータが破損しています: チェックサムが一致しません",
+    "The data of “{}” in the archive is damaged or not complete": "書庫内の「{}」のデータが破損しているか、不完全です",
+    "Except": "除外",
+    "The copy is read again and compared": "コピーを読み直して比較します",
+    "Without the attributes": "属性なし",
+    "Without the dates of folders": "フォルダーの日付なし"
   }
 }

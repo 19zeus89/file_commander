@@ -470,7 +470,7 @@ impl SyncTool {
         crate::diff::compare_pair(&app, left.join(&item.rel), right.join(&item.rel));
     }
 
-    fn ask(&self, only: bool) {
+    fn ask(self: &Rc<Self>, only: bool) {
         self.only.set(only);
         self.open.borrow_mut().clear();
         let scan = self.scan.borrow();
@@ -504,6 +504,16 @@ impl SyncTool {
         self.win.set_warning(warning.join("\n").into());
         self.win.set_can_start(work > 0);
         *self.parts.borrow_mut() = parts;
+        // What is changed while the question is open must not get lost.
+        let stakes = sync::stakes(left, right, &scan.items, only.then_some(&*marks));
+        if !stakes.is_empty() {
+            let (me, turn) = (Rc::downgrade(self), self.turn.get());
+            background(move || sync::guard(stakes), move |_, stakes| {
+                if let Some(me) = me.upgrade().filter(|me| me.turn.get() == turn) {
+                    me.scan.borrow_mut().watch(stakes);
+                }
+            });
+        }
         drop((scan, marks));
         self.show_parts();
         self.win.set_asking(true);

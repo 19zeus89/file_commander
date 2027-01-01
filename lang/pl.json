@@ -954,7 +954,6 @@
     "Names of the existing file (hard links)": "Nazwy istniejącego pliku (twarde dowiązania)",
     "Names or numbers. Usually only the administrator may change the owner.": "Nazwy lub liczby. Zwykle właściciela może zmienić tylko administrator.",
     "Names, one in each line": "Nazwy, po jednej w wierszu",
-    "No": "Nie",
     "Not possible": "Niemożliwe",
     "Nothing has been changed": "Niczego nie zmieniono",
     "Nothing has failed": "Nie ma nieudanych plików",
@@ -1349,6 +1348,19 @@
     "Pictures, documents, archives and so on": "Obrazy, dokumenty, archiwa i tak dalej",
     "Ends the filter by name, by type and by selection": "Kończy filtr według nazwy, typu i zaznaczenia",
     "What is in pictures, documents and videos": "Pokazuje, co jest w obrazach, dokumentach i filmach",
-    "The tab shows the folders of the drive, Enter opens one in the other panel": "Karta pokazuje foldery dysku, Enter otwiera folder w drugim panelu"
+    "The tab shows the folders of the drive, Enter opens one in the other panel": "Karta pokazuje foldery dysku, Enter otwiera folder w drugim panelu",
+    "Comparing the copy": "Porównywanie kopii",
+    "The existing file has changed": "Istniejący plik się zmienił",
+    "The old file has not been changed": "Poprzedni plik nie został zmieniony",
+    "This is a pipe, a socket or a device and not a file with contents": "To potok, gniazdo lub urządzenie, a nie plik z zawartością",
+    "Somebody has changed it after your last answer. It has not been replaced.": "Ktoś zmienił go po Twojej ostatniej odpowiedzi. Nie został zastąpiony.",
+    "Somebody has changed it since the folders were compared. It has not been replaced.": "Ktoś zmienił go po porównaniu folderów. Nie został zastąpiony.",
+    "It was not there when the folders were compared.": "Nie było go, gdy porównywano foldery.",
+    "The data of “{}” in the archive is damaged: the checksum does not match": "Dane pliku „{}” w archiwum są uszkodzone: suma kontrolna się nie zgadza",
+    "The data of “{}” in the archive is damaged or not complete": "Dane pliku „{}” w archiwum są uszkodzone lub niekompletne",
+    "Except": "Oprócz",
+    "The copy is read again and compared": "Kopia jest czytana ponownie i porównywana",
+    "Without the attributes": "Bez atrybutów",
+    "Without the dates of folders": "Bez dat folderów"
   }
 }

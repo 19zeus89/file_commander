@@ -1,6 +1,5 @@
 //! Masks and checks of copying, and the history: repeating and taking back.
 
-use commander_core::checksum::Algo;
 use commander_core::filter::{self, Count};
 use commander_core::journal::{self, Did, End, Item, Kind, Record};
 use commander_core::ops::{Answer, CopyOptions, DeleteMode, Exists, Job, Op, Phase, Progress, Question};
@@ -132,14 +131,15 @@ fn verified_copies() {
     let d = Dir::new();
     // Larger than the parts it is read in, and not a multiple of a sector.
     let text = "0123456789abcdef\n".repeat(150_001);
-    let options = |algo| CopyOptions { verify: Some(algo), ..Default::default() };
-    for (i, algo) in Algo::ALL.into_iter().enumerate() {
+    for i in 0..4 {
         d.put("s/a", &text);
+        // Exactly some parts.
+        d.put("s/b", &text[..1 << 21]);
         d.put("s/empty", "");
-        let (p, _) = talk(copy(d.p("s"), d.p(&format!("t{i}")), i % 2 == 0, options(algo)), &[]);
+        let (p, _) = talk(copy(d.p("s"), d.p(&format!("t{i}")), i % 2 == 0, CopyOptions { verify: true, ..Default::default() }), &[]);
         clean(&p);
         // Written once, read twice.
-        let work = if i % 2 == 0 { 0 } else { 3 * text.len() as u64 };
+        let work = if i % 2 == 0 { 0 } else { 3 * (text.len() + (1 << 21)) as u64 };
         assert_eq!((p.bytes_total, p.bytes_done), (work, work));
         assert!(d.get(&format!("t{i}/s/a")) == text);
     }

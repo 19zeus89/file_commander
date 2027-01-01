@@ -954,7 +954,6 @@
     "Names of the existing file (hard links)": "Namen der vorhandenen Datei (harte Links)",
     "Names or numbers. Usually only the administrator may change the owner.": "Namen oder Nummern. Meist darf nur der Administrator den Besitzer ändern.",
     "Names, one in each line": "Namen, einer pro Zeile",
-    "No": "Nein",
     "Not possible": "Nicht möglich",
     "Nothing has been changed": "Nichts wurde geändert",
     "Nothing has failed": "Nichts ist fehlgeschlagen",
@@ -1349,6 +1348,19 @@
     "Pictures, documents, archives and so on": "Bilder, Dokumente, Archive und so weiter",
     "Ends the filter by name, by type and by selection": "Beendet den Filter nach Name, Typ und Auswahl",
     "What is in pictures, documents and videos": "Zeigt, was in Bildern, Dokumenten und Videos ist",
-    "The tab shows the folders of the drive, Enter opens one in the other panel": "Der Tab zeigt die Ordner des Laufwerks, Enter öffnet einen im anderen Panel"
+    "The tab shows the folders of the drive, Enter opens one in the other panel": "Der Tab zeigt die Ordner des Laufwerks, Enter öffnet einen im anderen Panel",
+    "Comparing the copy": "Kopie wird verglichen",
+    "The existing file has changed": "Die vorhandene Datei hat sich geändert",
+    "The old file has not been changed": "Die alte Datei wurde nicht geändert",
+    "This is a pipe, a socket or a device and not a file with contents": "Das ist eine Pipe, ein Socket oder ein Gerät und keine Datei mit Inhalt",
+    "Somebody has changed it after your last answer. It has not been replaced.": "Jemand hat sie nach Ihrer letzten Antwort geändert. Sie wurde nicht ersetzt.",
+    "Somebody has changed it since the folders were compared. It has not been replaced.": "Jemand hat sie seit dem Vergleich der Ordner geändert. Sie wurde nicht ersetzt.",
+    "It was not there when the folders were compared.": "Beim Vergleich der Ordner war sie noch nicht da.",
+    "The data of “{}” in the archive is damaged: the checksum does not match": "Die Daten von „{}“ im Archiv sind beschädigt: Die Prüfsumme stimmt nicht",
+    "The data of “{}” in the archive is damaged or not complete": "Die Daten von „{}“ im Archiv sind beschädigt oder unvollständig",
+    "Except": "Außer",
+    "The copy is read again and compared": "Die Kopie wird noch einmal gelesen und verglichen",
+    "Without the attributes": "Ohne die Attribute",
+    "Without the dates of folders": "Ohne das Datum der Ordner"
   }
 }

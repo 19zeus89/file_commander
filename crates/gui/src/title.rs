@@ -1,10 +1,11 @@
-//! The own title bar of the main window (Windows): the search for commands is in
-//! it. The part of the frame above the window is given to the program, and the
+//! The own title bar of the main window: the search for commands is in it. On
+//! Windows the part of the frame above the window is given to the program, and the
 //! system is told where the bar, its buttons and the upper edge are. So moving,
 //! the menu of the window and the layouts of Windows 11 work as everywhere.
+//! On Linux the window has no frame, and the library asks the system to move it.
 
-/// Other systems keep their title bar.
-pub const POSSIBLE: bool = cfg!(windows);
+/// macOS keeps its title bar.
+pub const POSSIBLE: bool = cfg!(not(target_os = "macos"));
 
 /// What is at a place of the title bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -181,7 +182,7 @@ mod imp {
 
     /// How much higher the inside of the window is than with the usual title bar,
     /// in pixels of the screen.
-    pub fn extra() -> u32 {
+    pub fn extra(_: &App) -> u32 {
         let window = WINDOW.with(|w| *w.borrow()) as HWND;
         if !state(|s| s.on.get()) {
             return 0;
@@ -190,6 +191,11 @@ mod imp {
         // SAFETY: the structure is ours.
         unsafe { AdjustWindowRectExForDpi(&mut border, WS_OVERLAPPEDWINDOW, 0, 0, GetDpiForWindow(window)) };
         -border.top as u32
+    }
+
+    /// The size of the window is that of its inside, without the bar.
+    pub fn height(_: bool) -> u32 {
+        0
     }
 
     /// One of the buttons, pressed by the mouse or by a program for the blind.
@@ -456,21 +462,143 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
+mod imp {
+    use crate::app::App;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use slint::winit_030::winit::{dpi::PhysicalPosition, event::WindowEvent, window::Window};
+    use slint::winit_030::{EventResult, WinitWindowAccessor};
+    use slint::ComponentHandle;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    /// As in the markup.
+    const HEIGHT: u32 = 36;
+
+    thread_local! {
+        static WAS_FULL: Cell<bool> = const { Cell::new(false) };
+        /// Where the window is when it is neither maximized nor in full screen,
+        /// and its size without the bar.
+        static PLACE: Cell<Option<PhysicalPosition<i32>>> = const { Cell::new(None) };
+        static SIZE: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+    }
+
+    pub fn apply(app: &Rc<App>, on: bool) {
+        let window = app.win.window();
+        let full = window.is_fullscreen();
+        let on = on && !full;
+        let left = WAS_FULL.replace(full) && !full;
+        app.win.set_title_drawn(true);
+        if app.win.get_own_title() == on && !left {
+            return;
+        }
+        app.win.set_own_title(on);
+        let now = window.with_winit_window(|w| (is_x11(w), w.has_focus(), w.is_maximized()));
+        let Some((x11, focused, maximized)) = now else { return };
+        // The frame of the system comes or goes, and the size is counted wrong with it.
+        // X11: the window loses the keyboard by that, too, and lands in the corner.
+        let free = !full && !maximized && !window.is_maximized();
+        let (place, size) = (PLACE.get().filter(|_| free && x11), SIZE.get().filter(|_| free));
+        for ms in [100, 400] {
+            let app = Rc::downgrade(app);
+            slint::Timer::single_shot(Duration::from_millis(ms), move || {
+                let Some(app) = app.upgrade() else { return };
+                let window = app.win.window();
+                if let Some((width, height)) = size.filter(|_| is_free(window)) {
+                    let size = slint::PhysicalSize::new(width, height + extra(&app));
+                    if window.size() != size {
+                        window.set_size(size);
+                    }
+                }
+                window.with_winit_window(|w| {
+                    if let Some(place) = place.filter(|p| w.outer_position().is_ok_and(|now| now != *p)) {
+                        w.set_outer_position(place);
+                    }
+                });
+                if x11 {
+                    // The settings keep the keyboard, but they are not above it any more.
+                    let child = app.windows.borrow().last().cloned().filter(|_| !focused);
+                    child.as_ref().map_or(window, |c| c.window()).with_winit_window(|w| {
+                        if child.is_some() || !w.has_focus() {
+                            w.focus_window();
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    /// Neither maximized nor in full screen, as the desktop sees it.
+    fn is_free(window: &slint::Window) -> bool {
+        window.with_winit_window(|w| !w.is_maximized() && w.fullscreen().is_none()) == Some(true)
+    }
+
+    fn is_x11(window: &Window) -> bool {
+        matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)))
+    }
+
+    pub fn extra(app: &App) -> u32 {
+        if app.win.get_own_title() { (HEIGHT as f32 * app.win.window().scale_factor()) as u32 } else { 0 }
+    }
+
+    /// What a new window needs for the bar.
+    pub fn height(on: bool) -> u32 {
+        if on { HEIGHT } else { 0 }
+    }
+
+    pub fn connect(app: &Rc<App>) {
+        let a = Rc::downgrade(app);
+        app.win.on_title_button(move |which| {
+            let Some(app) = a.upgrade() else { return };
+            let window = app.win.window();
+            match which {
+                1 => window.set_minimized(true),
+                2 => window.set_maximized(!window.is_maximized()),
+                _ => app.command("Exit"),
+            }
+        });
+        // The system tells it only in this way.
+        let a = Rc::downgrade(app);
+        app.win.window().on_winit_window_event(move |window, event| {
+            if let Some(app) = a.upgrade() {
+                let free = is_free(window);
+                match event {
+                    WindowEvent::Focused(on) => app.win.set_title_active(*on),
+                    WindowEvent::Resized(size) => {
+                        app.win.set_title_maximized(window.with_winit_window(|w| w.is_maximized()) == Some(true));
+                        if free {
+                            SIZE.set(Some((size.width, size.height.saturating_sub(extra(&app)))));
+                        }
+                    }
+                    WindowEvent::Moved(to) if free => PLACE.set(Some(*to)),
+                    _ => {}
+                }
+            }
+            EventResult::Propagate
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
 mod imp {
     use crate::app::App;
     use std::rc::Rc;
 
     pub fn apply(_: &Rc<App>, _: bool) {}
 
-    pub fn extra() -> u32 {
+    pub fn extra(_: &App) -> u32 {
+        0
+    }
+
+    pub fn height(_: bool) -> u32 {
         0
     }
 
     pub fn connect(_: &Rc<App>) {}
 }
 
-pub use imp::{apply, connect, extra};
+pub use imp::{apply, connect, extra, height};
 
 #[cfg(test)]
 mod tests {

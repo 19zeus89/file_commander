@@ -954,7 +954,6 @@
     "Names of the existing file (hard links)": "Nomes do ficheiro existente (ligações físicas)",
     "Names or numbers. Usually only the administrator may change the owner.": "Nomes ou números. Normalmente só o administrador pode mudar o proprietário.",
     "Names, one in each line": "Nomes, um por linha",
-    "No": "Não",
     "Not possible": "Não é possível",
     "Nothing has been changed": "Nada foi alterado",
     "Nothing has failed": "Nada falhou",
@@ -1349,6 +1348,19 @@
     "Pictures, documents, archives and so on": "Imagens, documentos, arquivos etc.",
     "Ends the filter by name, by type and by selection": "Encerra o filtro por nome, por tipo e por seleção",
     "What is in pictures, documents and videos": "Mostra o que há em imagens, documentos e vídeos",
-    "The tab shows the folders of the drive, Enter opens one in the other panel": "O separador mostra as pastas da unidade, Enter abre uma no outro painel"
+    "The tab shows the folders of the drive, Enter opens one in the other panel": "O separador mostra as pastas da unidade, Enter abre uma no outro painel",
+    "Comparing the copy": "A comparar a cópia",
+    "The existing file has changed": "O ficheiro existente mudou",
+    "The old file has not been changed": "O ficheiro antigo não foi alterado",
+    "This is a pipe, a socket or a device and not a file with contents": "É um pipe, um socket ou um dispositivo, e não um ficheiro com conteúdo",
+    "Somebody has changed it after your last answer. It has not been replaced.": "Alguém o alterou depois da sua última resposta. Não foi substituído.",
+    "Somebody has changed it since the folders were compared. It has not been replaced.": "Alguém o alterou desde a comparação das pastas. Não foi substituído.",
+    "It was not there when the folders were compared.": "Não existia quando as pastas foram comparadas.",
+    "The data of “{}” in the archive is damaged: the checksum does not match": "Os dados de “{}” no arquivo estão danificados: a soma de verificação não coincide",
+    "The data of “{}” in the archive is damaged or not complete": "Os dados de “{}” no arquivo estão danificados ou incompletos",
+    "Except": "Exceto",
+    "The copy is read again and compared": "A cópia é lida de novo e comparada",
+    "Without the attributes": "Sem os atributos",
+    "Without the dates of folders": "Sem as datas das pastas"
   }
 }

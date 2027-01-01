@@ -1,4 +1,5 @@
 use crate::fs::{self, DirEntry, Metadata};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -162,10 +163,24 @@ impl Entry {
     }
 }
 
-/// "name.tar.gz" -> ("name.tar", "gz"); ".bashrc" -> (".bashrc", "").
+/// A name in one line: a line break and the like have signs of their own.
+pub fn printable(name: &str) -> Cow<'_, str> {
+    let sign = |c: char| match c {
+        '\0'..='\x1f' => char::from_u32(0x2400 + c as u32),
+        '\x7f' => Some('\u{2421}'),
+        '\u{80}'..='\u{9f}' | '\u{2028}' | '\u{2029}' => Some('\u{2424}'),
+        _ => None,
+    };
+    match name.chars().any(|c| sign(c).is_some()) {
+        true => name.chars().map(|c| sign(c).unwrap_or(c)).collect(),
+        false => name.into(),
+    }
+}
+
+/// "name.tar.gz" -> ("name.tar", "gz"); ".bashrc" -> (".bashrc", ""); "name." -> ("name.", "").
 pub fn split_ext(name: &str) -> (&str, &str) {
     match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i + 1..]),
+        Some(i) if i > 0 && i + 1 < name.len() => (&name[..i], &name[i + 1..]),
         _ => (name, ""),
     }
 }
@@ -215,4 +230,17 @@ pub fn marked_hidden(meta: &Metadata) -> bool {
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn marked_hidden(_: &Metadata) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_for_the_list() {
+        assert_eq!(printable("plain имя.txt"), "plain имя.txt");
+        assert_eq!(printable("two\nlines\t\u{7f}"), "two\u{240a}lines\u{2409}\u{2421}");
+        let all = ["a.b.c", ".a", "a.", "a.b.", ".", "a"].map(split_ext);
+        assert_eq!(all, [("a.b", "c"), (".a", ""), ("a.", ""), ("a.b.", ""), (".", ""), ("a", "")]);
+    }
 }

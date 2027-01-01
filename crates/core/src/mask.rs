@@ -132,7 +132,8 @@ pub fn apply_rename_mask(name: &str, mask: &str) -> String {
     match mask.rfind('.') {
         Some(dot) => {
             let e = part(ext, &mask[dot + 1..]);
-            let n = part(stem, &mask[..dot]);
+            // The dot at the end of a name makes room for the one of the mask.
+            let n = part(if e.is_empty() { stem } else { stem.strip_suffix('.').unwrap_or(stem) }, &mask[..dot]);
             if e.is_empty() { n } else { format!("{n}.{e}") }
         }
         None => part(name, mask),
@@ -172,6 +173,7 @@ mod tests {
     #[test]
     fn rename_masks() {
         assert_eq!(apply_rename_mask("photo.jpg", "*.bak"), "photo.bak");
+        assert_eq!(["*.*", "*.bak", "new *.*"].map(|m| apply_rename_mask("dot.", m)), ["dot.", "dot.bak", "new dot."]);
         assert_eq!(apply_rename_mask("photo.jpg", "old_*.*"), "old_photo.jpg");
         assert_eq!(apply_rename_mask("photo.jpg", "x.txt"), "x.txt");
         assert_eq!(apply_rename_mask("Makefile", "*.*"), "Makefile");

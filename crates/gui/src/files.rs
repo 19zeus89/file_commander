@@ -30,7 +30,7 @@ pub const EXISTS: [(&str, Exists); 6] = [
 /// "3 files" would need plural forms in every language; this does not.
 pub fn what(list: &[Entry]) -> String {
     match list {
-        [one] => one.name.clone(),
+        [one] => commander_core::entry::printable(&one.name).into(),
         _ => format!("{}: {}", tr("Items"), list.len()),
     }
 }
@@ -42,9 +42,6 @@ fn names(list: &[Entry], from: &Location) -> String {
     }
     s.join("\n")
 }
-
-/// The ways to check a copy; the first one after "No" is the usual one.
-const CHECKS: [Algo; 5] = [Algo::Sha256, Algo::Sha512, Algo::Sha1, Algo::Md5, Algo::Crc32];
 
 /// The places of the fields in the dialog of copying, behind the switch for them.
 const MORE: usize = 3;
@@ -59,9 +56,6 @@ const FOLDER_TIMES: usize = 9;
 fn more_options(app: &Rc<App>, d: Dialog, sources: Vec<PathBuf>, options: &CopyOptions) -> Dialog {
     // What is not as usual must not work unseen.
     let open = *options != CopyOptions::default();
-    let mut checks = vec![tr("No")];
-    checks.extend(CHECKS.iter().map(|a| a.name().to_string()));
-    let check = options.verify.and_then(|v| CHECKS.iter().position(|c| *c == v)).map_or(0, |i| i + 1);
     let sources = Arc::new(sources);
     // What is counted now, and how to stop that.
     let counting: RefCell<(String, Arc<AtomicBool>)> = Default::default();
@@ -105,7 +99,7 @@ fn more_options(app: &Rc<App>, d: Dialog, sources: Vec<PathBuf>, options: &CopyO
         .hidden(!open)
         .note("")
         .hidden(true)
-        .combo(&tr("Read the copy again and compare it"), &checks, check)
+        .check(&tr("Read the copy again and compare it"), options.verify)
         .hidden(!open)
         .check(&tr("Keep the attributes"), options.attributes)
         .hidden(!open)
@@ -270,7 +264,7 @@ impl App {
                 options = CopyOptions {
                     only: r.text(ONLY).trim().into(),
                     except: r.text(EXCEPT).trim().into(),
-                    verify: r.index(VERIFY).checked_sub(1).map(|i| CHECKS[i]),
+                    verify: r.checked(VERIFY),
                     attributes: r.checked(ATTRIBUTES),
                     folder_times: r.checked(FOLDER_TIMES),
                 };

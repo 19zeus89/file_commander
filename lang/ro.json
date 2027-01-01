@@ -954,7 +954,6 @@
     "Names of the existing file (hard links)": "Numele fișierului existent (legături fizice)",
     "Names or numbers. Usually only the administrator may change the owner.": "Nume sau numere. De obicei doar administratorul poate schimba proprietarul.",
     "Names, one in each line": "Nume, câte unul pe rând",
-    "No": "Nu",
     "Not possible": "Nu este posibil",
     "Nothing has been changed": "Nimic nu a fost modificat",
     "Nothing has failed": "Nimic nu a eșuat",
@@ -1349,6 +1348,19 @@
     "Pictures, documents, archives and so on": "Imagini, documente, arhive și așa mai departe",
     "Ends the filter by name, by type and by selection": "Încheie filtrul după nume, tip și selecție",
     "What is in pictures, documents and videos": "Arată ce se află în imagini, documente și videoclipuri",
-    "The tab shows the folders of the drive, Enter opens one in the other panel": "Fila arată dosarele unității, Enter deschide unul în celălalt panou"
+    "The tab shows the folders of the drive, Enter opens one in the other panel": "Fila arată dosarele unității, Enter deschide unul în celălalt panou",
+    "Comparing the copy": "Se compară copia",
+    "The existing file has changed": "Fișierul existent s-a schimbat",
+    "The old file has not been changed": "Fișierul vechi nu a fost modificat",
+    "This is a pipe, a socket or a device and not a file with contents": "Este o conductă, un socket sau un dispozitiv, nu un fișier cu conținut",
+    "Somebody has changed it after your last answer. It has not been replaced.": "Cineva l-a modificat după ultimul dvs. răspuns. Nu a fost înlocuit.",
+    "Somebody has changed it since the folders were compared. It has not been replaced.": "Cineva l-a modificat de când au fost comparate folderele. Nu a fost înlocuit.",
+    "It was not there when the folders were compared.": "Nu exista când au fost comparate folderele.",
+    "The data of “{}” in the archive is damaged: the checksum does not match": "Datele fișierului „{}” din arhivă sunt deteriorate: suma de control nu corespunde",
+    "The data of “{}” in the archive is damaged or not complete": "Datele fișierului „{}” din arhivă sunt deteriorate sau incomplete",
+    "Except": "Cu excepția",
+    "The copy is read again and compared": "Copia este citită din nou și comparată",
+    "Without the attributes": "Fără atribute",
+    "Without the dates of folders": "Fără datele folderelor"
   }
 }

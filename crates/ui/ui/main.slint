@@ -244,6 +244,11 @@ export component MainWindow inherits Window {
 
     // The own title bar with the search for commands, see `TitleBar`.
     in property <bool> own-title;
+    // The program draws the whole window, and the system only moves it (Linux).
+    in property <bool> title-drawn;
+    private property <bool> bare: root.own-title && root.title-drawn;
+    no-frame: root.bare;
+    resize-border-width: root.bare && !root.title-maximized ? 5px : 0px;
     out property <length> title-height: root.own-title ? 36px : 0px;
     in property <string> title-hint;
     in property <string> title-symbols;
@@ -380,6 +385,7 @@ export component MainWindow inherits Window {
                 symbols: root.title-symbols;
                 active: root.title-active;
                 maximized: root.title-maximized;
+                drawn: root.title-drawn;
                 over: root.title-over;
                 down: root.title-down;
                 search => { root.command("Palette"); }
@@ -638,6 +644,14 @@ export component MainWindow inherits Window {
     }
 
     ViewMenu { width: root.width; height: root.height; }
+
+    // Nothing else tells where the window ends.
+    if root.bare && !root.title-maximized: Rectangle {
+        width: root.width;
+        height: root.height;
+        border-width: 1px;
+        border-color: Theme.control-border;
+    }
 
     // Recreated for every dialog, which also resets the focus.
     for g in root.dialog.open ? [root.dialog.generation] : []: ContentDialog {

@@ -954,7 +954,6 @@
     "Names of the existing file (hard links)": "现有文件的名称数（硬链接）",
     "Names or numbers. Usually only the administrator may change the owner.": "名称或编号。通常只有管理员可以更改所有者。",
     "Names, one in each line": "名称，每行一个",
-    "No": "否",
     "Not possible": "无法执行",
     "Nothing has been changed": "没有任何更改",
     "Nothing has failed": "没有失败的项目",
@@ -1349,6 +1348,19 @@
     "Pictures, documents, archives and so on": "图片、文档、压缩文件等",
     "Ends the filter by name, by type and by selection": "取消按名称、类型和选择的筛选",
     "What is in pictures, documents and videos": "显示图片、文档和视频的内容",
-    "The tab shows the folders of the drive, Enter opens one in the other panel": "标签页显示驱动器的文件夹，按 Enter 在另一个面板中打开"
+    "The tab shows the folders of the drive, Enter opens one in the other panel": "标签页显示驱动器的文件夹，按 Enter 在另一个面板中打开",
+    "Comparing the copy": "正在比较副本",
+    "The existing file has changed": "现有文件已更改",
+    "The old file has not been changed": "原文件未被更改",
+    "This is a pipe, a socket or a device and not a file with contents": "这是管道、套接字或设备，不是有内容的文件",
+    "Somebody has changed it after your last answer. It has not been replaced.": "在您上次回答之后，有人更改了它。它未被替换。",
+    "Somebody has changed it since the folders were compared. It has not been replaced.": "在比较文件夹之后，有人更改了它。它未被替换。",
+    "It was not there when the folders were compared.": "比较文件夹时它还不存在。",
+    "The data of “{}” in the archive is damaged: the checksum does not match": "压缩包中“{}”的数据已损坏：校验和不匹配",
+    "The data of “{}” in the archive is damaged or not complete": "压缩包中“{}”的数据已损坏或不完整",
+    "Except": "排除",
+    "The copy is read again and compared": "重新读取副本并进行比较",
+    "Without the attributes": "不含属性",
+    "Without the dates of folders": "不含文件夹日期"
   }
 }

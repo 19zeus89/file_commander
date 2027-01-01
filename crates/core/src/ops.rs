@@ -7,7 +7,7 @@ use crate::links::{Plan, Trouble};
 use crate::filter::{Count, Filter};
 pub use crate::filter::CopyOptions;
 use crate::journal::{self, Did, Item, Look, Record};
-pub use crate::question::{Answer, Exists, FileInfo, Question, Side, Thing, Verdict};
+pub use crate::question::{Answer, Exists, FileInfo, Question, Side, Since, Thing, Verdict};
 use crate::drives::has_trash;
 use crate::{busy, checksum, fsutil, links, rename, threads, tr};
 use std::cell::Cell;
@@ -58,6 +58,8 @@ pub struct Progress {
     pub target: String,
     pub file_total: u64,
     pub file_done: u64,
+    /// The shown file is complete and compared with the original now.
+    pub checking: bool,
     /// Bytes per second.
     pub speed: f64,
     pub errors: Vec<String>,
@@ -142,7 +144,11 @@ struct Shared {
     options: OnceLock<CopyOptions>,
     filter: OnceLock<Filter>,
     /// What the user lets go before the operation starts, if it is still the same.
-    agreed: Mutex<HashMap<PathBuf, Stamp>>,
+    agreed: Mutex<HashMap<PathBuf, Option<Stamp>>>,
+    /// Targets that the user has decided about, each with its source.
+    answered: Mutex<HashMap<PathBuf, PathBuf>>,
+    /// Two compared folders are made equal.
+    compared: AtomicBool,
     /// For the history, and whether it is written at all.
     items: Mutex<Vec<Item>>,
     remember: bool,
@@ -375,6 +381,7 @@ impl Op {
                 target: String::new(),
                 file_total: 0,
                 file_done: 0,
+                checking: false,
                 speed: 0.0,
                 errors: Vec::new(),
                 notes: Vec::new(),
@@ -403,6 +410,8 @@ impl Op {
             options: OnceLock::new(),
             filter: OnceLock::new(),
             agreed: Default::default(),
+            answered: Default::default(),
+            compared: AtomicBool::new(false),
             items: Mutex::default(),
             remember: record.is_some(),
             cut: AtomicBool::new(false),
@@ -700,11 +709,18 @@ impl Ctx {
             s.target = fs::show(&to);
             s.file_total = size;
             s.file_done = 0;
+            s.checking = false;
         }
     }
 
     fn is_shown(&self) -> bool {
         self.shared.shown.load(Ordering::Relaxed) == self.id
+    }
+
+    pub(crate) fn checks_copy(&self) {
+        if self.is_shown() {
+            self.state().checking = true;
+        }
     }
 
     fn leave_file(&self) {
@@ -717,12 +733,12 @@ impl Ctx {
     }
 
     /// A retry starts from the beginning.
-    fn restart_file(&mut self) {
+    pub(crate) fn restart_file(&mut self) {
         let done = std::mem::take(&mut self.file_done);
         let mut s = self.state();
         s.bytes_done = s.bytes_done.saturating_sub(done);
         if self.is_shown() {
-            s.file_done = 0;
+            (s.file_done, s.checking) = (0, false);
         }
         drop(s);
         if done > 0 {
@@ -812,7 +828,7 @@ impl Ctx {
 
     /// The copy is read again, so there is more to do.
     fn work(&self, size: u64) -> u64 {
-        if self.shared.options.get().is_some_and(|o| o.verify.is_some()) { size * 3 } else { size }
+        if self.shared.options.get().is_some_and(|o| o.verify) { size * 3 } else { size }
     }
 
     fn wants(&self, path: &Path, folder: bool) -> bool {
@@ -1000,9 +1016,18 @@ impl Ctx {
                 return Ok(ExistsChoice::Skip);
             }
             let mut policy = lock(&self.shared.rules).exists[class];
-            let agreed = lock(&self.shared.agreed).remove(&target).is_some_and(|s| s == seen);
-            if agreed {
+            // This holds only once.
+            let known = lock(&self.shared.agreed).get_mut(&target).map(Option::take);
+            let mut since = match &known {
+                Some(Some(s)) if *s == seen => None,
+                Some(_) => Some(Since::Comparison),
+                None => self.shared.compared.load(Ordering::Relaxed).then_some(Since::Nothing),
+            };
+            let agreed = known.flatten().filter(|_| since.is_none());
+            let decided = agreed.is_some();
+            if let Some(s) = agreed {
                 policy = Exists::Overwrite;
+                seen = s.join(seen);
             }
             if policy == Exists::Ask {
                 seen = seen.guard(&target);
@@ -1010,8 +1035,14 @@ impl Ctx {
                 if Stamp::exact(&target).as_ref() != Some(&seen) {
                     continue;
                 }
-                let q = self.taken_name(source, old.clone(), verdict)?;
+                if lock(&self.shared.answered).get(&target).is_some_and(|from| *from == source.path) {
+                    since = Some(Since::Answer);
+                }
+                let q = self.taken_name(source, old.clone(), verdict, since)?;
                 let Some(answer) = self.ask_unless(q, |r| r.exists[class] != Exists::Ask)? else { continue };
+                if matches!(answer, Answer::Exists(..) | Answer::Replace) {
+                    lock(&self.shared.answered).insert(target.clone(), source.path.clone());
+                }
                 match answer {
                     Answer::Exists(p, _) => policy = p,
                     // Only a thing of another kind; the user knows that it will go.
@@ -1019,7 +1050,7 @@ impl Ctx {
                     Answer::Rename(name) => {
                         // The new name may be taken too, so look again.
                         if is_name(&name) {
-                            target.set_file_name(name);
+                            target = named(&target, &name);
                             verdict = None;
                         }
                         continue;
@@ -1038,7 +1069,7 @@ impl Ctx {
                     _ => return Ok(ExistsChoice::Skip),
                 }
             }
-            let unasked = agreed || lock(&self.shared.rules).exists[class] != Exists::Ask;
+            let unasked = decided || lock(&self.shared.rules).exists[class] != Exists::Ask;
             let mut seen = Some(seen);
             let write = match policy {
                 Exists::Overwrite => true,
@@ -1063,12 +1094,18 @@ impl Ctx {
     }
 
     /// The question for two things that want one name.
-    fn taken_name(&mut self, source: &FileInfo, mut old: FileInfo, verdict: Option<Verdict>) -> Result<Question, Cancelled> {
+    fn taken_name(
+        &mut self,
+        source: &FileInfo,
+        mut old: FileInfo,
+        verdict: Option<Verdict>,
+        since: Option<Since>,
+    ) -> Result<Question, Cancelled> {
         let free = fs::show_name(free_name(&old.path).file_name().unwrap_or_default());
         let (source, many) = (source.clone().complete(), self.shared.many.load(Ordering::Relaxed));
         if source.thing == old.thing {
             let append = !self.renaming() && !self.whole;
-            return Ok(Question::FileExists { source, target: old.complete(), verdict, free, many, append });
+            return Ok(Question::FileExists { source, target: old.complete(), verdict, free, many, append, since });
         }
         if old.thing == Thing::Folder {
             // The user has to know what would be deleted.
@@ -1086,7 +1123,7 @@ impl Ctx {
         if !fsutil::still(old, Some(seen)) {
             return Ok(true);
         }
-        let new = fs::child(fs::parent(old).unwrap_or(Path::new("")), name);
+        let new = named(old, name);
         let done = self.attempt_io(old, || rename::rename_new(old, &new))?.is_some();
         if done {
             self.remember(Item::new(Did::Renamed, old, &new));
@@ -1104,7 +1141,7 @@ impl Ctx {
             match self.ask_unless(q, |r| r.skip_long)? {
                 Some(Answer::Rename(name)) => {
                     if is_name(&name) {
-                        path.set_file_name(name);
+                        path = named(&path, &name);
                     }
                 }
                 _ => {
@@ -1317,17 +1354,23 @@ fn split_all(name: &str) -> (&str, &str) {
     (stem, ext)
 }
 
+/// Another name in the same place.
+fn named(path: &Path, name: &str) -> PathBuf {
+    fs::renamed(path, fs::child(fs::parent(path).unwrap_or(Path::new("")), name))
+}
+
 /// "name.txt" -> "name (2).txt", the first one that is free.
 pub fn free_name(path: &Path) -> PathBuf {
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let (stem, ext) = split_all(&name);
     (2..)
         .map(|i| {
-            path.with_file_name(if ext.is_empty() {
+            let new = path.with_file_name(if ext.is_empty() {
                 format!("{stem} ({i})")
             } else {
                 format!("{stem} ({i}).{ext}")
-            })
+            });
+            fs::renamed(path, new)
         })
         .find(|p| fs::symlink_metadata(p).is_err())
         .expect("infinite range")
@@ -1732,7 +1775,7 @@ fn copy_all(
         let name = src.file_name().unwrap_or(&label);
         let to = match rename {
             Some(mask) => {
-                fs::child(dest, &crate::mask::apply_rename_mask(&fs::show_name(name), mask))
+                fs::renamed(&src, fs::child(dest, &crate::mask::apply_rename_mask(&fs::show_name(name), mask)))
             }
             None => dest.join(fs::fitting_name(name, dest)),
         };
@@ -2103,7 +2146,10 @@ fn first_files(path: &Path, count: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn rename_all(ctx: &mut Ctx, pairs: Vec<(PathBuf, PathBuf)>) -> Result<(), Cancelled> {
+fn rename_all(ctx: &mut Ctx, mut pairs: Vec<(PathBuf, PathBuf)>) -> Result<(), Cancelled> {
+    for (from, to) in &mut pairs {
+        *to = fs::renamed(from, std::mem::take(to));
+    }
     // A taken name is a question, as if the thing was moved there.
     if let [(from, to)] = &pairs[..] {
         if fsutil::too_long(to).is_some() || fs::symlink_metadata(to).is_ok() && !fsutil::same_file(from, to) {
@@ -2380,7 +2426,7 @@ pub fn enter(ctx: &mut Ctx, src: &FileInfo, to: &Path, top: bool, early: bool) -
             }
             Some(Answer::Rename(name)) => {
                 if is_name(&name) {
-                    to = fs::child(fs::parent(&to).unwrap_or(Path::new("")), &name);
+                    to = named(&to, &name);
                 }
             }
             _ => {
@@ -2407,12 +2453,12 @@ fn make_way(ctx: &mut Ctx, src: &FileInfo, old: FileInfo, seen: &Stamp) -> Resul
     let answer = match answer {
         Some(a) => a,
         None => {
-            let q = ctx.taken_name(src, old, None)?;
+            let q = ctx.taken_name(src, old, None, None)?;
             ctx.ask_unless(q, |r| r.exists[2] == Exists::Skip)?.unwrap_or(Answer::Skip)
         }
     };
     match answer {
-        Answer::Rename(name) if is_name(&name) => Ok(Some(to.with_file_name(name))),
+        Answer::Rename(name) if is_name(&name) => Ok(Some(named(&to, &name))),
         Answer::RenameOld(name) if is_name(&name) => Ok(ctx.rename_old(&to, &name, seen)?.then_some(to)),
         // It gets another name until the folder is complete.
         Answer::Replace => {
@@ -2466,27 +2512,76 @@ enum Linked {
     Contents,
 }
 
-fn copy_link(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool) -> Result<Linked, Cancelled> {
-    ctx.start_file(src, to, 0);
-    let time = fs::symlink_metadata(src).and_then(|m| m.modified()).ok();
-    let (to, folder, replaced, _taken) = loop {
-        match ctx.resolve_exists(&FileInfo::new(src, Thing::Link, 0, time), to.to_path_buf())? {
+/// The place for something without contents. `None` if the user has skipped it.
+struct Spot {
+    to: PathBuf,
+    /// A folder is there, and the user lets it go.
+    folder: bool,
+    replaced: bool,
+    _taken: busy::Taken,
+}
+
+fn find_spot(ctx: &mut Ctx, source: &FileInfo, to: &Path) -> Result<Option<Spot>, Cancelled> {
+    ctx.start_file(&source.path, to, 0);
+    loop {
+        match ctx.resolve_exists(source, to.to_path_buf())? {
             ExistsChoice::Write(p, seen) => {
                 let (taken, _) = busy::take(ctx, &p)?;
                 // If something else is there now, it is asked again.
                 if fsutil::still(&p, seen.as_ref()) {
                     let folder = seen.as_ref().is_some_and(|s| s.is_dir());
-                    break (p, folder, seen.is_some(), taken);
+                    return Ok(Some(Spot { to: p, folder, replaced: seen.is_some(), _taken: taken }));
                 }
             }
             _ => {
                 ctx.skip_file(0);
-                return Ok(Linked::Done(false));
+                return Ok(None);
             }
         }
-    };
+    }
+}
+
+/// It is there. After a move the original goes.
+fn leave_spot(ctx: &mut Ctx, src: &Path, spot: &Spot, moving: bool, stamp: (u64, u64)) -> Result<bool, Cancelled> {
+    ctx.finish_file();
+    ctx.placed(src, &spot.to);
+    let mut item = Item::new(if moving { ctx.moves() } else { Did::Copied }, src, &spot.to);
+    (item.replaced, item.stamp) = (spot.replaced, Some(stamp));
+    ctx.remember(item);
+    let gone = !moving || ctx.attempt_io(src, || match fs::symlink_metadata(src) {
+        Ok(_) => fsutil::remove_file(src),
+        Err(_) => Ok(()),
+    })?.is_some();
+    if moving && gone {
+        ctx.moved(&spot.to);
+    }
+    Ok(gone)
+}
+
+/// A pipe is made once more, for the rest there is only a message.
+fn copy_special(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool, meta: &fs::Metadata) -> Result<bool, Cancelled> {
+    let time = meta.modified().ok();
+    let Some(spot) = find_spot(ctx, &FileInfo::new(src, Thing::File, 0, time), to)? else { return Ok(false) };
+    let make = |to: &Path| fsutil::copy_special(src, to, meta);
+    match ctx.attempt_io(src, || put_new(src, &spot.to, moving, spot.folder, make))? {
+        Some(rest) => {
+            if let Some((rest, e)) = rest {
+                ctx.fail(&rest, &e);
+            }
+            leave_spot(ctx, src, &spot, moving, journal::stamp(0, time))
+        }
+        None => {
+            ctx.skip_file(0);
+            Ok(false)
+        }
+    }
+}
+
+fn copy_link(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool) -> Result<Linked, Cancelled> {
+    let time = fs::symlink_metadata(src).and_then(|m| m.modified()).ok();
+    let Some(spot) = find_spot(ctx, &FileInfo::new(src, Thing::Link, 0, time), to)? else { return Ok(Linked::Done(false)) };
     loop {
-        let e = match put_link(src, &to, moving, folder) {
+        let e = match put_link(src, &spot.to, moving, spot.folder) {
             Ok(None) => break,
             Ok(Some((rest, e))) => break ctx.fail(&rest, &e),
             Err(e) => e,
@@ -2505,34 +2600,32 @@ fn copy_link(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool) -> Result<Linke
         ctx.skip_file(0);
         return Ok(Linked::Done(false));
     }
-    ctx.finish_file();
-    ctx.placed(src, &to);
-    let mut item = Item::new(if moving { ctx.moves() } else { Did::Copied }, src, &to);
-    (item.replaced, item.stamp) = (replaced, Some((0, 0)));
-    ctx.remember(item);
-    let gone = !moving || ctx.attempt_io(src, || match fs::symlink_metadata(src) {
-        Ok(_) => fsutil::remove_file(src),
-        Err(_) => Ok(()),
-    })?.is_some();
-    if moving && gone {
-        ctx.moved(&to);
-    }
-    Ok(Linked::Done(gone))
+    leave_spot(ctx, src, &spot, moving, (0, 0)).map(Linked::Done)
 }
 
-/// What is at `to` goes only when the new link is ready.
-/// `folder`: a folder is there, and the user lets it go.
 fn put_link(src: &Path, to: &Path, moving: bool, folder: bool) -> io::Result<Option<(PathBuf, io::Error)>> {
     #[cfg(test)]
     fsutil::tests::may_link(to)?;
+    put_new(src, to, moving, folder, |to| fsutil::copy_link(src, to))
+}
+
+/// What is at `to` goes only when the new one is ready.
+/// `folder`: a folder is there, and the user lets it go.
+fn put_new(
+    src: &Path,
+    to: &Path,
+    moving: bool,
+    folder: bool,
+    make: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<Option<(PathBuf, io::Error)>> {
     if moving && !folder && fs::rename(src, to).is_ok() {
         return Ok(None);
     }
     if fs::symlink_metadata(to).is_err() {
-        return fsutil::copy_link(src, to).map(|()| None);
+        return make(to).map(|()| None);
     }
     let new = fsutil::aside(to);
-    fsutil::copy_link(src, &new)?;
+    make(&new)?;
     let put = if folder { fsutil::replace_folder(&new, to) } else { fsutil::replace(&new, to).map(|()| None) };
     put.inspect_err(|_| {
         let _ = fsutil::remove_file(&new);
@@ -2573,6 +2666,10 @@ fn give_file(
     meta: fs::Metadata,
     folder: Option<Arc<Folder>>,
 ) -> Result<(), Cancelled> {
+    if meta.file_type().is_other() {
+        let ok = copy_special(ctx, src, to, moving, &meta)?;
+        return Folder::done(ctx, folder, ok);
+    }
     let size = meta.len();
     let info = FileInfo::new(src, Thing::File, size, meta.modified().ok());
     let (to, seen, append, taken) = loop {
@@ -2807,8 +2904,8 @@ fn finish_copy(ctx: &mut Ctx, src: &Path, copy: &Path, name: &Path) -> Result<()
     #[cfg(test)]
     fsutil::tests::spoil(name, copy);
     let _ = name;
-    if let Some(algo) = options.verify {
-        checksum::check_copy(ctx, src, copy, algo).inspect_err(|_| {
+    if options.verify {
+        checksum::check_copy(ctx, src, copy).inspect_err(|_| {
             let _ = fsutil::remove_file(copy);
         })?;
     }
@@ -3274,6 +3371,7 @@ fn combine(ctx: &mut Ctx, first: &Path, target: &Path) -> Result<(), Cancelled> 
 }
 
 fn sync(ctx: &mut Ctx, steps: Vec<SyncStep>, trash: bool) -> Result<(), Cancelled> {
+    ctx.shared.compared.store(true, Ordering::Relaxed);
     let mut found = Found::default();
     // The compared folders, for links that lead from one place in them to another.
     let mut roots: Vec<links::Root> = Vec::new();
@@ -3284,7 +3382,7 @@ fn sync(ctx: &mut Ctx, steps: Vec<SyncStep>, trash: bool) -> Result<(), Cancelle
         };
         // The user has already confirmed each pair.
         if let Some(seen) = to_seen {
-            lock(&ctx.shared.agreed).insert(to.clone(), seen.clone());
+            lock(&ctx.shared.agreed).insert(to.clone(), Some(seen.clone()));
         }
         scan(ctx, from, &mut found)?;
         let depth = links::under(to, root).map(|rest| rest.components().count());
@@ -3332,7 +3430,7 @@ fn sync_steps(ctx: &mut Ctx, steps: &[SyncStep], trash: bool) -> Result<(), Canc
                 if leaves(ctx, root, to) {
                     continue;
                 }
-                if from_seen.is_some() && Stamp::of(from) != *from_seen {
+                if from_seen.is_some() && Stamp::exact(from) != *from_seen {
                     ctx.fail(from, &changed_since());
                     continue;
                 }
@@ -3394,11 +3492,11 @@ fn sync_delete(
             return Ok(());
         }
     }
-    let Some(now) = Stamp::of(path) else {
+    let Some(now) = Stamp::exact(path) else {
         ctx.finish_file();
         return Ok(());
     };
-    if seen.is_some_and(|s| *s != now) {
+    if seen.is_some_and(|s| !s.holds(&now)) {
         ctx.fail(path, &changed_since());
         return Ok(());
     }
@@ -3673,7 +3771,7 @@ mod tests {
             if old {
                 std::fs::write(p("t/spoil-me"), "old").unwrap();
             }
-            let options = CopyOptions { verify: Some(checksum::Algo::Sha256), ..Default::default() };
+            let options = CopyOptions { verify: true, ..Default::default() };
             let op = Op::spawn(Job::Copy { sources: vec![p("s/spoil-me")], dest: p("t"), rename: None, exists: Exists::Overwrite, moving: false, options });
             let mut asked = 0;
             while !op.is_finished() {

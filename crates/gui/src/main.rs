@@ -60,7 +60,8 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(feature = "script")]
     script::prepare()?;
     let win = commander_ui::MainWindow::new()?;
-    place::place(win.window(), None, cfg.gui.window.unwrap_or((1240, 780)));
+    let (width, height) = cfg.gui.window.unwrap_or((1240, 780));
+    place::place(win.window(), None, (width, height + title::height(cfg.settings.title_commands)));
     if let Some(split) = cfg.gui.split {
         win.set_split(split.clamp(0.1, 0.9));
     }

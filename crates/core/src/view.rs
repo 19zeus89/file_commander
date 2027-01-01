@@ -144,7 +144,7 @@ impl Drop for FileView {
 
 impl FileView {
     pub fn open(path: &Path) -> io::Result<FileView> {
-        let mut file = File::open(path)?;
+        let mut file = crate::fs::open_local(path)?;
         let size = file.metadata()?.len();
         let mut head = Vec::new();
         (&mut file).take(64 * 1024).read_to_end(&mut head)?;
@@ -176,7 +176,7 @@ impl FileView {
             binary: self.binary,
             memory: self.memory.clone(),
             encoding: self.encoding,
-            file: Mutex::new(File::open(&self.path)?),
+            file: Mutex::new(crate::fs::open_local(&self.path)?),
             index: self.index.clone(),
             blocks: Mutex::default(),
             cancel: Arc::default(),
@@ -214,7 +214,7 @@ impl FileView {
         self.index = Arc::default();
         self.blocks = Mutex::default();
         let (index, cancel) = (self.index.clone(), self.cancel.clone());
-        let Ok(file) = File::open(&self.path) else {
+        let Ok(file) = crate::fs::open_local(&self.path) else {
             index.lock().unwrap().done = true;
             return;
         };

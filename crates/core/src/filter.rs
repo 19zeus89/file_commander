@@ -1,9 +1,9 @@
 //! Which files of the chosen ones are copied: masks for names, and what is counted
 //! before anything starts.
 
-use crate::checksum::Algo;
 use crate::fs;
 use crate::mask::MaskList;
+use crate::tr;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -16,16 +16,47 @@ pub struct CopyOptions {
     pub only: String,
     /// Masks for files and folders that stay out.
     pub except: String,
-    /// Read the copy again and compare the checksums.
-    pub verify: Option<Algo>,
+    /// Read the copy again and compare it with the original.
+    #[serde(deserialize_with = "on_or_off")]
+    pub verify: bool,
     pub attributes: bool,
     pub folder_times: bool,
 }
 
+impl CopyOptions {
+    /// What is not as usual, for a dialog that does not show the options themselves.
+    pub fn told(&self) -> Vec<String> {
+        let named = |label: &str, text: &str| (!text.trim().is_empty()).then(|| format!("{}: {}", tr(label), text.trim()));
+        let on = |is: bool, text: &str| is.then(|| tr(text));
+        let all = [
+            named("Only these files", &self.only),
+            named("Except", &self.except),
+            on(self.verify, "The copy is read again and compared"),
+            on(!self.attributes, "Without the attributes"),
+            on(!self.folder_times, "Without the dates of folders"),
+        ];
+        all.into_iter().flatten().collect()
+    }
+}
+
 impl Default for CopyOptions {
     fn default() -> Self {
-        CopyOptions { only: String::new(), except: String::new(), verify: None, attributes: true, folder_times: true }
+        CopyOptions { only: String::new(), except: String::new(), verify: false, attributes: true, folder_times: true }
     }
+}
+
+/// Older versions have written the name of a checksum, or nothing.
+fn on_or_off<'a, D: serde::Deserializer<'a>>(d: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Any {
+        Switch(bool),
+        Name(Option<String>),
+    }
+    Ok(match Any::deserialize(d)? {
+        Any::Switch(on) => on,
+        Any::Name(name) => name.is_some(),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

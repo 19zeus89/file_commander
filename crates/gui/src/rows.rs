@@ -2,7 +2,7 @@
 
 use crate::app::App;
 use commander_core::config::ViewMode;
-use commander_core::entry::Kind;
+use commander_core::entry::{printable, Kind};
 use commander_core::panel::Panel;
 use commander_core::tree::Branch;
 use commander_core::{format, fs, tr, Entry};
@@ -24,9 +24,9 @@ fn make_row(app: &App, e: &Entry, panel: &Panel, row: usize) -> FileRow {
     };
     let place = if e.is_parent() { None } else { location.place(&e.path) };
     FileRow {
-        name: if node.is_some() { e.name.as_str().into() } else { e.stem().into() },
+        name: (&*printable(if node.is_some() { &e.name } else { e.stem() })).into(),
         place: place.unwrap_or_default().into(),
-        ext: e.ext().into(),
+        ext: (&*printable(e.ext())).into(),
         size: size.into(),
         date: if e.is_parent() { SharedString::new() } else { format::date(e.modified).into() },
         attr: if e.is_parent() { SharedString::new() } else { format::attrs(e.attrs).into() },

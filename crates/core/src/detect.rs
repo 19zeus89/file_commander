@@ -5,7 +5,6 @@
 
 use crate::view;
 use std::borrow::Cow;
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -260,7 +259,7 @@ pub struct Look {
 
 /// Reads the beginning of a file and tells its type.
 pub fn look(path: &Path) -> io::Result<Look> {
-    let mut file = File::open(path)?;
+    let mut file = crate::fs::open_local(path)?;
     let mut head = Vec::with_capacity(HEAD);
     (&mut file).take(HEAD as u64).read_to_end(&mut head)?;
     Ok(Look { found: of_file(path, &mut file, &head), is_text: !view::is_unreadable(&head) })

@@ -678,7 +678,7 @@ fn cabinets() {
     bytes[end] ^= 0xff;
     fs::write(d.p("bad.cab"), bytes).unwrap();
     let p = Op::spawn(Job::TestArchives(vec![d.p("bad.cab")])).wait();
-    assert!(p.errors.len() == 1 && p.errors[0].contains("CAB"), "{:?}", p.errors);
+    assert!(p.errors.len() == 1 && p.errors[0].contains("“in/one.txt”"), "{:?}", p.errors);
 }
 
 #[test]
@@ -932,6 +932,59 @@ fn broken_archives_are_told_in_our_words() {
                 assert!(lines[1].starts_with("Details: "), "{lines:?}");
             }
             assert_eq!(d.get("out/s/a"), "old", "{ext} {what}");
+        }
+    }
+}
+
+/// One wrong byte in a file of an archive: which one it is, and what about the rest.
+#[test]
+fn a_damaged_file_of_an_archive() {
+    for ext in ["zip", "7z"] {
+        let d = Dir::new();
+        // It cannot be compressed, so the byte is only noticed by the sum.
+        let noise = |mut n: u64| -> Vec<u8> {
+            let mut next = || {
+                n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (n >> 40) as u8
+            };
+            (0..5000).map(|_| next()).collect()
+        };
+        fs::create_dir(d.p("s")).unwrap();
+        for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
+            fs::write(d.p(&format!("s/{name}")), noise(i as u64)).unwrap();
+        }
+        let file = pack(&d, &[d.p("s")], &format!("x.{ext}"), PackOptions::default());
+        let mut data = fs::read(&file).unwrap();
+        let at = data.windows(100).position(|w| w == &noise(1)[..100]).unwrap();
+        data[at + 50] ^= 1;
+        fs::write(&file, data).unwrap();
+        d.put("out/s/b", "old");
+        let p = Op::spawn(Job::TestArchives(vec![file.clone()])).wait();
+        assert!(p.errors.len() == 1 && p.errors[0].contains("“s/b”"), "{p:?}");
+        let job = |dest: &str, moving| Job::Extract {
+            file: file.clone(),
+            base: String::new(),
+            picks: vec![],
+            dest: d.p(dest),
+            exists: Exists::Overwrite,
+            moving,
+        };
+        let p = Op::spawn(job("out", false)).wait();
+        assert_eq!(p.errors.len(), 1, "{ext} {p:?}");
+        let (text, details) = p.errors[0].split_once('\n').unwrap();
+        let told = "The data of “s/b” in the archive is damaged: the checksum does not match. The old file has not been changed";
+        assert_eq!(text, format!("{}: {told}", file.display()));
+        assert!(details.starts_with("Details: "), "{details}");
+        assert_eq!((fs::read(d.p("out/s/a")).unwrap(), d.get("out/s/b")), (noise(0), "old".into()));
+        assert_eq!(fs::read_dir(d.p("out/s")).unwrap().count(), if ext == "zip" { 3 } else { 2 });
+        let p = Op::spawn(job("new", false)).wait();
+        assert!(p.errors.len() == 1 && p.errors[0].contains("does not match\n"), "{ext} {p:?}");
+        assert!(d.has("new/s/a") && !d.has("new/s/b"));
+        // Nothing leaves the archive then.
+        if ext == "zip" {
+            let before = fs::read(&file).unwrap();
+            assert_eq!(Op::spawn(job("moved", true)).wait().errors.len(), 1);
+            assert!(d.has("moved/s/c") && fs::read(&file).unwrap() == before);
         }
     }
 }

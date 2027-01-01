@@ -4,6 +4,7 @@ use crate::app::App;
 use crate::dialog::wrap;
 use crate::theme::*;
 use commander_core::config::ViewMode;
+use commander_core::entry::printable;
 use commander_core::ops::Phase;
 use commander_core::sort::SortKey;
 use commander_core::{archive, format, fs, tr, Entry, Kind};
@@ -334,7 +335,7 @@ impl App {
                         Some(e) => file_style(e),
                         None => PANEL,
                     };
-                    let name = e.map_or(String::new(), |e| format!("{}{}", mark(e), e.name));
+                    let name = e.map_or(String::new(), |e| format!("{}{}", mark(e), printable(&e.name)));
                     c.fill(Rect { x, y, width: space as u16, height: 1 }, style);
                     c.text(x, y, &squeeze(&name, space), style);
                 }
@@ -374,7 +375,7 @@ impl App {
                     _ => file_style(e),
                 };
                 c.fill(Rect { x: list.x, y, width: list.width, height: 1 }, style);
-                let mut name = format!("{}{}", mark(e), e.name);
+                let mut name = format!("{}{}", mark(e), printable(&e.name));
                 if let Some(place) = tab.location.place(&e.path).filter(|_| !e.is_parent()) {
                     let space = nw.saturating_sub(width(&name) + 2);
                     if space > 4 {
@@ -441,8 +442,8 @@ impl App {
             let info = match (&self.search, tab.current()) {
                 (Some(text), _) if active => format!("{}: {text}", tr("Search")),
                 (_, Some(e)) if e.is_link() && !fs::is_remote(&e.path) => match std::fs::read_link(&e.path) {
-                    Ok(to) => format!("{} → {}", e.name, fs::show(&to)),
-                    Err(_) => e.name.clone(),
+                    Ok(to) => format!("{} → {}", printable(&e.name), printable(&fs::show(&to))),
+                    Err(_) => printable(&e.name).into(),
                 },
                 (_, Some(e)) if !e.is_parent() => {
                     let attrs = format::attrs(e.attrs);
@@ -451,7 +452,7 @@ impl App {
                     let pad = space - width(&name);
                     format!("{name}{} {attrs}", " ".repeat(pad))
                 }
-                (_, Some(e)) => e.name.clone(),
+                (_, Some(e)) => printable(&e.name).into(),
                 _ if tab.is_loading() => tr("Reading…"),
                 _ => String::new(),
             };
@@ -531,6 +532,7 @@ impl App {
                 Phase::Scanning => tr("Preparing…"),
                 Phase::Queued => tr("Waiting for the other operations"),
                 Phase::Paused => tr("Paused"),
+                _ if p.checking => format!("{}   {} / {}", tr("Comparing the copy"), p.files_done, p.files_total),
                 _ => format!("{} / {}", p.files_done, p.files_total),
             };
             if p.bytes_total > 0 {

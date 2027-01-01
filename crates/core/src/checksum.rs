@@ -2,8 +2,9 @@ use crate::ops::{describe, Cancelled, Ctx, PumpError};
 use crate::{fsutil, tr};
 use sha2::Digest;
 use crate::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Algo {
@@ -75,11 +76,51 @@ pub fn hash_file(ctx: &mut Ctx, path: &Path, algo: Algo) -> Result<String, PumpE
     hash(ctx, &mut File::open(path).map_err(PumpError::Io)?, algo)
 }
 
-/// The original and its copy, which is read from the disk and not from the memory.
-pub fn check_copy(ctx: &mut Ctx, src: &Path, copy: &Path, algo: Algo) -> Result<(), PumpError> {
-    let first = hash_file(ctx, src, algo)?;
-    let second = hash(ctx, &mut *fsutil::open_uncached(copy).map_err(PumpError::Io)?, algo)?;
-    if first == second {
+/// Compares a copy, which is read from the disk and not from the memory, with the original.
+/// This tells more than a checksum and needs less time.
+pub fn check_copy(ctx: &mut Ctx, src: &Path, copy: &Path) -> Result<(), PumpError> {
+    const PART: usize = 1 << 20;
+    let fill = |f: &mut dyn Read, buf: &mut Vec<u8>| {
+        buf.clear();
+        f.take(PART as u64).read_to_end(buf)
+    };
+    ctx.checks_copy();
+    let mut original = File::open(src).map_err(PumpError::Io)?;
+    let same = std::thread::scope(|s| {
+        // Both are read at the same time.
+        let (send, parts) = mpsc::sync_channel::<io::Result<Vec<u8>>>(2);
+        s.spawn(move || {
+            let mut f = match fsutil::open_uncached(copy) {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = send.send(Err(e));
+                    return;
+                }
+            };
+            loop {
+                let mut buf = Vec::with_capacity(PART);
+                let part = fill(&mut *f, &mut buf).map(|_| buf);
+                let last = !matches!(&part, Ok(p) if p.len() == PART);
+                if send.send(part).is_err() || last {
+                    return;
+                }
+            }
+        });
+        let mut buf = Vec::with_capacity(PART);
+        loop {
+            ctx.check().map_err(|_| PumpError::Cancelled)?;
+            fill(&mut original, &mut buf).map_err(PumpError::Io)?;
+            let part = parts.recv().map_err(|_| PumpError::Io(io::ErrorKind::UnexpectedEof.into()))?.map_err(PumpError::Io)?;
+            if part != buf {
+                return Ok(false);
+            }
+            ctx.add_bytes(2 * part.len() as u64);
+            if part.len() < PART {
+                return Ok(true);
+            }
+        }
+    })?;
+    if same {
         return Ok(());
     }
     let text = tr("The copy differs from the original, so it has been thrown away");

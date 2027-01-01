@@ -954,7 +954,6 @@
     "Names of the existing file (hard links)": "Імен у наявного файлу (жорсткі посилання)",
     "Names or numbers. Usually only the administrator may change the owner.": "Імена або числа. Зазвичай змінювати власника може лише адміністратор.",
     "Names, one in each line": "Імена, по одному в рядку",
-    "No": "Ні",
     "Not possible": "Неможливо",
     "Nothing has been changed": "Нічого не змінено",
     "Nothing has failed": "Невдалих файлів немає",
@@ -1349,6 +1348,19 @@
     "Pictures, documents, archives and so on": "Зображення, документи, архіви тощо",
     "Ends the filter by name, by type and by selection": "Знімає фільтр за іменем, за типом і за виділенням",
     "What is in pictures, documents and videos": "Показує вміст зображень, документів і відео",
-    "The tab shows the folders of the drive, Enter opens one in the other panel": "Вкладка показує папки диска, Enter відкриває папку в іншій панелі"
+    "The tab shows the folders of the drive, Enter opens one in the other panel": "Вкладка показує папки диска, Enter відкриває папку в іншій панелі",
+    "Comparing the copy": "Порівняння копії",
+    "The existing file has changed": "Наявний файл змінився",
+    "The old file has not been changed": "Попередній файл не змінено",
+    "This is a pipe, a socket or a device and not a file with contents": "Це канал, сокет або пристрій, а не файл із вмістом",
+    "Somebody has changed it after your last answer. It has not been replaced.": "Його змінили вже після вашої останньої відповіді. Його не замінено.",
+    "Somebody has changed it since the folders were compared. It has not been replaced.": "Його змінили після порівняння папок. Його не замінено.",
+    "It was not there when the folders were compared.": "Коли порівнювалися папки, цього файлу не було.",
+    "The data of “{}” in the archive is damaged: the checksum does not match": "Дані файлу «{}» в архіві пошкоджено: контрольна сума не збігається",
+    "The data of “{}” in the archive is damaged or not complete": "Дані файлу «{}» в архіві пошкоджені або неповні",
+    "Except": "Крім",
+    "The copy is read again and compared": "Копія читається знову й порівнюється",
+    "Without the attributes": "Без атрибутів",
+    "Without the dates of folders": "Без дат папок"
   }
 }

@@ -168,6 +168,17 @@ pub enum Verdict {
     Differ(u64),
 }
 
+/// Why the user is asked about a file that seemed to be decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Since {
+    /// It is not the one that the last answer was about.
+    Answer,
+    /// It is not the one that was there when two folders were compared.
+    Comparison,
+    /// There was none at that time.
+    Nothing,
+}
+
 /// One of the two things that want the same name, as it is shown.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Side {
@@ -179,8 +190,16 @@ pub struct Side {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Question {
     /// Two files, or two links. `free` is a name that nobody has. `many`: there may
-    /// be more questions like this.
-    FileExists { source: FileInfo, target: FileInfo, verdict: Option<Verdict>, free: String, many: bool, append: bool },
+    /// be more questions like this. `since`: somebody has changed the target.
+    FileExists {
+        source: FileInfo,
+        target: FileInfo,
+        verdict: Option<Verdict>,
+        free: String,
+        many: bool,
+        append: bool,
+        since: Option<Since>,
+    },
     /// Two folders.
     FolderExists { source: FileInfo, target: FileInfo, free: String, many: bool },
     /// A file, a folder and a link: two of them.
@@ -207,6 +226,7 @@ pub enum Question {
 impl Question {
     pub fn title(&self) -> String {
         match self {
+            Question::FileExists { since: Some(Since::Answer | Since::Comparison), .. } => tr("The existing file has changed"),
             Question::FileExists { source, .. } if source.thing == Thing::Link => tr("The link already exists"),
             Question::FileExists { .. } => tr("The file already exists"),
             Question::FolderExists { .. } => tr("The folder already exists"),
@@ -258,8 +278,15 @@ impl Question {
     /// The question without what [`Question::sides`] tell.
     pub fn comment(&self) -> String {
         match self {
-            Question::FileExists { source, target, verdict, .. } => {
+            Question::FileExists { source, target, verdict, since, .. } => {
                 let mut all = Vec::new();
+                all.extend(since.map(|s| {
+                    tr(match s {
+                        Since::Answer => "Somebody has changed it after your last answer. It has not been replaced.",
+                        Since::Comparison => "Somebody has changed it since the folders were compared. It has not been replaced.",
+                        Since::Nothing => "It was not there when the folders were compared.",
+                    })
+                }));
                 match verdict {
                     Some(Verdict::Same) => all.push(tr("Compared: the contents are the same.")),
                     Some(Verdict::Differ(at)) => {

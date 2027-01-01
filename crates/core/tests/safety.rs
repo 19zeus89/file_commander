@@ -202,7 +202,8 @@ fn other_contents_under_the_old_date_are_asked_about() {
         commander_core::fs::set_modified(&old, before).unwrap();
         let (mut asked, mut answers) = (0, [Exists::Overwrite, Exists::Skip].into_iter());
         let p = talk(copy(d.p("s/a"), d.p("t"), Exists::Ask, moving), |q| {
-            assert!(matches!(q, Question::FileExists { .. }), "{q:?}");
+            let told = (asked == 1).then_some(Since::Answer);
+            assert!(matches!(q, Question::FileExists { since, .. } if *since == told), "{q:?}");
             asked += 1;
             if asked == 1 {
                 let time = fs::metadata(&old).unwrap().modified().unwrap();

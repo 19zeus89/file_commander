@@ -161,6 +161,19 @@ pub fn copy_link(src: &Path, to: &Path) -> io::Result<()> {
     fs::symlink(&target, to, leads_to_dir(src))
 }
 
+/// The same pipe in another place. Sockets and devices belong to a program or to the
+/// system and cannot be made again. There must be nothing at `to`.
+pub fn copy_special(src: &Path, to: &Path, meta: &Metadata) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(m) = meta.local().filter(|m| !fs::is_remote(to) && std::os::unix::fs::FileTypeExt::is_fifo(&m.file_type())) {
+        sys::make_pipe(to)?;
+        let _ = sys::copy_attributes(src, to, m);
+        return Ok(());
+    }
+    let _ = (src, to, meta);
+    Err(fs::no_contents())
+}
+
 /// Gives a link another address. It stays the same kind of link, and after a failure
 /// it is as it was.
 pub fn point(link: &Path, to: &Path) -> io::Result<()> {
@@ -343,7 +356,16 @@ impl Stamp {
     /// For a file that is about to be replaced or deleted: it may have got new
     /// contents of the same size and with the same date.
     pub fn exact(path: &Path) -> Option<Stamp> {
-        fs::symlink_metadata(path).ok().map(|m| Stamp::new(&m).of_file(path))
+        let look = || fs::symlink_metadata(path).ok().map(|m| Stamp::new(&m).of_file(path));
+        let now = look()?;
+        // The clock for it goes in steps. Another change in this one would leave no trace.
+        match now.changed.is_some_and(|c| (sys::clock() - c).abs() < sys::STEP) {
+            true => {
+                std::thread::sleep(std::time::Duration::from_millis(17));
+                look()
+            }
+            false => Some(now),
+        }
     }
 
     /// The same if the rest is known.
@@ -360,6 +382,20 @@ impl Stamp {
             Some(w) => Stamp { witness: Some(Arc::new(w)), ..self },
             None => self,
         }
+    }
+
+    /// Two looks at one file: `now`, and what has been watched since this one.
+    pub fn join(self, now: Stamp) -> Stamp {
+        Stamp { witness: self.witness, ..now }
+    }
+
+    /// Whether another look at it can tell about every change.
+    pub fn is_exact(&self) -> bool {
+        self.dir || self.link || self.changed.is_some() || self.witness.is_some()
+    }
+
+    pub fn watched(self, by: Option<Witness>) -> Stamp {
+        Stamp { witness: by.map(Arc::new), ..self }
     }
 
     /// Whether `now` is the same file, for the last moment before something happens to
@@ -870,6 +906,14 @@ mod sys {
         }
     }
 
+    /// 16 ms in the units of [`change_time`].
+    pub const STEP: i64 = 160_000;
+
+    pub fn clock() -> i64 {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        (now.as_nanos() / 100) as i64 + 116_444_736_000_000_000
+    }
+
     /// Whether the file system writes down every change of a file. FAT does not.
     pub fn keeps_changes(f: &std::fs::File) -> bool {
         use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
@@ -1039,6 +1083,20 @@ mod sys {
         (m.nlink(), (m.dev(), m.ino()))
     }
 
+    pub fn make_pipe(to: &Path) -> io::Result<()> {
+        let c = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+        // SAFETY: the string ends with a zero and is valid during the call.
+        if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    /// 16 ms in the units of [`change_time`].
+    pub const STEP: i64 = 16_000_000;
+
+    pub fn clock() -> i64 {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        now.as_nanos() as i64
+    }
+
     pub fn times(m: &Metadata) -> (i64, i64) {
         use std::os::unix::fs::MetadataExt;
         let whole = |s: i64, n: i64| s.saturating_mul(1_000_000_000).saturating_add(n);
@@ -1082,6 +1140,10 @@ mod sys {
 
 /// Opens a file with the associated program.
 pub fn open_default(path: &Path) -> io::Result<()> {
+    // The program would wait for it.
+    if !fs::is_remote(path) && fs::metadata(path).is_ok_and(|m| m.file_type().is_other()) {
+        return Err(fs::no_contents());
+    }
     open::that_detached(path)
 }
 

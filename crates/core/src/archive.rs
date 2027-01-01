@@ -672,6 +672,13 @@ fn open_7z(file: &Path) -> io::Result<sevenz_rust2::ArchiveReader<BufReader<File
     sevenz_rust2::ArchiveReader::new(BufReader::new(File::open(file)?), pass).map_err(sz_err)
 }
 
+/// Says that the upper half of the attributes of a 7z archive is the mode of Unix.
+const UNIX_MODE: u32 = 0x8000;
+
+fn mode_in(e: &sevenz_rust2::ArchiveEntry) -> Option<u32> {
+    (e.has_windows_attributes && e.windows_attributes & UNIX_MODE != 0).then_some(e.windows_attributes >> 16)
+}
+
 /// Gives all that is wanted in a 7z archive, until the function says `false`. The files
 /// of a block can only be unpacked one after another, but the other blocks are left out.
 fn each_7z(
@@ -810,10 +817,61 @@ impl std::fmt::Display for Unreadable {
 }
 impl std::error::Error for Unreadable {}
 
+/// The archive can be read, but not one of its files.
+#[derive(Debug)]
+struct Damaged {
+    name: String,
+    details: String,
+    /// It would have replaced a file, which is still there.
+    kept: bool,
+}
+
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let text = match is_sum(&self.details) {
+            true => "The data of “{}” in the archive is damaged: the checksum does not match",
+            false => "The data of “{}” in the archive is damaged or not complete",
+        };
+        f.write_str(&tr(text).replace("{}", &self.name))?;
+        if self.kept {
+            write!(f, ". {}", tr("The old file has not been changed"))?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for Damaged {}
+
 /// What the library has said about a broken archive.
 pub fn details(e: &io::Error) -> Option<&str> {
     let e = e.get_ref()?;
-    e.downcast_ref::<Unreadable>().map(|u| &*u.details).or_else(|| crate::ops::not_in_trash(e))
+    let broken = e.downcast_ref::<Unreadable>().map(|u| &*u.details).or_else(|| Some(&*e.downcast_ref::<Damaged>()?.details));
+    broken.or_else(|| crate::ops::not_in_trash(e))
+}
+
+/// [`in_archive`] for the data of one file.
+fn in_file(format: &'static str, name: &str, e: io::Error) -> io::Error {
+    // An archive without its end. Only the list of a ZIP comes last.
+    let cut = e.kind() == io::ErrorKind::UnexpectedEof && format != "ZIP";
+    // There is nothing but this file.
+    let single = matches!(format, "GZ" | "BZ2" | "XZ" | "ZST") && !is_sum(&e.to_string());
+    let e = in_archive(format, e);
+    if cut || single {
+        return e;
+    }
+    match e.get_ref().and_then(|r| r.downcast_ref::<Unreadable>()) {
+        Some(u) => io::Error::new(io::ErrorKind::InvalidData, Damaged { name: name.into(), details: u.details.clone(), kept: false }),
+        None => e,
+    }
+}
+
+/// Whether a library has found a wrong checksum.
+fn is_sum(said: &str) -> bool {
+    let said = said.to_lowercase();
+    said.contains("checksum") || said.contains("crc")
+}
+
+fn is_damaged(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<Damaged>())
 }
 
 pub(crate) fn unreadable(format: &'static str, details: impl ToString) -> io::Error {
@@ -824,7 +882,7 @@ pub(crate) fn unreadable(format: &'static str, details: impl ToString) -> io::Er
 /// code, and what the libraries do not like has none.
 fn in_archive(format: &'static str, e: io::Error) -> io::Error {
     use io::ErrorKind as K;
-    let own = e.get_ref().is_some_and(|r| r.is::<NeedPassword>() || r.is::<Unreadable>() || r.is::<Cancelled>());
+    let own = e.get_ref().is_some_and(|r| r.is::<NeedPassword>() || r.is::<Unreadable>() || r.is::<Damaged>() || r.is::<Cancelled>());
     let theirs = matches!(e.kind(), K::InvalidData | K::InvalidInput | K::UnexpectedEof | K::Other);
     if own || !theirs || e.raw_os_error().is_some() || crate::ssh::problem(&e).is_some() {
         return e;
@@ -847,12 +905,12 @@ fn name_of(file: &Path) -> &'static str {
     }
 }
 
-/// A file inside of an archive.
-struct Packed<R>(R, &'static str);
+/// A file inside of an archive, with the format and its name.
+struct Packed<'a, R>(R, &'static str, &'a str);
 
-impl<R: Read> Read for Packed<R> {
+impl<R: Read> Read for Packed<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf).map_err(|e| in_archive(self.1, e))
+        self.0.read(buf).map_err(|e| in_file(self.1, self.2, e))
     }
 }
 
@@ -1168,7 +1226,15 @@ fn extract_once(
                 let size = f.size();
                 let time = f.last_modified().and_then(zip_time);
                 let mode = f.unix_mode();
-                write(ctx, &path, &target, size, time, mode, &mut Packed(f, "ZIP"))?;
+                match write(ctx, &path, &target, size, time, mode, &mut Packed(f, "ZIP", &path)) {
+                    // The others are on their own.
+                    Err(Fail::Io(e)) if is_damaged(&e) => {
+                        ctx.fail_either(file, &e);
+                        ctx.restart_file();
+                        ctx.skip_file(size);
+                    }
+                    r => r?,
+                }
             }
         }
         Format::SevenZ => {
@@ -1184,7 +1250,7 @@ fn extract_once(
                         return Ok(());
                     }
                     let time = e.has_last_modified_date.then(|| e.last_modified_date().into());
-                    write(ctx, &path, &target, e.size(), time, None, &mut Packed(data, "7z"))
+                    write(ctx, &path, &target, e.size(), time, mode_in(e), &mut Packed(data, "7z", &path))
                 })();
                 stop = step.err();
                 stop.is_none()
@@ -1211,7 +1277,7 @@ fn extract_once(
                     make_folder(ctx, &target)?;
                 } else if ty.is_file() {
                     let time = h.mtime().ok().map(unix_time);
-                    write(ctx, &path, &target, h.size().map_err(broken)?, time, h.mode().ok(), &mut Packed(e, "TAR"))?;
+                    write(ctx, &path, &target, h.size().map_err(broken)?, time, h.mode().ok(), &mut Packed(e, "TAR", &path))?;
                 } else if ty.is_symlink() {
                     if let Some(to) = e.link_name().map_err(broken)? {
                         links.push((target, to.into_owned()));
@@ -1230,7 +1296,7 @@ fn extract_once(
                 let time = fs::metadata(file)?.modified().ok();
                 let kind = name_of(file);
                 let r = decoder(codec, File::open(file)?).map_err(|e| in_archive(kind, e))?;
-                write(ctx, &name, &target, 0, time, None, &mut Packed(r, kind))?;
+                write(ctx, &name, &target, 0, time, None, &mut Packed(r, kind, &name))?;
             }
         }
         format @ (Format::Rar | Format::Cab | Format::Iso) => {
@@ -1248,7 +1314,7 @@ fn extract_once(
                     } else if let Some(to) = &p.link {
                         links.push((target, PathBuf::from(to)));
                     } else {
-                        write(ctx, &item.path, &target, item.size, item.modified, p.mode, &mut Packed(data, kind))?;
+                        write(ctx, &item.path, &target, item.size, item.modified, p.mode, &mut Packed(data, kind, &item.path))?;
                     }
                     Ok(())
                 };
@@ -1409,7 +1475,15 @@ fn write_item(
         Err(e) => {
             // Half of a file is worse than none.
             ctx.discard(&new);
-            return Err(e);
+            return Err(match e {
+                Fail::Io(mut e) => {
+                    if let Some(d) = e.get_mut().and_then(|r| r.downcast_mut::<Damaged>()) {
+                        d.kept = seen.is_some();
+                    }
+                    Fail::Io(e)
+                }
+                e => e,
+            });
         }
     };
     if mode.is_none() && seen.is_some() {
@@ -2219,6 +2293,11 @@ fn write_7z(ctx: &mut Ctx, out: &Path, items: &[Source], opt: &PackOptions) -> i
         let dir = item.meta.is_dir();
         let new = if dir { ArchiveEntry::new_directory } else { ArchiveEntry::new_file };
         let mut e = new(&item.name);
+        if let Some(mode) = item.meta.mode() {
+            let (kind, attrs) = if dir { (0o040000, 0x10) } else { (0o100000, 0x20) };
+            e.windows_attributes = attrs | UNIX_MODE | (kind | mode) << 16;
+            e.has_windows_attributes = true;
+        }
         if let Some(t) = item.meta.modified().ok().and_then(|t| t.try_into().ok()) {
             e.last_modified_date = t;
             e.has_last_modified_date = true;
@@ -2450,14 +2529,17 @@ pub fn test(ctx: &mut Ctx, file: &Path) -> Result<(), Cancelled> {
                         if enc && pass.is_empty() {
                             return Err(io::Error::other(NeedPassword(None)).into());
                         }
-                        let mut f = if enc {
+                        let f = if enc {
                             zip.by_index_decrypt(i, pass.as_bytes()).map_err(zip_err)?
                         } else {
                             zip.by_index(i).map_err(zip_err)?
                         };
                         let name = norm(&name_in(&f, names));
                         ctx.start_file(Path::new(&name), Path::new(""), f.size());
-                        ctx.pump(&mut f, &mut sink)?;
+                        match ctx.pump(&mut Packed(f, "ZIP", &name), &mut sink) {
+                            Err(ops::PumpError::Io(e)) if is_damaged(&e) => ctx.fail(file, &e),
+                            r => _ = r?,
+                        }
                         ctx.finish_file();
                     }
                 }
@@ -2465,7 +2547,7 @@ pub fn test(ctx: &mut Ctx, file: &Path) -> Result<(), Cancelled> {
                     let mut stop = None;
                     let res = open_7z(file)?.for_each_entries(|e, data| {
                         ctx.start_file(Path::new(e.name()), Path::new(""), e.size());
-                        match ctx.pump(data, &mut sink) {
+                        match ctx.pump(&mut Packed(data, "7z", e.name()), &mut sink) {
                             Ok(_) => {
                                 if !e.is_directory() {
                                     ctx.finish_file();
@@ -2486,10 +2568,10 @@ pub fn test(ctx: &mut Ctx, file: &Path) -> Result<(), Cancelled> {
                 Format::Tar(codec) => {
                     let mut tar = tar::Archive::new(decoder(codec, File::open(file)?)?);
                     for e in tar.entries()? {
-                        let mut e = e?;
+                        let e = e?;
                         let name = norm(&e.path()?.to_string_lossy());
                         ctx.start_file(Path::new(&name), Path::new(""), e.size());
-                        ctx.pump(&mut e, &mut sink)?;
+                        ctx.pump(&mut Packed(e, "TAR", &name), &mut sink)?;
                         ctx.finish_file();
                     }
                     io::copy(&mut tar.into_inner(), &mut sink)?;
@@ -2503,7 +2585,7 @@ pub fn test(ctx: &mut Ctx, file: &Path) -> Result<(), Cancelled> {
                     let mut stop = None;
                     let res = each_part(file, format, &|p| !p.item.is_dir && p.link.is_none(), &mut |p, data| {
                         ctx.start_file(Path::new(&p.item.path), Path::new(""), p.item.size);
-                        match ctx.pump(data, &mut sink) {
+                        match ctx.pump(&mut Packed(data, name_of(file), &p.item.path), &mut sink) {
                             Ok(_) => {
                                 ctx.finish_file();
                                 Ok(true)

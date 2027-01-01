@@ -389,7 +389,7 @@ impl App {
         if !cfg.gui.maximized && !window.is_minimized() && !window.is_fullscreen() {
             // The height without a title bar, whoever draws it.
             let mut size = window.size();
-            size.height = size.height.saturating_sub(crate::title::extra());
+            size.height = size.height.saturating_sub(crate::title::extra(self));
             let size = size.to_logical(window.scale_factor());
             if size.width > 100.0 {
                 cfg.gui.window = Some((size.width as u32, size.height as u32));
@@ -1629,6 +1629,7 @@ fn card(op: &Op, p: &Progress) -> OpInfo {
         Phase::Queued => detail.push(tr("Waiting for the other operations")),
         Phase::Scanning => detail.push(tr("Preparing…")),
         Phase::Paused => detail.push(tr("Paused")),
+        _ if p.checking => detail.push(tr("Comparing the copy")),
         _ => {}
     }
     if p.files_total > 0 {

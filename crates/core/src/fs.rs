@@ -291,6 +291,56 @@ pub fn child(dir: &Path, name: &str) -> PathBuf {
     }
 }
 
+/// A new name for `from` was typed as people see the old one, where `\u{fffd}` stands for
+/// what is no UTF-8. These bytes come back.
+pub fn renamed(from: &Path, to: PathBuf) -> PathBuf {
+    let Some(new) = to.file_name().map(show_name).filter(|n| n.contains('\u{fffd}')) else { return to };
+    let Some(name) = name_bytes(from).filter(|n| std::str::from_utf8(n).is_err()) else { return to };
+    let name = bring_back(&name, &new);
+    let dir = parent(&to).map(Path::to_path_buf).unwrap_or_default();
+    match split(&dir) {
+        Some((host, inner)) => join(&host, &[&inner[..], b"/", &name].concat()),
+        #[cfg(unix)]
+        None => dir.join(<OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&name)),
+        #[cfg(not(unix))]
+        None => to,
+    }
+}
+
+/// The last part of a path as its file system has it.
+fn name_bytes(path: &Path) -> Option<Vec<u8>> {
+    match split(path) {
+        Some((_, inner)) => inner.rsplit(|b| *b == b'/').next().map(<[u8]>::to_vec),
+        #[cfg(unix)]
+        None => path.file_name().map(|n| std::os::unix::ffi::OsStrExt::as_bytes(n).to_vec()),
+        #[cfg(not(unix))]
+        None => None,
+    }
+}
+
+fn bring_back(old: &[u8], new: &str) -> Vec<u8> {
+    // Each letter as it is seen, and as it is.
+    let mut letters: Vec<(char, Vec<u8>)> = Vec::new();
+    for part in old.utf8_chunks() {
+        letters.extend(part.valid().chars().map(|c| (c, c.to_string().into_bytes())));
+        if !part.invalid().is_empty() {
+            letters.push(('\u{fffd}', part.invalid().to_vec()));
+        }
+    }
+    let new: Vec<char> = new.chars().collect();
+    let same = |a: &(&(char, Vec<u8>), &char)| a.0 .0 == *a.1;
+    let start = letters.iter().zip(&new).take_while(same).count();
+    let end = letters[start..].iter().rev().zip(new[start..].iter().rev()).take_while(same).count();
+    let mut lost = letters[start..letters.len() - end].iter().filter(|l| l.0 == '\u{fffd}').map(|l| l.1.clone());
+    let mut out: Vec<u8> = letters[..start].iter().flat_map(|l| l.1.clone()).collect();
+    for c in &new[start..new.len() - end] {
+        let known = (*c == '\u{fffd}').then(|| lost.next()).flatten();
+        out.extend(known.unwrap_or_else(|| c.to_string().into_bytes()));
+    }
+    out.extend(letters[letters.len() - end..].iter().flat_map(|l| l.1.clone()));
+    out
+}
+
 /// How a file of another computer can be called in this directory.
 pub fn fitting_name(name: &OsStr, dir: &Path) -> OsString {
     if is_remote(dir) {
@@ -372,6 +422,11 @@ impl FileType {
 
     pub fn is_symlink(&self) -> bool {
         self.0 == ssh::FileKind::Link
+    }
+
+    /// A pipe, a socket or a device.
+    pub fn is_other(&self) -> bool {
+        self.0 == ssh::FileKind::Other
     }
 }
 
@@ -781,6 +836,32 @@ pub fn remote_space(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
+/// For pipes and the like: whoever reads one waits until somebody writes, maybe for ever.
+pub fn no_contents() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, tr("This is a pipe, a socket or a device and not a file with contents"))
+}
+
+/// Opens a file of this computer without waiting for anybody.
+fn open_here(how: &mut std::fs::OpenOptions, path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        // Disks can be read. Only looking does not wake up who waits at the other end.
+        let waits = |m: std::fs::Metadata| !(m.is_file() || m.is_dir() || m.file_type().is_block_device());
+        if std::fs::metadata(path).is_ok_and(waits) {
+            return Err(no_contents());
+        }
+        // One that has come a moment ago.
+        how.custom_flags(libc::O_NONBLOCK);
+    }
+    how.open(path)
+}
+
+/// For those who read only the files of this computer.
+pub fn open_local(path: &Path) -> io::Result<std::fs::File> {
+    open_here(std::fs::OpenOptions::new().read(true), path)
+}
+
 // ---------------------------------------------------------------- Files
 
 #[derive(Clone, Default)]
@@ -830,7 +911,7 @@ impl OpenOptions {
         }
         let mut o = std::fs::OpenOptions::new();
         o.read(m.read).write(m.write).append(m.append).truncate(m.truncate);
-        o.create(m.create).create_new(m.create_new).open(path).map(File::Local)
+        open_here(o.create(m.create).create_new(m.create_new), path.as_ref()).map(File::Local)
     }
 }
 
@@ -975,6 +1056,29 @@ mod tests {
 
     fn nas(path: &[u8]) -> PathBuf {
         join(&Host::Computer("nas".into()), path)
+    }
+
+    /// Only what has been typed is new.
+    #[test]
+    fn bytes_that_are_no_text_stay() {
+        let back = |new: &str| bring_back(b"a\xe9b \xf0\x9f.txt", new);
+        let seen = String::from_utf8_lossy(b"a\xe9b \xf0\x9f.txt").into_owned();
+        assert_eq!(seen, "a\u{fffd}b \u{fffd}.txt");
+        assert_eq!(back(&seen), b"a\xe9b \xf0\x9f.txt");
+        assert_eq!(back("new a\u{fffd}b \u{fffd}.txt"), b"new a\xe9b \xf0\x9f.txt");
+        assert_eq!(back("1a\u{fffd}bb \u{fffd}.doc"), b"1a\xe9bb \xf0\x9f.doc");
+        assert_eq!(back("b \u{fffd}.txt"), b"b \xf0\x9f.txt");
+        assert_eq!(back("plain"), b"plain");
+        let there = |name: &[u8]| join(&Host::Computer("x".into()), &[b"/dir/", name].concat());
+        assert_eq!(renamed(&there(b"\xe9"), child(&there(b""), "a\u{fffd}")), there(b"a\xe9"));
+        // It may be a letter like all others.
+        assert_eq!(renamed(&there(b"a"), child(&there(b""), "\u{fffd}")), there("\u{fffd}".as_bytes()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let at = |name: &[u8]| Path::new("/dir").join(OsStr::from_bytes(name));
+            assert_eq!(renamed(&at(b"\xe9.txt"), at("new \u{fffd}.txt".as_bytes())), at(b"new \xe9.txt"));
+        }
     }
 
     #[test]
