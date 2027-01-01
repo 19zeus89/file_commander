@@ -25,6 +25,11 @@ pub struct Look {
     pub raise: f32,
     /// Added after every letter.
     pub spread: f32,
+    /// Pairs as "AV" stand nearer to each other in letters of this size and
+    /// larger ones; not at all if it is 0.
+    pub kern: f32,
+    /// Where the shadow of the letters is and its colour.
+    pub shadow: Option<(f32, f32, Color)>,
     /// What is different for Arabic, Hebrew and the like.
     pub other: Other,
     /// Odd if the letters are written from right to left.
@@ -72,6 +77,8 @@ impl Default for Look {
             script: 0,
             raise: 0.0,
             spread: 0.0,
+            kern: 0.0,
+            shadow: None,
             other: Other::default(),
             level: 0,
         }
@@ -147,8 +154,8 @@ pub struct Rule {
     pub tabs: Vec<Stop>,
     /// The distance between the tab stops that are not in the list.
     pub every: f32,
-    /// Whether larger spacing moves the text down, as on slides.
-    pub above: bool,
+    /// The heights of lines are counted as on slides.
+    pub slide: bool,
     /// Spaces may become narrower in lines that fill the whole width.
     pub tight: bool,
     /// The text begins at the right; left and right change their places.
@@ -165,7 +172,7 @@ impl Default for Rule {
             spacing: Spacing::Times(1.0),
             tabs: Vec::new(),
             every: 36.0,
-            above: false,
+            slide: false,
             tight: false,
             backwards: false,
         }
@@ -216,6 +223,8 @@ pub struct Line {
     /// From the upper left corner of the line.
     pub ops: Vec<Op>,
     pub height: f32,
+    /// What the last line of a text on a slide does not take at its bottom.
+    pub spare: f32,
     pub end: End,
     pub next: At,
     pub marks: Vec<usize>,
@@ -419,6 +428,9 @@ fn shape(fonts: &Fonts, pieces: &[Piece], look: &Rc<Look>, out: &mut Vec<Atom>) 
                             let mut atom = Atom { face, letters, kind: first.kind.clone(), look: look.clone(), ..first };
                             atom.width = atom.letters.iter().map(|l| atom.letter(l)).sum();
                             atom.end = end && i + 1 == count;
+                            if look.kern > 0.0 && look.size >= look.kern && look.level % 2 == 0 {
+                                kern(out.last_mut(), &mut atom);
+                            }
                             out.push(atom);
                         }
                     }
@@ -435,6 +447,24 @@ fn shape(fonts: &Fonts, pieces: &[Piece], look: &Rc<Look>, out: &mut Vec<Atom>) 
                 out.extend(atom.map(|a| Atom { width: o.width, ..a }));
             }
             Piece::Mark(m) => out.extend(Atom::new(fonts, Kind::Mark(*m), look)),
+        }
+    }
+}
+
+/// Moves the letters of a word nearer to each other, and to the one before it.
+fn kern(before: Option<&mut Atom>, atom: &mut Atom) {
+    let face = atom.face.clone();
+    for i in 1..atom.letters.len() {
+        let change = face.kern(atom.letters[i - 1].c, atom.letters[i].c);
+        atom.letters[i - 1].width += change;
+        atom.width += change * atom.size;
+    }
+    let before = before.filter(|b| matches!(b.kind, Kind::Word | Kind::Space) && b.face.number == face.number && b.size == atom.size);
+    if let Some((b, first)) = before.zip(atom.letters.first()) {
+        if let Some(last) = b.letters.last_mut() {
+            let change = face.kern(last.c, first.c);
+            last.width += change;
+            b.width += change * b.size;
         }
     }
 }
@@ -471,12 +501,19 @@ impl Shaped {
         &self.rule
     }
 
+    /// Where the first line begins, counted from the left edge. On slides the
+    /// sign of a list stands at the left even if the text goes to the right.
+    fn first(&self) -> f32 {
+        if self.rule.slide && self.label.0 > 0 { self.rule.first.min(0.0) } else { self.rule.first }
+    }
+
     /// The width without any line breaks and the width of the longest word.
     pub fn widths(&self) -> (f32, f32) {
-        let (mut line, mut widest, mut word, mut longest) = (self.rule.first, 0f32, 0f32, 0f32);
-        for atom in &self.atoms {
+        let (mut line, mut widest, mut word, mut longest) = (self.first(), 0f32, 0f32, 0f32);
+        for (i, atom) in self.atoms.iter().enumerate() {
             match &atom.kind {
                 Kind::Break(_) => (line, word) = (0.0, 0.0),
+                Kind::Tab if self.rule.slide && i < self.label.0 => (line, word) = (line.max(self.rule.first), 0.0),
                 Kind::Tab => {
                     line = self.stop(line + self.rule.left, false).at - self.rule.left;
                     word = 0.0;
@@ -539,7 +576,7 @@ impl Shaped {
             true => (if to < width { width - to } else { 0.0 }, if from > 0.0 { width - from } else { f32::MAX }),
             false => (from, to),
         };
-        let start = rule.left + if first { rule.first } else { 0.0 };
+        let start = rule.left + if first { self.first() } else { 0.0 };
         let left = if from > 0.0 { from + start } else { start };
         let right = (width - rule.right).min(to).max(left + 1.0);
 
@@ -588,6 +625,13 @@ impl Shaped {
                     parts.push(Part { atom: n, from: 0, to: 0, x, width: 0.0 });
                     (n, end) = (n + 1, *e);
                     break;
+                }
+                Kind::Tab if rule.slide && n < self.label.0 => {
+                    // The text begins at its place or, if the sign before it is
+                    // too wide, right after it.
+                    let place = (left - start + rule.left + rule.first.max(0.0)).max(x);
+                    parts.push(Part { atom: n, from: 0, to: 0, x, width: place - x });
+                    (x, tabbed) = (place, parts.len());
                 }
                 Kind::Tab => {
                     settle(&mut open, &mut parts, &mut x);
@@ -782,14 +826,20 @@ impl Shaped {
             descent = self.last.below().max(0.0);
         }
         let natural = ascent + descent;
+        let mut spare = 0.0;
         let objects = parts.iter().any(|p| matches!(kind(p), Kind::Object(_)));
         let (height, base) = match rule.spacing {
+            _ if rule.slide => {
+                let (height, base, left) = self.slide_line(&parts);
+                spare = left;
+                (height, base)
+            }
             // Pictures do not become larger with the spacing.
             Spacing::Times(t) if objects => {
                 let text = self.last.face.height * self.last.size;
                 (natural + text * (t - 1.0).max(0.0), ascent)
             }
-            Spacing::Times(t) if t < 1.0 || rule.above => (natural * t, ascent - natural * (1.0 - t)),
+            Spacing::Times(t) if t < 1.0 => (natural * t, ascent - natural * (1.0 - t)),
             Spacing::Times(t) => (natural * t, ascent),
             Spacing::Exact(h) => (h, h - (h * 0.2).max(0.0)),
             Spacing::AtLeast(h) => (natural.max(h), ascent + (h - natural).max(0.0)),
@@ -799,7 +849,45 @@ impl Shaped {
             self.turn(&mut parts[..seen], whole);
         }
         let ops = self.ops(&parts, &parts[..seen], stretch, base, height);
-        Line { ops, height, end, next, marks }
+        Line { ops, height, spare, end, next, marks }
+    }
+
+    /// The height of a line on a slide, the place the letters stand at and what
+    /// is free below them. All fonts are treated alike there: a line takes 1.2 of
+    /// the size of its letters, and the font only tells how this is divided.
+    /// Signs of lists and the ends of lines do not matter. These are the measures
+    /// of PowerPoint.
+    fn slide_line(&self, parts: &[Part]) -> (f32, f32, f32) {
+        let atoms = || parts.iter().filter(|p| p.atom >= self.label.0).filter_map(|p| self.atoms.get(p.atom));
+        let letters = |a: &&Atom| matches!(a.kind, Kind::Word | Kind::Space | Kind::Tab);
+        let ends = |a: &&Atom| matches!(a.kind, Kind::Break(_));
+        let mut above = 0f32;
+        let mut below = 0f32;
+        for atom in atoms() {
+            if let Kind::Object(o) = &atom.kind {
+                (above, below) = (above.max(o.height), below.max(o.depth));
+            }
+        }
+        let empty = above == 0.0 && !atoms().any(|a| letters(&a));
+        let size = match atoms().find(ends) {
+            Some(end) if empty => end.look.size,
+            _ if empty => self.last.look.size,
+            _ => atoms().filter(letters).map(|a| a.look.size).fold(0.0, f32::max),
+        };
+        let share = |a: &Atom| a.face.ascent / (a.face.ascent + a.face.descent).max(0.01);
+        let share = atoms().filter(|a| letters(a) || ends(a)).map(share).fold(1.0, f32::min);
+        let share = if share < 1.0 { share } else { share.min(self.last.face.ascent / (self.last.face.ascent + self.last.face.descent).max(0.01)) };
+        let text = size * 1.2;
+        let base = above.max(text * share);
+        let under = below.max(text * (1.0 - share));
+        let natural = base + under;
+        let height = match self.rule.spacing {
+            Spacing::Times(t) => natural + text * (t - 1.0),
+            Spacing::Exact(h) => h,
+            Spacing::AtLeast(h) => natural.max(h),
+        };
+        let base = (base - (natural - height).max(0.0)).max(height * 0.75);
+        (height, base, (height - base - under).max(0.0))
     }
 
     /// Moves the parts of a line to the places where they are seen.
@@ -829,6 +917,7 @@ impl Shaped {
 
     fn ops(&self, parts: &[Part], seen: &[Part], stretch: f32, base: f32, height: f32) -> Vec<Op> {
         let mut behind = Vec::new();
+        let mut shadows = Vec::new();
         let mut ops: Vec<Op> = Vec::new();
         // Parts with the same looks are drawn together.
         let mut from = 0;
@@ -859,6 +948,9 @@ impl Shaped {
                     // Spaces before a tab are not stretched.
                     let own = if group.iter().any(|p| matches!(self.atoms[p.atom].kind, Kind::Space) && (p.width - self.atoms[p.atom].width).abs() > 0.001) { stretch } else { 0.0 };
                     let run = Run { face: atom.face.clone(), size: atom.size, color: atom.look.color, letters, spread: atom.look.spread, stretch: own };
+                    if let Some((right, down, color)) = atom.look.shadow {
+                        shadows.push(Op::Shadow(x + right, at + down, Rc::new(Run { color, ..run.clone() })));
+                    }
                     ops.push(Op::Text(x, at, Rc::new(run)));
                 }
                 Kind::Object(o) => ops.push(Op::moved(x, base - o.height, o.ops.clone())),
@@ -882,6 +974,7 @@ impl Shaped {
                 ops.push(Op::rect(p.x, base + atom.size * 0.09, p.width, (atom.look.size / 18.0).max(0.4), atom.look.color));
             }
         }
+        behind.append(&mut shadows);
         behind.append(&mut ops);
         behind
     }
@@ -1037,6 +1130,56 @@ mod tests {
             let lines: Vec<_> = shaped.lines(120.0).iter().map(runs).collect();
             assert!((lines[0][0].0 - start).abs() < 1.0, "{:?}", lines[0]);
             assert_eq!((lines[0][1].0, lines[1][0].0), (36.0, 36.0));
+        }
+    }
+
+    /// The numbers were measured in PowerPoint.
+    #[test]
+    fn signs_of_lists_on_slides() {
+        let fonts = Fonts::default();
+        let look = Rc::new(Look { font: "Arial".into(), size: 20.0, ..Default::default() });
+        let start = |left, first, sign: &str| {
+            let label = [Piece::Text(sign.into(), look.clone()), Piece::Tab(look.clone())];
+            let rule = Rule { slide: true, left, first, ..Default::default() };
+            let text = [Piece::Text("HHH".into(), look.clone())];
+            let all = runs(&Shaped::new(&fonts, &text, &look, rule, Some((&label, Align::Left))).unwrap().lines(300.0)[0]);
+            (all[0].0.round(), all[1].0.round())
+        };
+        assert_eq!(start(18.0, -18.0, "1."), (0.0, 18.0));
+        assert_eq!(start(18.0, -18.0, "1000."), (0.0, 50.0));
+        assert_eq!(start(30.0, 0.0, "5."), (30.0, 47.0));
+        assert_eq!(start(30.0, 20.0, "5."), (30.0, 50.0));
+    }
+
+    /// These were measured, too.
+    #[test]
+    fn heights_on_slides() {
+        let fonts = Fonts::default();
+        let look = |size| Rc::new(Look { font: "Arial".into(), size, ..Default::default() });
+        let lines = |pieces: &[Piece], spacing| {
+            let rule = Rule { slide: true, spacing, left: 20.0, first: -20.0, ..Default::default() };
+            // A large sign of a list does not make the line higher.
+            let label = [Piece::Text("•".into(), look(40.0)), Piece::Tab(look(40.0))];
+            Shaped::new(&fonts, pieces, &look(44.0), rule, Some((&label, Align::Left))).unwrap().lines(300.0)
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.3;
+        let text = [Piece::Text("Hx".into(), look(20.0)), Piece::Break(End::Line, look(44.0)), Piece::Break(End::Line, look(30.0))];
+        // The end of a line counts only if there is nothing else in it, and after
+        // the last one there is a line as high as the end of the paragraph.
+        let all = lines(&text, Spacing::Times(1.0));
+        assert_eq!(all.iter().map(|l| l.height.round()).collect::<Vec<_>>(), [24.0, 36.0, 53.0]);
+        let base = |l: &Line| l.ops.iter().rev().find_map(|op| match op { Op::Text(_, y, _) => Some(*y), _ => None }).unwrap();
+        assert!(near(base(&all[0]), 19.4));
+        for (spacing, height, base_at, last) in [
+            (Spacing::Times(0.9), 21.6, 17.05, 21.6),
+            (Spacing::Times(0.7), 16.8, 12.6, 16.8),
+            (Spacing::Times(1.15), 27.6, 20.7, 25.26),
+            (Spacing::Times(2.0), 48.0, 36.0, 40.55),
+            (Spacing::Exact(30.0), 30.0, 22.5, 27.06),
+            (Spacing::Exact(15.0), 15.0, 11.25, 15.0),
+        ] {
+            let line = &lines(&text[..1], spacing)[0];
+            assert!(near(line.height, height) && near(base(line), base_at) && near(line.height - line.spare, last), "{spacing:?}");
         }
     }
 

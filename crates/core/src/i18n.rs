@@ -139,6 +139,11 @@ pub fn system_language() -> String {
     sys_locale::get_locale().unwrap_or_default().chars().take(2).collect::<String>().to_lowercase()
 }
 
+/// How the current language writes numbers and dates; `None` is English.
+pub fn formats() -> Option<&'static Formats> {
+    (*CURRENT.read().unwrap()).map(|t| &t.formats)
+}
+
 /// The translation, if there is one.
 pub fn find(text: &str) -> Option<&'static str> {
     let now = *CURRENT.read().unwrap();

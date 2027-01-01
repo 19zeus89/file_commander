@@ -18,15 +18,21 @@ export struct FileRow {
     up: bool,
     selected: bool,
     hidden: bool,
+    // What its thumbnail is known by, see `Panels.picture`.
+    thumb: string,
+    // In the tree: how deep it lies, and 0: closed, 1: open, 2: nothing in it.
+    depth: int,
+    branch: int,
 }
 
 export struct FileIcon { image: image, side: length }
-export struct TabInfo { title: string, locked: bool }
+export struct TabInfo { title: string, locked: bool, tree: bool }
 /// `computer` is 0 for a drive of this computer; for another one it tells about
 /// the connection: 1 none, 2 is being made, 3 works, 4 lost. 5 is a phone, 6 the
 /// network, 7 a phone whose cable has to be connected again, 8 a network drive,
 /// 9 a disc or an image of one.
 export struct DriveInfo { label: string, tip: string, removable: bool, active: bool, computer: int }
+/// A column of the brief view or a line of thumbnails.
 export struct BriefColumn { first: int, rows: [FileRow] }
 
 // What is known about the current file: the name and three lines of different
@@ -43,14 +49,26 @@ export struct PanelState {
     can-forward: bool,
     sort-key: int,
     sort-desc: bool,
+    // At most one of them; without any the files are in columns.
     brief: bool,
+    thumbs: bool,
+    tree: bool,
     loading: bool,
     empty: string,
+    // The folder is not there now, `empty` tells why.
+    lost: bool,
     status: string,
     facts: Facts,
     free: string,
     filter: string,
+    // The user wants to type one.
     filter-open: bool,
+    // Files are left out by the text, the kind or the marks.
+    filtered: bool,
+    // The name of the kind, empty for all.
+    kind: string,
+    only-marked: bool,
+    can-mark: bool,
     search: string,
     // Grows whenever the contents are replaced.
     generation: int,
@@ -82,6 +100,9 @@ export global Panels {
     callback filter-changed(side: int, text: string);
     callback page-size(side: int, rows: int);
     callback column-size(side: int, rows: int);
+    callback grid-size(side: int, files: int, lines: int);
+    // The arrow before a folder of the tree.
+    callback branch(side: int, row: int);
     pure callback drag-data(side: int, row: int) -> data-transfer;
     callback drop(side: int, row: int, data: data-transfer, move: bool) -> bool;
     callback focus-list();
@@ -102,6 +123,12 @@ export global Panels {
     pure callback icon(key: string, turn: int) -> FileIcon;
     in-out property <int> icons;
     in-out property <length> icon-size: 16px;
+    // What is in the file, or a large icon; `thumb` may be empty.
+    pure callback picture(thumb: string, key: string, turn: int) -> FileIcon;
+    in property <length> thumb-size: 128px;
+    // The longest texts that the columns must have room for.
+    in property <string> date-sample;
+    in property <string> size-sample;
 }
 
 component EntryIcon inherits Rectangle {
@@ -121,10 +148,36 @@ global Metrics {
     // The pictures of the program's own library need a little more room.
     out property <length> icon: ceil(Panels.icon-size * 1.125 / 1px) * 1px;
     out property <length> row: max(round((Theme.font-size + 13px) / 1px) * 1px, icon + 6px);
-    out property <length> ext: 54px;
-    out property <length> size: 78px;
-    out property <length> date: 118px;
-    out property <length> attr: 82px;
+    property <float> scale: max(1, Theme.font-size / 13px);
+    out property <length> ext: 54px * scale;
+    out property <length> attr: 82px * scale;
+    // A thumbnail with two lines for the name.
+    out property <length> cell: Panels.thumb-size + ceil(Theme.font-size * 2.7 / 1px) * 1px + 20px;
+}
+
+// The mouse over a file, in every view.
+component EntryTouch inherits TouchArea {
+    in property <int> side;
+    in property <int> line;
+    property <bool> begun;
+    moved => {
+        if (Panels.native-drag && self.pressed && !self.begun
+            && (abs(self.mouse-x - self.pressed-x) > 6px || abs(self.mouse-y - self.pressed-y) > 6px)) {
+            self.begun = true;
+            Panels.begin-drag(root.side, root.line);
+        }
+    }
+    changed pressed => { self.begun = false; }
+    pointer-event(e) => {
+        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+            Panels.click(root.side, root.line, e.modifiers.control, e.modifiers.shift);
+        } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
+            Panels.context(root.side, root.line,
+                self.absolute-position.x + self.mouse-x,
+                self.absolute-position.y + self.mouse-y, e.modifiers.shift);
+        }
+    }
+    double-clicked => { Panels.open(root.side, root.line); }
 }
 
 component RowBack inherits Rectangle {
@@ -213,7 +266,8 @@ component TabHeader inherits Rectangle {
         spacing: 6px;
         VerticalLayout {
             alignment: center;
-            Image { width: 16px; height: 16px; source: Icons.folder; }
+            if !root.info.tree: Image { width: 16px; height: 16px; source: Icons.folder; }
+            if root.info.tree: Icon { source: Icons.tree; tint: Theme.accent; }
         }
         Text {
             text: root.info.title;
@@ -286,17 +340,30 @@ export component FilePanel inherits Rectangle {
     out property <length> list-width: area.width;
     out property <length> list-height: area.height;
 
-    property <bool> attributes: root.show-attributes && self.width > 520px;
+    property <length> size-column: max(78px, ceil((size-sample.preferred-width + 14px) / 1px) * 1px);
+    property <length> date-column: max(90px, ceil((date-sample.preferred-width + 16px) / 1px) * 1px);
+    property <bool> attributes: root.show-attributes && self.width > 190px + root.size-column + root.date-column + Metrics.ext + Metrics.attr;
     property <length> row-height: Metrics.row;
+    size-sample := Text { visible: false; width: 0px; text: Panels.size-sample; font-size: Theme.font-size; }
+    date-sample := Text { visible: false; width: 0px; text: Panels.date-sample; font-size: Theme.font-size; }
 
+    // Where a list has to be scrolled to for a line at `y`, whole lines at the top.
+    pure function place(y: length, line: length, now: length, visible: length, content: length) -> length {
+        if (y < -now) { return -y; }
+        if (y + line <= visible - now) { return now; }
+        return max(-min(y, ceil((y + line - visible) / line) * line), min(0px, visible - content));
+    }
+    // After a long way or with new rows a ListView puts a whole line at the top by itself,
+    // and the last one may be cut off then: this is where it was sent to, to correct that
+    // once.
+    property <length> aim: 1px;
     function reveal() {
-        if (!state.brief) {
-            let y = cursor * row-height;
-            if (y < -list.content-y) {
-                list.content-y = -y;
-            } else if (y + row-height > -list.content-y + list.visible-height) {
-                list.content-y = -(y + row-height - list.visible-height);
-            }
+        if (state.thumbs) {
+            grid.content-y = place(floor(cursor / grid.per-line) * Metrics.cell, Metrics.cell, grid.content-y, grid.visible-height, grid.content-height);
+            root.aim = grid.content-y;
+        } else if (!state.brief) {
+            list.content-y = place(cursor * row-height, row-height, list.content-y, list.visible-height, list.content-height);
+            root.aim = list.content-y;
         } else if (brief-view.per-column > 0) {
             let x = floor(cursor / brief-view.per-column) * brief-view.column;
             if (x < -brief-view.content-x) {
@@ -306,6 +373,13 @@ export component FilePanel inherits Rectangle {
             }
             // Nothing empty after the last column.
             brief-view.content-x = min(0px, max(brief-view.content-x, brief-view.visible-width - brief-view.content-width));
+        }
+    }
+    function arrived(at: length, line: length) {
+        if (root.aim <= 0px && at != root.aim) {
+            // Farther than a line it was the user.
+            if (abs(at - root.aim) < line) { root.reveal(); }
+            root.aim = 1px;
         }
     }
     // The brief view goes to the side: a notch of the wheel is one column.
@@ -323,6 +397,9 @@ export component FilePanel inherits Rectangle {
     property <int> drop-line: root.state.brief
         ? floor((drop-x - brief-view.content-x) / brief-view.column) * brief-view.per-column
             + (drop-y < brief-view.per-column * root.row-height ? floor(drop-y / root.row-height) : 1000000)
+        : root.state.thumbs
+        ? floor((drop-y - grid.content-y) / Metrics.cell) * grid.per-line
+            + (drop-x < 4px + grid.per-line * grid.column ? max(0, floor((drop-x - 4px) / grid.column)) : 1000000)
         : floor((drop-y - list.content-y) / root.row-height);
     out property <int> drop-row: drop-inside && drop-line >= 0 && drop-line < root.rows.length ? drop-line : -1;
     // -1 at the upper (left) edge, 1 at the lower one: the list has to move.
@@ -331,11 +408,15 @@ export component FilePanel inherits Rectangle {
         : (drop-y < 24px ? -1 : drop-y > area.height - 24px ? 1 : 0);
     public function scroll(by: int) {
         if (root.state.brief) { root.wheel(0px, -by * 60px); }
+        else if (root.state.thumbs) { grid.content-y = min(0px, max(grid.content-y - by * Metrics.cell / 2, grid.visible-height - grid.content-height)); }
         else { list.content-y = min(0px, max(list.content-y - by * root.row-height, list.visible-height - list.content-height)); }
     }
     property <int> generation: state.generation;
     changed cursor => { reveal(); }
     changed generation => { reveal(); }
+
+    // That happens at once; later it is the user who scrolls.
+    Timer { interval: 150ms; running: root.aim <= 0px; triggered => { root.aim = 1px; } }
 
     // Tells how wide the names of the drives are.
     Rectangle {
@@ -552,8 +633,19 @@ export component FilePanel inherits Rectangle {
                     Rectangle { horizontal-stretch: 1; }
                 }
 
-                // Column headers; above the brief view they only sort.
-                if !root.covered: HorizontalLayout {
+                if !root.covered && root.state.tree: HorizontalLayout {
+                    height: 28px;
+                    padding-left: 14px;
+                    padding-top: 2px;
+                    Text {
+                        text: @tr("Folder tree");
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                }
+                // Column headers; above the brief view and the thumbnails they only sort.
+                if !root.covered && !root.state.tree: HorizontalLayout {
                     height: 28px;
                     padding-left: 8px;
                     padding-right: 18px;
@@ -574,7 +666,7 @@ export component FilePanel inherits Rectangle {
                     }
                     HeaderCell {
                         text: @tr("Size");
-                        width: Metrics.size;
+                        width: root.size-column;
                         align: right;
                         sorted: root.state.sort-key == 2;
                         desc: root.state.sort-desc;
@@ -582,7 +674,7 @@ export component FilePanel inherits Rectangle {
                     }
                     HeaderCell {
                         text: @tr("Date");
-                        width: Metrics.date;
+                        width: root.date-column;
                         sorted: root.state.sort-key == 3;
                         desc: root.state.sort-desc;
                         clicked => { Panels.sort(root.side, 3); }
@@ -600,6 +692,8 @@ export component FilePanel inherits Rectangle {
                 // Files
                 area := Rectangle {
                     vertical-stretch: 1;
+                    // Otherwise the lines below leave a low panel.
+                    min-height: 0px;
                     clip: true;
 
                     // Clicks and drops below the last file.
@@ -625,8 +719,14 @@ export component FilePanel inherits Rectangle {
                     }
 
                     list := ListView {
-                        visible: !root.state.brief && !root.covered;
+                        visible: !root.state.brief && !root.state.thumbs && !root.covered;
                         property <length> last-height: 0px;
+                        // Only now the list can be scrolled to the end of a longer one.
+                        property <int> lines: round(self.content-height / root.row-height);
+                        changed lines => { if (self.visible) { root.reveal(); } }
+                        changed content-y => {
+                            if (self.visible) { root.arrived(self.content-y, root.row-height); }
+                        }
                         changed visible-height => {
                             // The cursor must not get lost when the list becomes lower.
                             let bottom = (root.cursor + 1) * root.row-height + self.content-y;
@@ -640,7 +740,7 @@ export component FilePanel inherits Rectangle {
                             self.last-height = self.visible-height;
                             Panels.page-size(root.side, max(1, floor(self.visible-height / root.row-height)));
                         }
-                        for row[i] in root.state.brief ? [] : root.rows: Rectangle {
+                        for row[i] in root.state.brief || root.state.thumbs ? [] : root.rows: Rectangle {
                             height: root.row-height;
                             opacity: row.hidden ? 0.6 : 1;
                             RowBack {
@@ -654,6 +754,16 @@ export component FilePanel inherits Rectangle {
                             HorizontalLayout {
                                 padding-left: 12px;
                                 padding-right: 18px;
+                                if root.state.tree: Rectangle {
+                                    width: row.depth * 16px + 18px;
+                                    if row.branch != 2: Icon {
+                                        x: parent.width - 18px;
+                                        size: 10px;
+                                        source: Icons.right;
+                                        tint: Theme.text-secondary;
+                                        transform-rotation: row.branch == 1 ? 90deg : 0deg;
+                                    }
+                                }
                                 VerticalLayout {
                                     alignment: center;
                                     EntryIcon { key: row.icon; }
@@ -684,7 +794,7 @@ export component FilePanel inherits Rectangle {
                                         overflow: elide;
                                     }
                                 }
-                                Text {
+                                if !root.state.tree: Text {
                                     width: Metrics.ext;
                                     text: row.ext;
                                     font-size: Theme.font-size;
@@ -692,24 +802,24 @@ export component FilePanel inherits Rectangle {
                                     vertical-alignment: center;
                                     overflow: elide;
                                 }
-                                Text {
-                                    width: Metrics.size;
+                                if !root.state.tree: Text {
+                                    width: root.size-column;
                                     text: row.size;
                                     font-size: Theme.font-size;
                                     color: Theme.text-secondary;
                                     vertical-alignment: center;
                                     horizontal-alignment: right;
                                 }
-                                Rectangle { width: 6px; }
-                                Text {
-                                    width: Metrics.date - 6px;
+                                if !root.state.tree: Rectangle { width: 6px; }
+                                if !root.state.tree: Text {
+                                    width: root.date-column - 6px;
                                     text: row.date;
                                     font-size: Theme.font-size;
                                     color: Theme.text-secondary;
                                     vertical-alignment: center;
                                     overflow: elide;
                                 }
-                                if root.attributes: Text {
+                                if root.attributes && !root.state.tree: Text {
                                     width: Metrics.attr;
                                     text: row.attr;
                                     font-size: Theme.font-size - 1px;
@@ -738,28 +848,13 @@ export component FilePanel inherits Rectangle {
                                     allow-copy: true;
                                     allow-move: Panels.drag-moves;
                                     data: Panels.drag-data(root.side, i);
-                                    touch := TouchArea {
-                                        property <bool> begun;
-                                        moved => {
-                                            if (Panels.native-drag && self.pressed && !self.begun
-                                                && (abs(self.mouse-x - self.pressed-x) > 6px || abs(self.mouse-y - self.pressed-y) > 6px)) {
-                                                self.begun = true;
-                                                Panels.begin-drag(root.side, i);
-                                            }
-                                        }
-                                        changed pressed => { self.begun = false; }
-                                        pointer-event(e) => {
-                                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                                                Panels.click(root.side, i, e.modifiers.control, e.modifiers.shift);
-                                            } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
-                                                Panels.context(root.side, i,
-                                                    self.absolute-position.x + self.mouse-x,
-                                                    self.absolute-position.y + self.mouse-y, e.modifiers.shift);
-                                            }
-                                        }
-                                        double-clicked => { Panels.open(root.side, i); }
-                                    }
+                                    touch := EntryTouch { side: root.side; line: i; }
                                 }
+                            }
+                            if root.state.tree && row.branch != 2: TouchArea {
+                                x: row.depth * 16px + 6px;
+                                width: 24px;
+                                clicked => { Panels.branch(root.side, i); }
                             }
                         }
                     }
@@ -856,29 +951,85 @@ export component FilePanel inherits Rectangle {
                                             horizontal-stretch: 1;
                                         }
                                     }
-                                    cell := TouchArea {
-                                        property <bool> begun;
-                                        moved => {
-                                            if (Panels.native-drag && self.pressed && !self.begun
-                                                && (abs(self.mouse-x - self.pressed-x) > 6px || abs(self.mouse-y - self.pressed-y) > 6px)) {
-                                                self.begun = true;
-                                                Panels.begin-drag(root.side, col.first + r);
-                                            }
-                                        }
-                                        changed pressed => { self.begun = false; }
+                                    cell := EntryTouch {
+                                        side: root.side;
+                                        line: col.first + r;
                                         scroll-event(e) => { root.wheel(e.delta-x, e.delta-y); return accept; }
-                                        pointer-event(e) => {
-                                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                                                Panels.click(root.side, col.first + r, e.modifiers.control, e.modifiers.shift);
-                                            } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.right) {
-                                                Panels.context(root.side, col.first + r,
-                                                    self.absolute-position.x + self.mouse-x,
-                                                    self.absolute-position.y + self.mouse-y, e.modifiers.shift);
-                                            }
-                                        }
-                                        double-clicked => { Panels.open(root.side, col.first + r); }
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    grid := ListView {
+                        visible: root.state.thumbs && !root.covered;
+                        property <length> room: self.visible-width - 18px;
+                        out property <int> per-line: max(1, floor(self.room / (Panels.thumb-size + 20px)));
+                        out property <length> column: self.room / self.per-line;
+                        property <int> lines: max(1, floor(self.visible-height / Metrics.cell));
+                        property <int> count: round(self.content-height / Metrics.cell);
+                        property <length> last-height: 0px;
+                        changed count => { if (self.visible) { root.reveal(); } }
+                        changed content-y => {
+                            if (self.visible) { root.arrived(self.content-y, Metrics.cell); }
+                        }
+                        changed visible-height => {
+                            let bottom = (floor(root.cursor / self.per-line) + 1) * Metrics.cell + self.content-y;
+                            if (self.visible && bottom > self.visible-height && bottom < self.last-height + 1px) { root.reveal(); }
+                            self.last-height = self.visible-height;
+                        }
+                        changed per-line => {
+                            if (root.state.thumbs) { root.reveal(); }
+                            Panels.grid-size(root.side, self.per-line, self.lines);
+                        }
+                        changed lines => {
+                            if (root.state.thumbs) { root.reveal(); }
+                            Panels.grid-size(root.side, self.per-line, self.lines);
+                        }
+                        init => { Panels.grid-size(root.side, self.per-line, self.lines); }
+                        for line in root.state.thumbs ? root.brief : []: Rectangle {
+                            height: Metrics.cell;
+                            for row[r] in line.rows: Rectangle {
+                                x: 4px + r * grid.column;
+                                y: 2px;
+                                width: grid.column - 2px;
+                                height: parent.height - 4px;
+                                opacity: row.hidden ? 0.6 : 1;
+                                property <FileIcon> picture: Panels.picture(row.thumb, row.icon, Panels.icons);
+                                RowBack {
+                                    current: line.first + r == root.cursor;
+                                    active: root.state.active;
+                                    selected: row.selected;
+                                    hover: cell-touch.has-hover;
+                                }
+                                Image {
+                                    x: (parent.width - self.width) / 2;
+                                    y: 6px + (Panels.thumb-size - self.height) / 2;
+                                    width: parent.picture.side;
+                                    height: parent.picture.side;
+                                    source: parent.picture.image;
+                                    image-fit: contain;
+                                }
+                                Text {
+                                    x: 6px;
+                                    y: Panels.thumb-size + 10px;
+                                    width: parent.width - 12px;
+                                    height: parent.height - self.y - 2px;
+                                    text: row.ext == "" ? row.name : row.name + "." + row.ext;
+                                    font-size: Theme.font-size;
+                                    color: row.selected ? Theme.accent-text : Theme.text;
+                                    font-weight: row.selected ? 600 : 400;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: top;
+                                    wrap: word-wrap;
+                                    overflow: elide;
+                                }
+                                if Panels.drag-side == root.side && Panels.drag-row == line.first + r: Rectangle {
+                                    border-radius: 4px;
+                                    border-width: 2px;
+                                    border-color: Theme.accent;
+                                }
+                                cell-touch := EntryTouch { side: root.side; line: line.first + r; }
                             }
                         }
                     }
@@ -905,11 +1056,40 @@ export component FilePanel inherits Rectangle {
                             overflow: elide;
                         }
                     }
-                    if root.state.empty != "" && !root.covered: Text {
-                        text: root.state.empty;
-                        color: Theme.text-tertiary;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    if root.state.empty != "" && !root.covered: VerticalLayout {
+                        alignment: center;
+                        padding: area.height < 150px ? 6px : 16px;
+                        spacing: area.height < 150px ? 6px : 12px;
+                        Text {
+                            // The buttons must stay in sight in a low panel.
+                            min-height: 0px;
+                            overflow: elide;
+                            text: root.state.empty;
+                            color: root.state.lost ? Theme.text-secondary : Theme.text-tertiary;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        if root.state.lost: HorizontalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            ToolButton {
+                                icon: Icons.refresh;
+                                text: @tr("Retry");
+                                clicked => { Panels.command(root.side, "Refresh"); }
+                            }
+                            ToolButton {
+                                icon: Icons.folder;
+                                text: @tr("Choose another folder");
+                                clicked => { Panels.command(root.side, "ChooseFolder"); }
+                            }
+                            ToolButton {
+                                property <bool> narrow: area.width < 600px;
+                                icon: Icons.up;
+                                text: self.narrow ? "" : @tr("Open the nearest folder");
+                                tip: self.narrow ? @tr("Open the nearest folder") : "";
+                                clicked => { Panels.command(root.side, "ChangeDirToParent"); }
+                            }
+                        }
                     }
                     if root.state.loading: Rectangle {
                         x: parent.width - 40px;
@@ -946,7 +1126,10 @@ export component FilePanel inherits Rectangle {
                     }
                 }
 
-                if root.state.filter-open: HorizontalLayout {
+                if root.state.filter-open || root.state.filtered: HorizontalLayout {
+                    // It stays as long as files are left out, so that nobody misses them.
+                    property <bool> wanted: root.state.filter-open;
+                    changed wanted => { if (self.wanted) { filter-text.focus(); } }
                     padding: 4px;
                     spacing: 4px;
                     VerticalLayout {
@@ -954,12 +1137,14 @@ export component FilePanel inherits Rectangle {
                         padding-left: 6px;
                         Icon { source: Icons.filter; tint: Theme.accent; }
                     }
-                    LineEdit {
+                    filter-text := LineEdit {
                         placeholder-text: @tr("Filter: part of a name or masks like *.txt;*.md");
                         text: root.state.filter;
                         init => {
-                            Panels.editing = -1;
-                            self.focus();
+                            if (root.state.filter-open) {
+                                Panels.editing = -1;
+                                self.focus();
+                            }
                         }
                         changed has-focus => { if (self.has-focus) { Panels.editing = -1; } }
                         edited(t) => { Panels.filter-changed(root.side, t); }
@@ -968,7 +1153,7 @@ export component FilePanel inherits Rectangle {
                             if (e.text == Key.Insert && e.modifiers.shift) { self.paste(); return accept; }
                             if (e.text == Key.Insert && e.modifiers.control) { self.copy(); return accept; }
                             if (e.text == Key.Escape) {
-                                Panels.command(root.side, "QuickFilter");
+                                Panels.command(root.side, "NoFilter");
                                 return accept;
                             }
                             if (e.text == Key.DownArrow || e.text == Key.UpArrow) {
@@ -979,9 +1164,24 @@ export component FilePanel inherits Rectangle {
                         }
                     }
                     ToolButton {
+                        plain-text: true;
+                        chevron: true;
+                        checked: root.state.kind != "";
+                        text: root.state.kind == "" ? @tr("All types") : root.state.kind;
+                        clicked => { Panels.command(root.side, "FilterKind"); }
+                    }
+                    ToolButton {
+                        icon: Icons.check;
+                        checked: root.state.only-marked;
+                        enabled: root.state.can-mark || root.state.only-marked;
+                        tip: @tr("Show only the selected files");
+                        clicked => { Panels.command(root.side, "OnlyMarked"); }
+                    }
+                    ToolButton {
                         icon: Icons.close;
                         icon-size: 12px;
-                        clicked => { Panels.command(root.side, "QuickFilter"); }
+                        tip: @tr("Show all files again");
+                        clicked => { Panels.command(root.side, "NoFilter"); }
                     }
                 }
 

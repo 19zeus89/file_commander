@@ -6,13 +6,14 @@ use crate::find::Find;
 use crate::menu::{self, COMMANDS, MORE_KEYS, TOOLS};
 use commander_core::archive::{self, Agreement, PackOptions, PACK_FORMATS};
 use commander_core::checksum::Algo;
-use commander_core::config::{Bookmark, Config, SizeFormat, ViewMode};
+use commander_core::config::{Bookmark, Config, DateFormat, SizeFormat, ViewMode, Workspace};
+use commander_core::workspace::in_groups;
 use commander_core::filter::{self, CopyOptions};
 use commander_core::journal;
 use commander_core::packing::{Plan, FOLDERS};
 use commander_core::ops::{self, AttrChange, DeleteMode, Exists, Job, Op};
 use commander_core::sort::SortKey;
-use commander_core::drives::DriveKind;
+use commander_core::drives::{has_trash, DriveKind};
 use commander_core::{format, fs, i18n, listing, ssh, tr, vfs, Entry, Location};
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::time::{Duration, Instant};
@@ -76,6 +77,15 @@ impl App {
     pub fn command(&mut self, name: &str) {
         let side = self.active;
         self.search = None;
+        // A missing folder must not be made by mistake.
+        let wanted = match name {
+            "Copy" | "Move" | "Pack" | "Extract" | "Split" | "Combine" => Some(1 - side),
+            "MakeDir" | "EditNew" => Some(side),
+            _ => None,
+        };
+        if let Some(text) = wanted.and_then(|s| self.tab(s).missing()) {
+            return self.info(&tr("Not possible"), text);
+        }
         match name {
             "Help" => self.help(),
             "Tools" => self.tools(),
@@ -175,6 +185,7 @@ impl App {
                 Find::ask(self, &dir);
             }
             "Hotlist" => self.hotlist(0),
+            "Workspaces" => self.workspaces(),
             "DirHistory" => {
                 let list = self.cfg.dir_history.clone();
                 self.pick(&tr("Directory history"), list, |p| fs::show(&p), |app, p| {
@@ -200,9 +211,26 @@ impl App {
                             _ => return,
                         };
                         let set = app.cfg.settings.clone();
-                        app.tab_mut(side).filter = text;
-                        app.tab_mut(side).arrange(&set);
+                        let tab = app.tab_mut(side);
+                        if text.is_empty() {
+                            (tab.kind, tab.only_marked) = (None, false);
+                        }
+                        tab.filter = text;
+                        tab.arrange(&set);
                     });
+            }
+            "FilterKind" => {
+                let (kinds, now) = (self.tab(side).kinds(&self.cfg.settings), self.tab(side).kind);
+                let all: usize = kinds.iter().map(|k| k.1).sum();
+                let lines = kinds.iter().map(|(k, n)| format!("{}: {n}", k.title()));
+                let lines = [format!("{}: {all}", tr("All types"))].into_iter().chain(lines).collect();
+                let at = kinds.iter().position(|k| Some(k.0) == now).map_or(0, |i| i + 1);
+                Dialog::new(tr("Filter by type")).list(lines, at).buttons(&["OK", "Cancel"]).accept(self, move |app, r| {
+                    let set = app.cfg.settings.clone();
+                    let tab = app.tab_mut(side);
+                    tab.kind = r.index(0).checked_sub(1).map(|i| kinds[i].0);
+                    tab.arrange(&set);
+                });
             }
             "QuickSearch" => self.search = Some(String::new()),
             "QuickView" => self.quick = !self.quick,
@@ -229,8 +257,8 @@ impl App {
             }
             "Refresh" => {
                 self.load_drives();
-                self.refresh(0);
-                self.refresh(1);
+                self.try_again(self.active);
+                self.refresh(1 - self.active);
             }
             "Screen" => self.look_at_output(),
             "NameToLine" => {
@@ -436,8 +464,12 @@ impl App {
     }
 
     fn hotlist(&mut self, at: usize) {
-        let items: Vec<String> =
-            self.cfg.hotlist.iter().map(|b| format!("{}   {}", b.title, fs::show(&b.path))).collect();
+        self.cfg.hotlist = in_groups(&self.cfg.hotlist);
+        let line = |b: &Bookmark| {
+            let group = if b.group.is_empty() { String::new() } else { format!("{} › ", b.group) };
+            format!("{group}{}   {}", b.title, fs::show(&b.path))
+        };
+        let items: Vec<String> = self.cfg.hotlist.iter().map(line).collect();
         let mut names = vec!["Open", "Remove", "Add the current folder", "Cancel"];
         if items.is_empty() {
             names.drain(..2);
@@ -463,15 +495,80 @@ impl App {
                     Dialog::new(tr("Directory hotlist"))
                         .text(&tr("Name"), &title)
                         .text(&tr("Folder"), &fs::show(&path))
+                        .text(&tr("Group (may be empty)"), "")
                         .buttons(&["Add", "Cancel"])
                         .accept(app, |app, r| {
-                            let mark = Bookmark { title: r.text(0), path: vfs::resolve_input(Path::new(""), &r.text(1)) };
-                            app.cfg.hotlist.push(mark);
+                            let path = vfs::resolve_input(Path::new(""), &r.text(1));
+                            let group = r.text(2).trim().to_string();
+                            app.cfg.hotlist.push(Bookmark { title: r.text(0), path, group });
                         });
                 }
                 _ => {}
             }
         });
+    }
+
+    fn workspaces(&mut self) {
+        let all = &self.cfg.workspaces;
+        let items: Vec<String> = all.iter().map(|w| format!("{}   {}", w.name, w.about())).collect();
+        let mut names = vec!["Open", "Save", "Rename", "Delete", "Cancel"];
+        let empty = items.is_empty();
+        if empty {
+            names = vec!["Save", "Cancel"];
+        }
+        let d = Dialog::new(tr("Workspaces"));
+        let d = if empty { d.message(tr("Both panels with their tabs, filters and views under a name")) } else { d.list(items, 0) };
+        d.buttons(&names).show(self, move |app, r| {
+            let at = if empty { 0 } else { r.index(0) };
+            let name = app.cfg.workspaces.get(at).map(|w| w.name.clone()).unwrap_or_default();
+            match r.button + empty as usize {
+                0 => app.open_workspace(at),
+                1 => Dialog::new(tr("Save the workspace"))
+                    .message(tr("The folders of both panels with their tabs, filters and views. Passwords are never saved."))
+                    .text(&tr("Name"), &name)
+                    .buttons(&["Save", "Cancel"])
+                    .accept(app, |app, r| app.save_workspace(r.text(0).trim())),
+                _ if empty => {}
+                2 => Dialog::new(tr("Workspaces")).text(&tr("Name"), &name).buttons(&["Rename", "Cancel"]).accept(
+                    app,
+                    move |app, r| {
+                        let new = r.text(0).trim().to_string();
+                        if new.is_empty() || app.cfg.workspaces.iter().any(|w| w.name == new) {
+                            return app.info(&tr("Workspaces"), tr("There is already one with this name"));
+                        }
+                        app.cfg.workspaces[at].name = new;
+                        app.save();
+                    },
+                ),
+                3 => {
+                    let text = tr("Delete the workspace “{}”? The folders themselves stay as they are.");
+                    Dialog::new(tr("Workspaces"))
+                        .message(text.replacen("{}", &name, 1))
+                        .buttons(&["Delete", "Cancel"])
+                        .accept(app, move |app, _| {
+                            app.cfg.workspaces.remove(at);
+                            app.save();
+                        });
+                }
+                _ => {}
+            }
+        });
+    }
+
+    fn open_workspace(&mut self, at: usize) {
+        let w = &self.cfg.workspaces[at];
+        self.active = w.active_right as usize;
+        self.panels = w.panels(vfs::resolve_input(Path::new("."), "~")).map(crate::app::plain);
+        self.show_tab(0);
+        self.show_tab(1);
+    }
+
+    fn save_workspace(&mut self, name: &str) {
+        if name.is_empty() {
+            return self.info(&tr("Workspaces"), tr("A name is needed"));
+        }
+        self.cfg.keep_workspace(Workspace::of(name, &self.panels, self.active));
+        self.save();
     }
 
     // ------------------------------------------------------------ Files
@@ -766,15 +863,18 @@ impl App {
             }
             _ => {
                 let set = &self.cfg.settings;
-                // Another computer has no recycle bin that we could use.
-                let far = targets.iter().any(|e| fs::is_remote(&e.path));
+                let wanted = set.delete_to_trash != other;
+                let bin = targets.iter().all(|e| has_trash(&e.path));
                 let (mode, title) = if wipe {
                     (DeleteMode::Wipe, "Overwrite and delete permanently?")
-                } else if set.delete_to_trash != other && !far {
+                } else if wanted && bin {
                     (DeleteMode::Trash, "Move to the recycle bin?")
                 } else {
                     (DeleteMode::Permanent, "Delete permanently?")
                 };
+                if wanted && !bin && !wipe {
+                    text += &format!("\n\n{}", tr("There is no recycle bin in this place"));
+                }
                 let job = Job::Delete { paths: paths(&targets), mode };
                 if !set.confirm_delete && mode == DeleteMode::Trash {
                     return self.start_job(job);
@@ -1117,6 +1217,16 @@ impl App {
                 ["Off", "7 days", "30 days", "90 days", "A year"].iter().map(|n| tr(n)).collect(),
                 HISTORY_DAYS.iter().position(|d| *d == s.history_days).unwrap_or(2),
             )
+            .choice(
+                &tr("Date format"),
+                vec!["31.12.2026 21:24".into(), tr("Like in the system")],
+                (s.date_format == DateFormat::Regional) as usize,
+            )
+            .choice(
+                &tr("Names with a dot in front"),
+                vec![tr("Like hidden files"), tr("Always shown"), tr("Never shown")],
+                s.show_dots.map_or(0, |on| if on { 1 } else { 2 }),
+            )
             .buttons(&["Save", "Cancel"])
             .accept(self, |app, r| {
                 let s = &mut app.cfg.settings;
@@ -1136,6 +1246,9 @@ impl App {
                 s.history_days = HISTORY_DAYS[r.index(8)];
                 journal::keep(Config::dir().join("history"), s.history_days);
                 i18n::set_language(&s.language);
+                s.date_format = if r.index(9) == 1 { DateFormat::Regional } else { DateFormat::Fixed };
+                format::set_dates(s.date_format);
+                s.show_dots = [None, Some(true), Some(false)][r.index(10)];
                 app.rearrange();
                 app.save();
             });

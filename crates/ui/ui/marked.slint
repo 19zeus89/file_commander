@@ -1,0 +1,264 @@
+import { Button, ComboBox, LineEdit, ListView } from "std-widgets.slint";
+import { Keys, Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Card, Icon, ToolButton, VLine } from "widgets.slint";
+
+// A favourite, the heading of a group or a workspace.
+export struct MarkRow { title: string, detail: string, heading: bool }
+
+export struct MarkForm {
+    // 0: nothing is chosen, 1: a favourite, 2: a group, 3: a workspace
+    kind: int,
+    name: string,
+    folder: string,
+    // The number in `groups`; the last one is a new group.
+    group: int,
+    new-group: string,
+    about: string,
+}
+
+component Page inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> active;
+    callback clicked;
+    height: 34px;
+    border-radius: 4px;
+    background: active ? Theme.selected : t.has-hover ? Theme.hover : transparent;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 14px;
+        spacing: 8px;
+        VerticalLayout { alignment: center; Icon { source: root.icon; } }
+        Text { text: root.text; font-size: 14px; color: Theme.text; vertical-alignment: center; }
+    }
+    Rectangle {
+        visible: root.active;
+        y: parent.height - 3px;
+        width: 20px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
+    t := TouchArea { clicked => { root.clicked(); } }
+}
+
+component Caption inherits Text { font-size: 12px; color: Theme.text-secondary; }
+
+export component MarkedWindow inherits Window {
+    title: @tr("Favourites and workspaces");
+    icon: Icons.app;
+    min-width: 720px;
+    min-height: 400px;
+    background: Theme.window;
+    default-font-size: 13px;
+    default-font-family: Theme.font;
+
+    // 0: favourites, 1: workspaces
+    in-out property <int> page;
+    in property <[MarkRow]> rows;
+    in-out property <int> current: -1;
+    in-out property <MarkForm> form;
+    in property <[string]> groups;
+    in property <bool> can-browse;
+    in property <bool> can-up;
+    in property <bool> can-down;
+    // What is wrong or has been done.
+    in property <string> status;
+    in property <string> question;
+    callback page-changed();
+    callback chosen(int);
+    callback opened(int);
+    callback added();
+    callback replaced();
+    callback removed();
+    callback moved(int);
+    callback name-edited();
+    callback folder-edited();
+    callback group-chosen();
+    callback group-named();
+    callback browse();
+    callback answered(bool);
+    callback leave();
+
+    function go(i: int) {
+        if (i < 0 || i >= root.rows.length || i == root.current) { return; }
+        root.chosen(i);
+    }
+    public function take-keys() { keys.focus(); }
+    public function edit-name() { name-edit.focus(); name-edit.select-all(); }
+    changed current => {
+        let y = root.current * 32px;
+        if (root.current < 0) { return; }
+        if (list.content-y + y < 0px) { list.content-y = -y; }
+        else if (list.content-y + y + 32px > list.visible-height) { list.content-y = list.visible-height - y - 32px; }
+    }
+
+    forward-focus: keys;
+    keys := FocusScope {
+        capture-key-pressed(e) => {
+            return Keys.other-layout(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift) ? accept : reject;
+        }
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (root.question != "") {
+                if (e.text == Key.Escape) { root.answered(false); }
+                if (e.text == Key.Return) { root.answered(true); }
+                return accept;
+            }
+            if (e.text == Key.Escape) { root.leave(); return accept; }
+            // The rest is for the list and not for a text that is being typed.
+            if (!self.has-focus) { return reject; }
+            if (e.modifiers.alt && e.text == Key.UpArrow) { if (root.can-up) { root.moved(-1); } return accept; }
+            if (e.modifiers.alt && e.text == Key.DownArrow) { if (root.can-down) { root.moved(1); } return accept; }
+            if (e.text == Key.DownArrow) { root.go(root.current + 1); return accept; }
+            if (e.text == Key.UpArrow) { root.go(max(0, root.current - 1)); return accept; }
+            if (e.text == Key.Home) { root.go(0); return accept; }
+            if (e.text == Key.End) { root.go(root.rows.length - 1); return accept; }
+            if (e.text == Key.Delete && root.current >= 0) { root.removed(); return accept; }
+            if (e.text == Key.F2 && root.current >= 0) { root.edit-name(); return accept; }
+            if (e.text == Key.Return && root.current >= 0) { root.opened(root.current); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 16px;
+            padding-top: 8px;
+            spacing: 10px;
+            HorizontalLayout {
+                height: 36px;
+                spacing: 4px;
+                vertical-stretch: 0;
+                Page { text: @tr("Favourites"); icon: Icons.star; active: root.page == 0; clicked => { root.page = 0; root.page-changed(); keys.focus(); } }
+                Page { text: @tr("Workspaces"); icon: Icons.workspace; active: root.page == 1; clicked => { root.page = 1; root.page-changed(); keys.focus(); } }
+                Rectangle { horizontal-stretch: 1; }
+                ToolButton { icon: Icons.up; tip: @tr("Up") + " (Alt+↑)"; enabled: root.can-up; clicked => { root.moved(-1); } }
+                ToolButton { icon: Icons.down; tip: @tr("Down") + " (Alt+↓)"; enabled: root.can-down; clicked => { root.moved(1); } }
+                ToolButton { icon: Icons.delete; tip: root.form.kind == 2 ? @tr("Dissolve the group, its folders stay") : @tr("Delete") + " (Del)"; enabled: root.current >= 0; clicked => { root.removed(); } }
+                VerticalLayout { alignment: center; VLine {} }
+                ToolButton { icon: Icons.add; text: root.page == 0 ? @tr("Add the current folder") : @tr("Save the current state"); clicked => { root.added(); } }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                vertical-stretch: 1;
+                Card {
+                    horizontal-stretch: 3;
+                    clip: true;
+                    list := ListView {
+                        for r[i] in root.rows: Rectangle {
+                            height: 32px;
+                            background: i == root.current ? Theme.selected : t.has-hover ? Theme.hover : transparent;
+                            t := TouchArea {
+                                clicked => { keys.focus(); root.go(i); }
+                                double-clicked => { root.opened(i); }
+                            }
+                            HorizontalLayout {
+                                padding-left: r.heading || root.page == 1 ? 14px : 26px;
+                                padding-right: 18px;
+                                spacing: 14px;
+                                Text {
+                                    text: r.title;
+                                    color: r.heading ? Theme.text-secondary : Theme.text;
+                                    font-weight: r.heading ? 600 : 400;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    preferred-width: 0px;
+                                    horizontal-stretch: 2;
+                                }
+                                Text {
+                                    text: r.detail;
+                                    font-size: 12px;
+                                    color: Theme.text-tertiary;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    preferred-width: 0px;
+                                    horizontal-stretch: 3;
+                                }
+                            }
+                        }
+                    }
+                    if root.rows.length == 0: Text {
+                        width: parent.width - 60px;
+                        text: root.page == 0 ? @tr("There are no favourites yet") : @tr("There are no workspaces yet. One keeps the folders of both panels with their tabs, filters and views");
+                        color: Theme.text-secondary;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+                Card {
+                    width: 300px;
+                    clip: true;
+                    VerticalLayout {
+                        visible: root.form.kind != 0;
+                        padding: 16px;
+                        spacing: 6px;
+                        alignment: start;
+                        Caption { text: root.form.kind == 2 ? @tr("Name of the group") : @tr("Name"); }
+                        name-edit := LineEdit { text <=> root.form.name; edited => { root.name-edited(); } accepted => { keys.focus(); } }
+                        if root.form.kind == 1: VerticalLayout {
+                            spacing: 6px;
+                            padding-top: 8px;
+                            Caption { text: @tr("Folder"); }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                LineEdit { text <=> root.form.folder; edited => { root.folder-edited(); } accepted => { keys.focus(); } }
+                                if root.can-browse: ToolButton { icon: Icons.more; tip: @tr("Choose"); clicked => { root.browse(); } }
+                            }
+                            Rectangle { height: 2px; }
+                            Caption { text: @tr("Group"); }
+                            ComboBox { model: root.groups; current-index <=> root.form.group; selected => { root.group-chosen(); } }
+                            if root.form.group == root.groups.length - 1: LineEdit {
+                                placeholder-text: @tr("Name of the group");
+                                text <=> root.form.new-group;
+                                init => { self.focus(); }
+                                accepted => { root.group-named(); keys.focus(); }
+                                changed has-focus => { if (!self.has-focus) { root.group-named(); } }
+                            }
+                        }
+                        if root.form.kind == 3: Text {
+                            text: root.form.about;
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                            overflow: elide;
+                        }
+                        Rectangle { height: 6px; }
+                        if root.form.kind == 1: HorizontalLayout {
+                            alignment: start;
+                            Button { text: @tr("Open"); primary: true; clicked => { root.opened(root.current); } }
+                        }
+                        // One under the other: the texts are long in some languages.
+                        if root.form.kind == 3: VerticalLayout {
+                            spacing: 8px;
+                            Button { text: @tr("Open"); primary: true; clicked => { root.opened(root.current); } }
+                            Button { text: @tr("Replace with the current state"); clicked => { root.replaced(); } }
+                        }
+                    }
+                }
+            }
+            Text { text: root.status; color: Theme.text-secondary; overflow: elide; vertical-stretch: 0; height: 18px; }
+        }
+        if root.question != "": Rectangle {
+            background: Theme.smoke;
+            TouchArea { scroll-event => { return accept; } }
+            Rectangle {
+                width: min(460px, parent.width - 40px);
+                height: min(parent.height - 40px, asked.preferred-height);
+                border-radius: 8px;
+                background: Theme.flyout;
+                border-width: 1px;
+                border-color: Theme.flyout-border;
+                clip: true;
+                asked := VerticalLayout {
+                    padding: 20px;
+                    spacing: 18px;
+                    Text { width: min(460px, root.width - 40px) - 40px; text: root.question; color: Theme.text; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        Button { text: @tr("Delete"); primary: true; clicked => { root.answered(true); } }
+                        Button { text: @tr("Cancel"); clicked => { root.answered(false); } }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -154,6 +154,14 @@ impl App {
         self.visit(Visit { side, name: name.into(), to, given: Given::default(), keep: false });
     }
 
+    /// Connects to the computer of a tab whose folder could not be shown.
+    pub fn connect_again(self: &Rc<Self>, side: usize) -> bool {
+        let here = self.location(side);
+        let Some(name) = computer(&here) else { return false };
+        self.visit(Visit { side, name, to: Some(here), given: Given::default(), keep: false });
+        true
+    }
+
     fn visit(self: &Rc<Self>, visit: Visit) {
         let v = visit.clone();
         let work = move || -> io::Result<Location> {

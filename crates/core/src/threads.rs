@@ -27,6 +27,11 @@ pub fn reading(path: &Path) -> usize {
     number(path, for_search(available()))
 }
 
+/// The number for packing. Every one of them needs memory of its own.
+pub fn packing() -> usize {
+    allowed(LIMIT.load(Ordering::Relaxed), available(), available()).min(8)
+}
+
 fn for_search(available: usize) -> usize {
     available.max(8)
 }

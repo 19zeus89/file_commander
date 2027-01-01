@@ -6,8 +6,9 @@ use crate::fsutil::Stamp;
 use crate::links::{Plan, Trouble};
 use crate::filter::{Count, Filter};
 pub use crate::filter::CopyOptions;
-use crate::journal::{self, Did, Item, Record};
+use crate::journal::{self, Did, Item, Look, Record};
 pub use crate::question::{Answer, Exists, FileInfo, Question, Side, Thing, Verdict};
+use crate::drives::has_trash;
 use crate::{busy, checksum, fsutil, links, rename, threads, tr};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -16,7 +17,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -470,6 +471,9 @@ impl Op {
     }
 
     pub fn answer(&self, answer: Answer) {
+        if answer == Answer::Retry {
+            commander_ssh::try_again();
+        }
         // Cleared before the thread can wake up, so a question seen afterwards
         // is a new one, even when it reads the same (a wrong password).
         self.shared.state.lock().unwrap_or_else(|e| e.into_inner()).question = None;
@@ -507,6 +511,15 @@ pub enum ExistsChoice {
     Write(PathBuf, Option<Stamp>),
     Append(PathBuf),
     Skip,
+}
+
+/// What a library does that works in threads of its own.
+#[derive(Clone, Default)]
+pub struct Pace {
+    /// The bytes that it has got, and how many of them are done.
+    pub read: Arc<AtomicU64>,
+    pub done: Arc<AtomicU64>,
+    pub stop: Arc<AtomicBool>,
 }
 
 /// State of a running operation, seen from one of its threads.
@@ -549,6 +562,40 @@ impl Ctx {
         rules.merge = (e != Exists::Ask).then_some(true);
     }
 
+
+    /// Shows how far `work` is, and stops it on cancel.
+    pub fn watched<T>(&mut self, pace: &Pace, work: impl FnOnce(&mut Ctx) -> io::Result<T>) -> io::Result<T> {
+        // The same file, seen from another thread.
+        let mut other = Ctx { id: self.id, ..Ctx::new(self.shared.clone()) };
+        let res = std::thread::scope(|s| {
+            let (_end, ended) = sync_channel::<()>(0);
+            s.spawn(move || {
+                let mut before = 0;
+                loop {
+                    let last = ended.recv_timeout(Duration::from_millis(100)) != Err(RecvTimeoutError::Timeout);
+                    // It may do more than the files, like the headers of an archive.
+                    let now = pace.done.load(Ordering::Relaxed).min(pace.read.load(Ordering::Relaxed));
+                    if now > before {
+                        other.add_bytes(now - before);
+                        before = now;
+                        let mut s = other.state();
+                        s.file_done = s.file_done.min(s.file_total);
+                    }
+                    if other.shared.cancel.load(Ordering::Relaxed) {
+                        pace.stop.store(true, Ordering::Relaxed);
+                    }
+                    if last {
+                        return;
+                    }
+                }
+            });
+            work(self)
+        });
+        match self.check() {
+            Err(c) if res.is_err() => Err(io::Error::other(c)),
+            _ => res,
+        }
+    }
 
     /// The time until now does not count for the speed.
     fn restart_clock(&self) {
@@ -879,7 +926,7 @@ impl Ctx {
                 return Ok(ExistsChoice::Write(target, None));
             };
             let old = FileInfo::of(&target, &meta);
-            let seen = Stamp::new(&meta);
+            let mut seen = Stamp::new(&meta).of_file(&target);
             let class = Rules::class(source, old.thing);
             if let Some(why) = (class == 0).then(|| one_file(source, &target)).flatten() {
                 let text = format!("{}\n→ {}", tr(why), fs::show(&target));
@@ -892,6 +939,11 @@ impl Ctx {
                 policy = Exists::Overwrite;
             }
             if policy == Exists::Ask {
+                seen = seen.guard(&target);
+                // The guard has come a moment later.
+                if Stamp::exact(&target).as_ref() != Some(&seen) {
+                    continue;
+                }
                 let q = self.taken_name(source, old.clone(), verdict)?;
                 let Some(answer) = self.ask_unless(q, |r| r.exists[class] != Exists::Ask)? else { continue };
                 match answer {
@@ -913,7 +965,7 @@ impl Ctx {
                         continue;
                     }
                     Answer::Compare => {
-                        verdict = self.attempt(&source.path, |ctx| compare(ctx, &source.path, &target))?;
+                        verdict = self.attempt(&source.path, |ctx| compare(ctx, &source.path, &target, |_, _| {}))?;
                         continue;
                     }
                     Answer::Append => return Ok(ExistsChoice::Append(target)),
@@ -965,7 +1017,7 @@ impl Ctx {
     fn rename_old(&mut self, old: &Path, name: &str, seen: &Stamp) -> Result<bool, Cancelled> {
         busy::wait(self, old)?;
         // Something else is there now, so it is asked again.
-        if Stamp::of(old).as_ref() != Some(seen) {
+        if !fsutil::still(old, Some(seen)) {
             return Ok(true);
         }
         let new = fs::child(fs::parent(old).unwrap_or(Path::new("")), name);
@@ -1020,7 +1072,7 @@ fn one_file(source: &FileInfo, target: &Path) -> Option<&'static str> {
 }
 
 /// Whether two files have the same contents.
-fn compare(ctx: &mut Ctx, a: &Path, b: &Path) -> Result<Verdict, PumpError> {
+fn compare(ctx: &mut Ctx, a: &Path, b: &Path, mut read: impl FnMut(&mut Ctx, u64)) -> Result<Verdict, PumpError> {
     let open = |p: &Path| File::open(p).map(|f| io::BufReader::with_capacity(256 * 1024, f)).map_err(PumpError::Io);
     let (mut a, mut b) = (open(a)?, open(b)?);
     let mut done = 0;
@@ -1037,6 +1089,7 @@ fn compare(ctx: &mut Ctx, a: &Path, b: &Path) -> Result<Verdict, PumpError> {
         a.consume(n);
         b.consume(n);
         done += n as u64;
+        read(ctx, n as u64);
     }
 }
 
@@ -1066,11 +1119,11 @@ impl Ctx {
         mut seen: Option<Stamp>,
     ) -> Result<Option<PathBuf>, Cancelled> {
         let mut to = to.to_path_buf();
-        let mut _taken = None;
+        let (mut _taken, mut changed) = (None, false);
         loop {
             self.check()?;
-            let there = Stamp::of(&to);
-            if there.is_some() && there != seen {
+            let there = Stamp::exact(&to);
+            if there.is_some() && (changed || there != seen) {
                 let path = match self.resolve_exists(source, to.clone())? {
                     ExistsChoice::Write(p, s) => {
                         seen = s;
@@ -1090,11 +1143,11 @@ impl Ctx {
                     }
                     to = path;
                 }
+                changed = false;
                 continue;
             }
-            let mut changed = false;
             let done = self.attempt_io(&to, || {
-                changed = Stamp::of(&to).is_some_and(|s| Some(s) != seen);
+                changed = Stamp::exact(&to).is_some() && !fsutil::still(&to, seen.as_ref());
                 match &seen {
                     _ if changed => Ok(None),
                     // Only the answer to a question lets a folder go.
@@ -1553,7 +1606,7 @@ fn place_all(ctx: &mut Ctx, pairs: Vec<(PathBuf, PathBuf)>, moving: bool) -> Res
 }
 
 /// Everything is looked at once more: a file that has appeared at an old place is
-/// asked about, a copy that has changed stays.
+/// asked about, a copy that has changed stays, also if this was a moment ago.
 fn take_back(ctx: &mut Ctx, undo: journal::Undo) -> Result<(), Cancelled> {
     if !undo.renames.is_empty() {
         rename_all(ctx, undo.renames.clone())?;
@@ -1567,29 +1620,7 @@ fn take_back(ctx: &mut Ctx, undo: journal::Undo) -> Result<(), Cancelled> {
     if !undo.moves.is_empty() {
         place_all(ctx, undo.moves.clone(), true)?;
     }
-    if !undo.copies.is_empty() {
-        let mode = |p: &Path| if undo.trash && !fs::is_remote(p) { DeleteMode::Trash } else { DeleteMode::Permanent };
-        // A folder with nothing but copies goes as a whole.
-        let ours: HashSet<&Path> = undo.copies.iter().map(|p| &**p).chain(undo.folders.iter().map(|f| &*f.0)).collect();
-        let mut whole: Vec<PathBuf> = Vec::new();
-        for (dir, _) in undo.folders.iter().rev() {
-            if !whole.iter().any(|w| dir.starts_with(w)) && only_these(dir, &ours) {
-                whole.push(dir.clone());
-            }
-        }
-        let rest = undo.copies.iter().filter(|c| !whole.iter().any(|w| c.starts_with(w))).cloned();
-        let all: Vec<PathBuf> = whole.iter().cloned().chain(rest).collect();
-        for trash in [true, false] {
-            let part: Vec<PathBuf> = all.iter().filter(|p| (mode(p) == DeleteMode::Trash) == trash).cloned().collect();
-            if !part.is_empty() {
-                let end = delete_all(ctx, &part, if trash { DeleteMode::Trash } else { DeleteMode::Permanent });
-                for p in part.iter().filter(|p| fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)) {
-                    ctx.remember(Item::new(Did::Deleted, p, Path::new("")));
-                }
-                end?;
-            }
-        }
-    }
+    let taken = take_copies(ctx, &undo)?;
     // The last made ones come first. What is not empty stays.
     for (dir, old) in &undo.folders {
         let empty = fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
@@ -1605,10 +1636,102 @@ fn take_back(ctx: &mut Ctx, undo: journal::Undo) -> Result<(), Cancelled> {
             ctx.remember(Item::new(Did::Renamed, now, old));
         }
     }
-    if ctx.state().errors.is_empty() {
+    // If all copies have stayed, it is not undone.
+    if ctx.state().errors.is_empty() && (taken > 0 || undo.copies.is_empty()) {
         undo.finished();
     }
     Ok(())
+}
+
+/// Deletes the copies that nobody has changed. Returns their number.
+fn take_copies(ctx: &mut Ctx, undo: &journal::Undo) -> Result<usize, Cancelled> {
+    if undo.copies.is_empty() {
+        return Ok(0);
+    }
+    ctx.set_totals(undo.copies.len() as u64, undo.copies.iter().map(|c| c.read).sum());
+    // A folder with nothing but copies goes to the recycle bin as a whole.
+    let ours: HashSet<&Path> = undo.copies.iter().map(|c| &*c.path).chain(undo.folders.iter().map(|f| &*f.0)).collect();
+    let mut whole: Vec<&Path> = Vec::new();
+    for (dir, _) in undo.folders.iter().rev().filter(|f| undo.trash && has_trash(&f.0)) {
+        if !whole.iter().any(|w| dir.starts_with(w)) && only_these(dir, &ours) {
+            whole.push(dir);
+        }
+    }
+    let mut taken = 0;
+    for dir in &whole {
+        let inside: Vec<&journal::Copy> = undo.copies.iter().filter(|c| c.path.starts_with(dir)).collect();
+        let mut seen = Vec::new();
+        for c in &inside {
+            seen.extend(still_ours(ctx, c)?.map(|s| (*c, s)));
+        }
+        // The first ones were looked at some time ago.
+        let as_seen = |c: &journal::Copy, s: &Stamp| Stamp::exact(&c.path).as_ref() == Some(s);
+        let untouched = || seen.iter().all(|(c, s)| as_seen(c, s)) && only_these(dir, &ours);
+        if seen.len() == inside.len() && untouched() {
+            if ctx.attempt_io(dir, || to_trash(dir))?.is_some() {
+                ctx.remember(Item::new(Did::Deleted, dir, Path::new("")));
+                taken += seen.len();
+            }
+            seen.iter().for_each(|_| ctx.finish_file());
+            continue;
+        }
+        for (c, s) in &seen {
+            taken += take_copy(ctx, c, s, true)? as usize;
+        }
+    }
+    for c in undo.copies.iter().filter(|c| !whole.iter().any(|w| c.path.starts_with(w))) {
+        if let Some(s) = still_ours(ctx, c)? {
+            taken += take_copy(ctx, c, &s, undo.trash && has_trash(&c.path))? as usize;
+        }
+    }
+    Ok(taken)
+}
+
+/// How a copy looks if it is still as it was made. Otherwise it stays, and the user
+/// is told why.
+fn still_ours(ctx: &mut Ctx, copy: &journal::Copy) -> Result<Option<Stamp>, Cancelled> {
+    ctx.check()?;
+    ctx.start_file(&copy.path, Path::new(""), copy.read);
+    let seen = Stamp::exact(&copy.path);
+    let why = match copy.look() {
+        Look::Same => None,
+        Look::Left(why) => Some(why),
+        // Only the contents can tell.
+        Look::Unsure(size) => {
+            if copy.read == 0 {
+                ctx.add_totals(0, size);
+            }
+            match compare(ctx, &copy.from, &copy.path, |ctx, n| ctx.add_bytes(n)) {
+                Ok(Verdict::Same) => None,
+                Err(PumpError::Cancelled) => return Err(Cancelled),
+                _ => Some(copy.why_not()),
+            }
+        }
+    };
+    if let Some(why) = why {
+        ctx.omit(why, &copy.path);
+        ctx.skip_file(0);
+        return Ok(None);
+    }
+    Ok(seen)
+}
+
+/// Looks at the copy at the last moment, and once more after every error.
+fn take_copy(ctx: &mut Ctx, copy: &journal::Copy, seen: &Stamp, trash: bool) -> Result<bool, Cancelled> {
+    let path = &copy.path;
+    let left = ctx.attempt_io(path, || match Stamp::exact(path) {
+        Some(now) if now != *seen => Ok(Some(journal::CHANGED)),
+        None if fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => Ok(Some(journal::GONE)),
+        _ if trash => to_trash(path).map(|()| None),
+        _ => fsutil::remove_file(path).map(|()| None),
+    })?;
+    match left {
+        Some(None) => ctx.remember(Item::new(Did::Deleted, path, Path::new(""))),
+        Some(Some(why)) => ctx.omit(why, path),
+        None => {}
+    }
+    ctx.finish_file();
+    Ok(left == Some(None))
 }
 
 /// Whether there is nothing else in the folder.
@@ -2035,7 +2158,7 @@ pub fn enter(ctx: &mut Ctx, src: &FileInfo, to: &Path, top: bool, early: bool) -
             if early {
                 return Ok(None);
             }
-            match make_way(ctx, src, old, &Stamp::new(&meta))? {
+            match make_way(ctx, src, old, &Stamp::new(&meta).of_file(&to).guard(&to))? {
                 Some(new) => to = new,
                 None => return Ok(None),
             }
@@ -2185,17 +2308,22 @@ enum Linked {
 fn copy_link(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool) -> Result<Linked, Cancelled> {
     ctx.start_file(src, to, 0);
     let time = fs::symlink_metadata(src).and_then(|m| m.modified()).ok();
-    let (to, folder, replaced) = match ctx.resolve_exists(&FileInfo::new(src, Thing::Link, 0, time), to.to_path_buf())? {
-        ExistsChoice::Write(p, seen) => {
-            let folder = seen.as_ref().is_some_and(|s| s.is_dir());
-            (p, folder, seen.is_some())
-        }
-        _ => {
-            ctx.skip_file(0);
-            return Ok(Linked::Done(false));
+    let (to, folder, replaced, _taken) = loop {
+        match ctx.resolve_exists(&FileInfo::new(src, Thing::Link, 0, time), to.to_path_buf())? {
+            ExistsChoice::Write(p, seen) => {
+                let (taken, _) = busy::take(ctx, &p)?;
+                // If something else is there now, it is asked again.
+                if fsutil::still(&p, seen.as_ref()) {
+                    let folder = seen.as_ref().is_some_and(|s| s.is_dir());
+                    break (p, folder, seen.is_some(), taken);
+                }
+            }
+            _ => {
+                ctx.skip_file(0);
+                return Ok(Linked::Done(false));
+            }
         }
     };
-    let (_taken, _) = busy::take(ctx, &to)?;
     loop {
         let e = match put_link(src, &to, moving, folder) {
             Ok(None) => break,
@@ -2298,7 +2426,10 @@ fn give_file(
         };
         // Another file has got the name a moment ago, maybe in another operation.
         let (taken, waited) = busy::take(ctx, &path)?;
-        if !waited && (append || Stamp::of(&path) == seen) {
+        // A file that is only renamed takes the place now, others look once more then.
+        let renames = moving && !append && crew.renames.get() && !fs::is_remote(src) && !fs::is_remote(&path);
+        let same = || if renames { fsutil::still(&path, seen.as_ref()) } else { Stamp::exact(&path) == seen };
+        if !waited && (append || same()) {
             break (path, seen, append, taken);
         }
     };
@@ -2333,6 +2464,15 @@ fn give_file(
     (crew.give)(ctx, Step { src: src.to_path_buf(), size, what, folder })
 }
 
+/// Files of this size go to another computer under another name until they are complete:
+/// a lost connection would leave a part of them that looks like the whole file.
+const WHOLE: u64 = 256 * 1024;
+
+/// Nothing is left of an unfinished copy.
+fn swept(copy: &Path) -> bool {
+    fs::remove_file(copy).is_ok() || fs::symlink_metadata(copy).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
 /// The old file stays until the new one is complete.
 fn copy_file(
     ctx: &mut Ctx,
@@ -2347,27 +2487,41 @@ fn copy_file(
     ctx.doing = (src.to_path_buf(), to.to_path_buf());
     let replaced = seen.is_some();
     let mut before = None;
+    let mut rest: Option<PathBuf> = None;
     let done = ctx.attempt(src, |ctx| {
         ctx.restart_file();
+        rest = rest.take().filter(|r| !swept(r));
         before = Stamp::of(src);
-        if moving && fs::is_remote(src) && Stamp::of(to) == seen && fs::rename(src, to).is_ok() {
+        if moving && fs::is_remote(src) && fsutil::still(to, seen.as_ref()) && fs::rename(src, to).is_ok() {
             ctx.add_bytes(size);
             return Ok(None);
         }
-        if seen.is_none() {
+        if seen.is_none() && !(fs::is_remote(to) && size >= WHOLE) {
             match fsutil::copy_new(ctx, src, to, meta) {
                 // Something has appeared there. It will be asked about.
                 Err(PumpError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 r => return r.and_then(|()| finish_copy(ctx, src, to, to)).map(|()| None),
             }
-        } else {
+        } else if seen.is_some() {
             fsutil::check_replace(to).map_err(PumpError::Io)?;
         }
         let new = fsutil::aside(to);
-        fsutil::copy_new(ctx, src, &new, meta)?;
+        let copied = fsutil::copy_new(ctx, src, &new, meta);
+        if copied.is_err() && fs::is_remote(&new) && !swept(&new) {
+            rest = Some(new.clone());
+        }
+        copied?;
+        // The files of Windows have no rights of their own for a server.
+        if seen.is_some() && meta.mode().is_none() {
+            fsutil::keep_mode(to, &new);
+        }
         finish_copy(ctx, src, &new, to)?;
         Ok(Some(new))
-    })?;
+    });
+    if let Some(r) = rest.filter(|r| !swept(r)) {
+        ctx.note(format!("{}: {}", tr("An unfinished copy could not be deleted"), fs::show(&r)));
+    }
+    let done = done?;
     let settled = match done {
         None => None,
         Some(None) => Some(to.to_path_buf()),
@@ -2381,7 +2535,10 @@ fn copy_file(
     ctx.finish_file();
     ctx.placed(src, &to);
     let stamp = Some(journal::stamp(meta.len(), meta.modified().ok()));
-    let copied = Item { stamp, replaced, ..Item::new(Did::Copied, src, &to) };
+    // Only this kind of copies can be taken back.
+    let wanted = ctx.shared.remember && !moving && !replaced;
+    let changed = wanted.then(|| fsutil::own_change_time(&to)).flatten();
+    let copied = Item { stamp, changed, replaced, ..Item::new(Did::Copied, src, &to) };
     if !moving {
         ctx.remember(copied);
         return Ok(true);
@@ -2461,6 +2618,33 @@ fn fixed() -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, tr(text))
 }
 
+/// What the recycle bin has said, which is not meant for a user.
+#[derive(Debug)]
+struct NotInTrash(String);
+
+impl std::fmt::Display for NotInTrash {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&tr("It could not be moved to the recycle bin"))
+    }
+}
+impl std::error::Error for NotInTrash {}
+
+pub(crate) fn not_in_trash<'a>(e: &'a (dyn std::error::Error + Send + Sync + 'static)) -> Option<&'a str> {
+    e.downcast_ref::<NotInTrash>().map(|e| &*e.0)
+}
+
+fn to_trash(path: &Path) -> io::Result<()> {
+    // The usual message for what is not there.
+    fs::symlink_metadata(path)?;
+    trash::delete(path).map_err(|e| match e {
+        // An error of Windows itself has a number that is known.
+        #[cfg(windows)]
+        trash::Error::Os { code, .. } if (code as u32) >> 16 == 0x8007 => io::Error::from_raw_os_error(code & 0xffff),
+        trash::Error::Os { description, .. } | trash::Error::Unknown { description } => io::Error::other(NotInTrash(description)),
+        e => io::Error::other(NotInTrash(e.to_string())),
+    })
+}
+
 fn delete_all(ctx: &mut Ctx, paths: &[PathBuf], mode: DeleteMode) -> Result<(), Cancelled> {
     // Other computers have no recycle bin; the question has told that.
     if let Some(p) = paths.iter().find(|p| fs::is_fixed(p)) {
@@ -2473,7 +2657,7 @@ fn delete_all(ctx: &mut Ctx, paths: &[PathBuf], mode: DeleteMode) -> Result<(), 
         for p in paths {
             ctx.check()?;
             ctx.start_file(p, Path::new(""), 0);
-            ctx.attempt_io(p, || trash::delete(p).map_err(|e| io::Error::other(e.to_string())))?;
+            ctx.attempt_io(p, || to_trash(p))?;
             ctx.finish_file();
         }
         return Ok(());
@@ -2924,8 +3108,8 @@ fn sync_delete(
             return Ok(());
         }
         ctx.attempt_io(path, || fsutil::remove_dir(path))?
-    } else if trash && !fs::is_remote(path) {
-        ctx.attempt_io(path, || trash::delete(path).map_err(|e| io::Error::other(e.to_string())))?
+    } else if trash && has_trash(path) {
+        ctx.attempt_io(path, || to_trash(path))?
     } else {
         ctx.attempt_io(path, || fsutil::remove_file(path))?
     };
@@ -3018,6 +3202,131 @@ mod tests {
             assert_eq!(describe(&busy), "The file is used by another program (code 32)");
             let full = describe_fully(Path::new("x"), &busy);
             assert!(full.starts_with("The file is used by another program (code 32)\nMessage of the system: "), "{full}");
+        }
+    }
+
+    /// Flash drives have no recycle bin: the copies are deleted, and the question tells it.
+    #[test]
+    fn copies_are_taken_back_without_a_recycle_bin() {
+        assert!(has_trash(Path::new(env!("CARGO_MANIFEST_DIR"))) && !has_trash(&fs::phone_root("p")));
+        assert!(!cfg!(windows) || !has_trash(Path::new(r"\\nas\music")));
+        let t = tempfile::tempdir().unwrap();
+        let (from, place) = (t.path().join("s"), t.path().join("like-a-stick"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(place.join("s")).unwrap();
+        let mut items = vec![Item::new(Did::Folder, &from, &place.join("s"))];
+        for name in ["a", "b"] {
+            std::fs::write(from.join(name), name).unwrap();
+            let to = place.join("s").join(name);
+            std::fs::write(&to, name).unwrap();
+            let mut i = Item::new(Did::Copied, &from.join(name), &to);
+            i.stamp = Some(journal::stamp(1, std::fs::metadata(&to).unwrap().modified().ok()));
+            i.changed = fsutil::change_time(&to);
+            items.push(i);
+        }
+        let record = journal::Record {
+            file: t.path().join("none"),
+            time: 0,
+            kind: journal::Kind::Copy,
+            title: String::new(),
+            from: from.clone(),
+            count: 1,
+            to: place.clone(),
+            end: journal::End::Done,
+            done: 2,
+            skipped: 0,
+            failed: 0,
+            options: Default::default(),
+            notes: Vec::new(),
+            cut: false,
+            undone: false,
+        };
+        let undo = journal::undo(&record, &items, true).unwrap();
+        assert!(undo.copies.len() == 2 && undo.text().contains("Copies that will be deleted"), "{}", undo.text());
+        let p = Op::spawn(Job::Undo(undo)).wait();
+        assert!(p.errors.is_empty() && p.notes.is_empty(), "{p:?}");
+        assert!(std::fs::read_dir(&place).unwrap().next().is_none() && from.join("a").exists());
+    }
+
+    /// Other contents of the same size under the old date are noticed also where the
+    /// file system does not tell. They may come during the question or the work.
+    #[test]
+    fn a_secret_change_is_asked_about() {
+        let t = tempfile::tempdir().unwrap();
+        let swap = |path: &Path, text: &str| {
+            let time = std::fs::metadata(path).unwrap().modified().unwrap();
+            std::fs::write(path, text).unwrap();
+            fs::set_modified(path, time).unwrap();
+        };
+        let pack = |from: &Path, to: &Path| Job::Pack {
+            sources: vec![from.into()],
+            target: to.into(),
+            prefix: String::new(),
+            options: Default::default(),
+            moving: false,
+        };
+        let copy = |from: &Path, to: &Path, moving| Job::Copy {
+            sources: vec![from.into()],
+            dest: to.parent().unwrap().into(),
+            rename: None,
+            exists: Exists::Ask,
+            moving,
+            options: Default::default(),
+        };
+        for (i, kind) in ["like-fat", "like-far"].into_iter().enumerate() {
+            for how in ["copy", "move", "pack"] {
+                for when in ["never", "during the question", "during the work"] {
+                    // It takes no time within a drive.
+                    if how == "move" && when == "during the work" {
+                        continue;
+                    }
+                    let dir = t.path().join(format!("{i} {how} {when}")).join(kind);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let name = if how == "pack" { "a.7z" } else { "a" };
+                    let (from, to) = (dir.parent().unwrap().join(name), dir.join(name));
+                    std::fs::write(&from, "NEW1").unwrap();
+                    std::fs::write(&to, "OLD1").unwrap();
+                    let op = Op::spawn(if how == "pack" { pack(&from, &to) } else { copy(&from, &to, how == "move") });
+                    let mut asked = 0;
+                    let p = loop {
+                        let s = op.snapshot();
+                        if s.phase == Phase::Finished {
+                            break s;
+                        }
+                        if s.question.is_none() {
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        asked += 1;
+                        // A user needs more than that.
+                        std::thread::sleep(Duration::from_millis(100));
+                        if asked == 1 && when == "during the question" {
+                            swap(&to, "EDIT");
+                        }
+                        let pause = asked == 1 && when == "during the work";
+                        if pause {
+                            op.set_paused(true);
+                        }
+                        op.answer(Answer::Exists(if asked == 1 { Exists::Overwrite } else { Exists::Skip }, false));
+                        if pause {
+                            std::thread::sleep(Duration::from_millis(50));
+                            swap(&to, "EDIT");
+                            op.set_paused(false);
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    };
+                    let text = std::fs::read(&to).unwrap();
+                    let about = format!("{kind}, {how}, {when}: asked {asked}, {p:?}");
+                    if when == "never" {
+                        assert!(asked == 1 && p.errors.is_empty() && text != b"OLD1", "{about}");
+                        continue;
+                    }
+                    // A finished archive cannot be asked about, it is an error.
+                    assert!(if how == "pack" { p.errors.len() == 1 } else { asked == 2 && p.errors.is_empty() }, "{about}");
+                    assert!(text == b"EDIT" && from.exists(), "{about}");
+                    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{about}");
+                }
+            }
         }
     }
 

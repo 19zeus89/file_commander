@@ -6,7 +6,7 @@ use commander_core::detect::{self, Look};
 use commander_core::{Entry, Kind};
 use commander_ui::{FileIcon, Panels};
 use slint::{ComponentHandle, Image, Timer, TimerMode};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
@@ -38,10 +38,13 @@ pub fn key(e: &Entry, on_disk: bool) -> String {
 }
 
 /// Not if the file would have to be downloaded first.
-fn can_look(e: &Entry) -> bool {
+pub fn is_here(e: &Entry) -> bool {
     const AWAY: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
-    let own = OWN.contains(&e.ext().to_lowercase().as_str());
-    !own && !(cfg!(windows) && e.attrs & AWAY != 0) && !commander_core::fs::is_remote(&e.path)
+    !(cfg!(windows) && e.attrs & AWAY != 0) && !commander_core::fs::is_remote(&e.path)
+}
+
+fn can_look(e: &Entry) -> bool {
+    !OWN.contains(&e.ext().to_lowercase().as_str()) && is_here(e)
 }
 
 /// These have a picture inside or lead to something that has it.
@@ -127,11 +130,10 @@ pub struct Icons {
     /// and the path. `None` if the name is right or while nobody has looked.
     found: RefCell<HashMap<String, Option<String>>>,
     queue: std::cell::OnceCell<Queue>,
-    /// Answers of the system; `None` while there is no answer or no icon.
-    known: RefCell<HashMap<String, Option<Image>>>,
+    /// Answers of the system for a side in pixels; `None` while there is no answer or
+    /// no icon.
+    known: RefCell<HashMap<(String, usize), Option<Image>>>,
     library: RefCell<HashMap<String, Image>>,
-    /// The side of the icons in pixels of the screen.
-    side: Cell<usize>,
     redraw: Timer,
     #[cfg(windows)]
     worker: std::cell::OnceCell<std::sync::mpsc::Sender<(String, usize)>>,
@@ -192,20 +194,21 @@ impl Icons {
     /// Asks the system in the background if it has not been asked yet.
     fn system(&self, key: &str, side: usize) -> Option<Image> {
         let mut known = self.known.borrow_mut();
-        if self.side.replace(side) != side || known.len() > LIMIT {
+        if known.len() > LIMIT {
             known.clear();
         }
-        if let Some(image) = known.get(key) {
+        let id = (key.to_string(), side);
+        if let Some(image) = known.get(&id) {
             return image.clone();
         }
-        known.insert(key.into(), None);
+        known.insert(id, None);
         self.ask(key, side);
         None
     }
 
     /// Icons of single files may have changed.
     pub fn forget_files(&self) {
-        self.known.borrow_mut().retain(|k, _| k.contains('*') || k.ends_with('/'));
+        self.known.borrow_mut().retain(|(k, _), _| k.contains('*') || k.ends_with('/'));
     }
 
     #[cfg(not(windows))]
@@ -223,19 +226,15 @@ impl Icons {
 
     #[cfg(windows)]
     fn answer(&self, app: &Rc<App>, key: String, side: usize, picture: crate::shell::Picture) {
-        // The window has moved to a screen of another scale in the meantime.
-        if side != self.side.get() {
-            return;
-        }
         use slint::{Rgba8Pixel, SharedPixelBuffer};
-        let side = picture.side as u32;
-        let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&picture.rgba, side, side);
-        self.known.borrow_mut().insert(key, Some(Image::from_rgba8(pixels)));
+        let own = picture.side as u32;
+        let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&picture.rgba, own, own);
+        self.known.borrow_mut().insert((key, side), Some(Image::from_rgba8(pixels)));
         self.show(app);
     }
 
     /// Several answers are shown together.
-    fn show(&self, app: &Rc<App>) {
+    pub fn show(&self, app: &Rc<App>) {
         if self.redraw.running() {
             return;
         }

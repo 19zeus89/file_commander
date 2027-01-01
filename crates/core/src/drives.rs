@@ -93,22 +93,48 @@ pub fn list() -> Vec<Drive> {
     out
 }
 
-/// Whether a file is on another computer. Nobody has to answer for that.
+/// What Windows calls the drive of a path. Nobody has to answer for that.
 #[cfg(windows)]
-pub fn is_network(path: &Path) -> bool {
+fn drive_type(path: &Path) -> Option<u32> {
     use std::path::{Component, Prefix};
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
-    const REMOTE: u32 = 4;
-    let Some(Component::Prefix(prefix)) = path.components().next() else { return false };
+    let Some(Component::Prefix(prefix)) = path.components().next() else { return None };
     match prefix.kind() {
         Prefix::Disk(c) | Prefix::VerbatimDisk(c) => {
             let root = [c as u16, b':' as u16, b'\\' as u16, 0];
-            unsafe { GetDriveTypeW(root.as_ptr()) == REMOTE }
+            // SAFETY: the name has its end.
+            Some(unsafe { GetDriveTypeW(root.as_ptr()) })
         }
-        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
-        _ => false,
+        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => Some(NETWORK),
+        _ => None,
     }
 }
+
+#[cfg(windows)]
+const NETWORK: u32 = 4;
+
+/// Whether a file is on another computer.
+#[cfg(windows)]
+pub fn is_network(path: &Path) -> bool {
+    drive_type(path) == Some(NETWORK)
+}
+
+/// Whether something that is deleted here can go to a recycle bin. Windows has none
+/// on flash drives and on other computers.
+pub fn has_trash(path: &Path) -> bool {
+    #[cfg(test)]
+    if path.to_string_lossy().contains("like-a-stick") {
+        return false;
+    }
+    #[cfg(windows)]
+    if drive_type(path).is_some_and(|t| t != FIXED) {
+        return false;
+    }
+    !crate::fs::is_remote(path)
+}
+
+#[cfg(windows)]
+const FIXED: u32 = 3;
 
 #[cfg(not(windows))]
 pub fn is_network(_: &Path) -> bool {

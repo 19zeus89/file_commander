@@ -32,6 +32,37 @@ pub enum Whose<'a> {
     Path(&'a str),
 }
 
+/// Every thread that asks the system has to begin with this.
+pub fn begin_thread() {
+    // SAFETY: the thread is ours and lives as long as the program.
+    unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+}
+
+/// What the system shows for a file instead of an icon, `None` if it has nothing. It
+/// keeps these pictures, so the next time is quick.
+pub fn thumbnail(path: &std::path::Path, side: u32) -> Option<crate::thumbs::Small> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_THUMBNAILONLY};
+    let size = SIZE { cx: side as i32, cy: side as i32 };
+    // SAFETY: plain calls; the picture is ours and is released by `Bitmap`.
+    let bitmap = unsafe {
+        let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+        Bitmap(item.GetImage(size, SIIGBF_THUMBNAILONLY).ok()?.0)
+    };
+    let (width, height) = bitmap.size()?;
+    let mut rgba = bitmap.pixels(width, height)?;
+    // Pictures that are not transparent often have nothing where the opacity would be.
+    let opaque = rgba.iter().skip(3).step_by(4).all(|a| *a == 0);
+    for p in rgba.chunks_exact_mut(4) {
+        p.swap(0, 2);
+        if opaque {
+            p[3] = 255;
+        }
+    }
+    Some(crate::thumbs::Small { width: width as u32, height: height as u32, rgba })
+}
+
 /// Asks the system; belongs to one thread.
 pub struct Shell {
     /// The number of the blank page that unknown files get.
@@ -40,8 +71,7 @@ pub struct Shell {
 
 impl Shell {
     pub fn new() -> Shell {
-        // SAFETY: the thread is ours and lives as long as the program.
-        unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        begin_thread();
         let mut shell = Shell { unknown: -1 };
         if let Some((icon, index)) = shell.ask(Whose::Type("no-such-type-of-files"), 0) {
             drop(icon);

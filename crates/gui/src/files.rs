@@ -5,6 +5,7 @@ use crate::dialogs::Dialog;
 use crate::viewer::{Item, Series};
 use commander_core::archive::{self, PackOptions};
 use commander_core::checksum::Algo;
+use commander_core::drives::has_trash;
 use commander_core::filter::{self, CopyOptions};
 use commander_core::listing;
 use commander_core::ops::{self, AttrChange, DeleteMode, Exists, Job, Op};
@@ -163,8 +164,9 @@ impl App {
         if targets.is_empty() {
             return self.toast(tr("No files are selected"));
         }
-        let to = self.location(if same_panel { side } else { 1 - side });
-        self.transfer(self.location(side), targets, to, moving, same_panel);
+        let from = self.with_tab(side, |t| t.place());
+        let to = if same_panel { from.clone() } else { self.location(1 - side) };
+        self.transfer(from, targets, to, moving, same_panel);
     }
 
     /// Copies, extracts or packs, depending on where the files are and go.
@@ -328,8 +330,9 @@ impl App {
             return self.make_dir_packed(side);
         }
         let base = self.work_dir();
+        // In the tree it is the folder that the new one will be in.
         let name = self.with_tab(side, |t| {
-            t.current().filter(|e| !e.is_parent()).map(|e| e.stem().to_string())
+            t.current().filter(|e| !e.is_parent() && !t.is_tree()).map(|e| e.stem().to_string())
         });
         // The name, the switch, the lines and what a bar means in them.
         Dialog::new(tr("New folder"))
@@ -512,8 +515,8 @@ impl App {
             let set = &self.cfg.borrow().settings;
             (set.delete_to_trash != other, set.confirm_delete)
         };
-        // Another computer has no recycle bin that we could use.
-        let trash = trash && !targets.iter().any(|e| fs::is_remote(&e.path));
+        let no_bin = trash && !wipe && !targets.iter().all(|e| has_trash(&e.path));
+        let trash = trash && !no_bin;
         let mode = match (wipe, trash) {
             (true, _) => DeleteMode::Wipe,
             (_, true) => DeleteMode::Trash,
@@ -529,12 +532,15 @@ impl App {
             DeleteMode::Permanent => tr("Delete permanently?"),
             DeleteMode::Wipe => tr("Overwrite and delete permanently?"),
         };
+        let mut text = names(&targets, &location);
+        if targets.len() > 1 {
+            text = format!("{}\n\n{text}", what(&targets));
+        }
+        if no_bin {
+            text += &format!("\n\n{}", tr("There is no recycle bin in this place"));
+        }
         Dialog::new(title)
-            .message(if targets.len() > 1 {
-                format!("{}\n\n{}", what(&targets), names(&targets, &location))
-            } else {
-                names(&targets, &location)
-            })
+            .message(text)
             .danger(mode != DeleteMode::Trash)
             .buttons(&["Delete", "Cancel"])
             .accept(self, move |app, _| app.start_job(job, false));
@@ -622,7 +628,7 @@ impl App {
         if targets.is_empty() {
             return self.toast(tr("No files are selected"));
         }
-        let base = self.work_dir();
+        let base = self.with_tab(side, |t| t.place()).work_dir();
         let name = match &targets[..] {
             [one] => one.name.clone(),
             _ => self.location(side).title().trim_end_matches([':', '\\', '/']).to_string(),

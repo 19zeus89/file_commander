@@ -60,10 +60,12 @@ commands! {
 
     "Find", "Search for files", "Alt+F7", "Alt+?";
     "Hotlist", "Directory hotlist", "Ctrl+\\", "Ctrl+D";
+    "Workspaces", "Workspaces", "Alt+W";
     "DirHistory", "Directory history", "Alt+H";
     "CommandHistory", "Command history", "Alt+F8";
     "History", "History of operations";
     "Filter", "Quick filter", "Ctrl+F";
+    "FilterKind", "Filter by type";
     "QuickSearch", "Quick search", "Ctrl+S", "Alt+S";
     "QuickView", "Quick view", "Ctrl+Q";
     "Swap", "Swap panels", "Ctrl+U";
@@ -112,7 +114,7 @@ pub const MORE_KEYS: &[(&str, &str)] = &[
 ];
 
 const PANEL_MENU: &[&str] = &[
-    "Mode", "-", "SortName", "SortExt", "SortSize", "SortDate", "-", "Filter", "Flat", "Hidden",
+    "Mode", "-", "SortName", "SortExt", "SortSize", "SortDate", "-", "Filter", "FilterKind", "Flat", "Hidden",
     "-", "Drives", "Refresh",
 ];
 
@@ -123,7 +125,7 @@ pub const MENUS: &[(&str, &[&str])] = &[
         "Properties", "-", "SelectGroup", "UnselectGroup", "Invert", "SelectAll", "-", "Quit",
     ]),
     ("Command", &[
-        "Find", "Hotlist", "DirHistory", "CommandHistory", "History", "-", "Swap", "SameDir", "CompareDirs",
+        "Find", "Hotlist", "Workspaces", "DirHistory", "CommandHistory", "History", "-", "Swap", "SameDir", "CompareDirs",
         "QuickView", "Screen", "-", "NewTab", "CloseTab", "NextTab",
     ]),
     ("Tools", TOOLS),

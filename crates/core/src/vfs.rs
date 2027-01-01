@@ -1,6 +1,6 @@
 use crate::archive;
-use crate::entry::Entry;
-use crate::{fs, network};
+use crate::entry::{self, Entry};
+use crate::{drives, fs, network};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -144,7 +144,7 @@ pub fn list(loc: &Location, flat: bool, cancel: &AtomicBool) -> io::Result<Vec<E
         out.push(Entry::parent(PathBuf::from("..")));
     }
     match loc {
-        Location::Local(dir) if flat => list_flat(dir, dir, false, &mut out, cancel)?,
+        Location::Local(dir) if flat => list_flat(dir, dir, (false, false), &mut out, cancel)?,
         Location::Local(dir) => {
             for item in fs::read_dir(dir)? {
                 if cancel.load(Ordering::Relaxed) {
@@ -166,7 +166,7 @@ pub fn list(loc: &Location, flat: bool, cancel: &AtomicBool) -> io::Result<Vec<E
         Location::Results { items, .. } => {
             // The user has looked for them, so they are always shown.
             let found = items.iter().filter_map(|p| Entry::from_path(p).ok());
-            out.extend(found.map(|e| Entry { hidden: false, ..e }));
+            out.extend(found.map(|e| Entry { hidden: false, dotted: false, ..e }));
         }
     }
     Ok(out)
@@ -180,7 +180,7 @@ pub fn last_archive(file: &Path, inner: &str) -> io::Result<PathBuf> {
 fn list_flat(
     root: &Path,
     dir: &Path,
-    hidden: bool,
+    above: (bool, bool),
     out: &mut Vec<Entry>,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
@@ -198,12 +198,13 @@ fn list_flat(
         let path = item.path();
         if meta.is_dir() && !meta.file_type().is_symlink() {
             // What is inside of a hidden directory is hidden with it.
-            let hidden = hidden || crate::entry::is_hidden(&path, &meta);
-            list_flat(root, &path, hidden, out, cancel)?;
+            let here = (above.0 || entry::marked_hidden(&meta), above.1 || entry::is_dotted(&path));
+            list_flat(root, &path, here, out, cancel)?;
         } else {
             let name = fs::show_name(path.strip_prefix(root).unwrap_or(&path).as_os_str());
             let mut e = Entry::from_item(&item, &meta, Some(name));
-            e.hidden |= hidden;
+            e.hidden |= above.0;
+            e.dotted |= above.1;
             out.push(e);
         }
     }
@@ -266,18 +267,58 @@ fn expand_vars(text: &str) -> String {
     .into_owned()
 }
 
+/// The place that a tab had. If it is not there now, it may come back: a drive that
+/// is not connected yet, a folder that has another name for a while. So no other
+/// folder gets its place.
+pub fn remembered(path: &Path) -> Location {
+    match locate(path) {
+        Location::Local(near) if near != path => Location::Local(path.to_path_buf()),
+        place => place,
+    }
+}
+
 /// Opens a directory or an archive by path, falling back to the nearest
 /// existing parent (the directory may have been deleted meanwhile).
 ///
-/// The directories of other computers are not looked at: this has to be quick.
+/// The directories of other computers are not looked at: this has to be quick, and
+/// one that cannot be reached has to be told as such.
 pub fn locate(path: &Path) -> Location {
     let remote = fs::is_remote(path);
-    if remote && !path.ancestors().any(archive::is_archive) || network::place(path).is_some() {
+    let far = remote || drives::is_network(path);
+    if far && !path.ancestors().any(archive::is_archive) || network::place(path).is_some() {
         return Location::Local(path.to_path_buf());
     }
+    seek(path, |p| !remote && p.is_dir())
+}
+
+/// The same, but other computers are asked, too. This may take long, so it is not for
+/// the thread of the window.
+pub fn nearest(path: &Path) -> Location {
+    seek(path, |p| network::place(p).is_none() && fs::metadata(p).is_ok_and(|m| m.is_dir()))
+}
+
+/// Out of a folder that cannot be shown, to the nearest one above it that can be read. It
+/// may be there itself, but closed to this user. This may take long, too.
+pub fn way_out(from: &Location) -> Location {
+    let dir = from.work_dir();
+    let up = from.local().and_then(|d| d.parent()).unwrap_or(&dir);
+    seek(up, |p| network::place(p).is_none() && fs::read_dir(p).is_ok())
+}
+
+/// A folder of the network cannot be shown, but perhaps the nearest one above it can.
+/// The name is for the cursor: it may have been a file.
+pub fn above(target: &Location, near: Option<Location>) -> Option<(Location, Option<String>)> {
+    let dir = target.local().filter(|d| drives::is_network(d))?;
+    let near = near.filter(|n| n != target && dir.starts_with(n.work_dir()))?;
+    let name = target.parent().filter(|(up, _)| *up == near).map(|(_, name)| name);
+    Some((near, name))
+}
+
+fn seek(path: &Path, is_dir: impl Fn(&Path) -> bool) -> Location {
+    let remote = fs::is_remote(path);
     let mut p = path;
     loop {
-        if !remote && p.is_dir() {
+        if is_dir(p) {
             return Location::Local(p.to_path_buf());
         }
         if archive::is_archive(p) && (remote || p.is_file()) {
@@ -299,9 +340,43 @@ pub fn locate(path: &Path) -> Location {
     }
 }
 
+/// A path that the program was started with: a file stands for its folder.
+pub fn given(path: PathBuf) -> PathBuf {
+    let near = || match nearest(&path) {
+        Location::Local(near) if path.is_file() => Some(near),
+        _ => None,
+    };
+    if fs::is_remote(&path) { None } else { near() }.unwrap_or(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places_at_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        std::fs::write(p("a.txt"), "a").unwrap();
+        std::fs::write(p("b.zip"), "b").unwrap();
+        assert_eq!(given(p("a.txt")), dir.path());
+        for same in [p("b.zip"), p("b.zip/docs"), p("missing"), dir.path().into(), "ssh://nas/a.txt".into()] {
+            assert_eq!(given(same.clone()), same);
+        }
+        for d in [p(""), p("missing/more"), p("a.txt/more")] {
+            assert_eq!(nearest(&d).work_dir(), dir.path());
+        }
+        assert_eq!(remembered(&p("missing/deep")), Location::Local(p("missing/deep")));
+        // The way out leads up, even if the folder is there: it may be closed.
+        std::fs::create_dir(p("closed")).unwrap();
+        for d in [p("closed"), p("closed/more"), p("missing/more")] {
+            let up = if d == p("closed/more") { p("closed") } else { dir.path().into() };
+            assert_eq!(way_out(&Location::Local(d)), Location::Local(up));
+        }
+        let gone = Location::Archive { file: p("gone.zip"), inner: "docs".into() };
+        assert_eq!(way_out(&gone), Location::Local(dir.path().into()));
+        assert!(remembered(&p("b.zip/docs")).is_archive());
+    }
 
     #[test]
     fn user_input() {

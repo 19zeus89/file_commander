@@ -2,7 +2,7 @@
 //! wide its letters are, and what has to go into a PDF document.
 
 use fontdb::{Database, Source, Style, ID};
-use harfrust::{Direction, FontRef, ShapeOptions, ShaperData, UnicodeBuffer};
+use harfrust::{Direction, Feature, FontRef, ShapeOptions, ShaperData, Tag, UnicodeBuffer};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fs::File;
@@ -131,6 +131,8 @@ pub struct Face {
     pub thicken: bool,
     pub slant: bool,
     shaper: OnceCell<Option<ShaperData>>,
+    /// How much nearer to each other two letters stand, if it was asked for.
+    pairs: RefCell<HashMap<(char, char), f32>>,
 }
 
 /// Movements of glyphs are counted in this part of the size of a font.
@@ -139,7 +141,7 @@ pub const MOVED: f32 = 1.0 / 64.0;
 impl Face {
     /// Puts letters together that change with their neighbours, as in Arabic.
     /// The glyphs come in the order they are drawn in.
-    fn shape(&self, text: &str, backwards: bool) -> Option<Vec<Letter>> {
+    fn shape(&self, text: &str, backwards: bool, features: &[Feature]) -> Option<Vec<Letter>> {
         let font = FontRef::from_index(&self.data, self.index).ok()?;
         let data = self.shaper.get_or_init(|| Some(ShaperData::new(&font))).as_ref()?;
         let shaper = data.shaper(&font).build();
@@ -147,7 +149,7 @@ impl Face {
         buffer.push_str(text);
         buffer.set_direction(if backwards { Direction::RightToLeft } else { Direction::LeftToRight });
         buffer.guess_segment_properties();
-        let glyphs = shaper.shape(buffer, ShapeOptions::new());
+        let glyphs = shaper.shape(buffer, ShapeOptions::new().features(features));
         let moved = |v: i32| (v as f32 / self.unit / MOVED).round().clamp(-127.0, 127.0) as i8;
         let letter = |(info, place): (&harfrust::GlyphInfo, &harfrust::GlyphPosition)| Letter {
             c: text.get(info.cluster as usize..).and_then(|t| t.chars().next()).unwrap_or(' '),
@@ -156,6 +158,23 @@ impl Face {
             width: place.x_advance as f32 / self.unit,
         };
         Some(glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()).map(letter).collect())
+    }
+
+    /// What is added to the width of a letter before another one, as in "AV".
+    pub fn kern(&self, a: char, b: char) -> f32 {
+        if let Some(known) = self.pairs.borrow().get(&(a, b)) {
+            return *known;
+        }
+        let alone = ["liga", "clig", "calt"].map(|n| Feature::new(Tag::new(n.as_bytes().try_into().unwrap_or(b"liga")), 0, ..));
+        let change = self.shape(&format!("{a}{b}"), false, &alone).and_then(|pair| match pair[..] {
+            [first, second] if self.glyph(a)?.0 == first.glyph && self.glyph(b)?.0 == second.glyph => {
+                Some(first.width - self.advance(first.glyph))
+            }
+            _ => None,
+        });
+        let change = change.unwrap_or(0.0);
+        self.pairs.borrow_mut().insert((a, b), change);
+        change
     }
 
     /// The number of the glyph and its width.
@@ -378,6 +397,7 @@ impl Fonts {
             slant: italic && info.style == Style::Normal,
             data,
             shaper: OnceCell::new(),
+            pairs: Default::default(),
         });
         faces.push(new.clone());
         Some(new)
@@ -430,7 +450,7 @@ impl Fonts {
                 _ => parts.push((face, c.to_string())),
             }
         }
-        let shape = |(face, text): (Rc<Face>, String)| face.shape(&text, backwards).map(|l| (face, l));
+        let shape = |(face, text): (Rc<Face>, String)| face.shape(&text, backwards, &[]).map(|l| (face, l));
         parts.into_iter().filter_map(shape).collect()
     }
 
@@ -483,6 +503,16 @@ mod tests {
         assert!(Rc::ptr_eq(&a, &fonts.face(" there is no such font", false, false).unwrap()));
         let parts = fonts.letters(&a, "a\u{200b}b", false, false);
         assert_eq!(parts[0].1.len(), 2);
+    }
+
+    #[test]
+    fn letters_stand_nearer() {
+        // There are fonts without it, so only the direction is sure.
+        let face = Fonts::default().face("Calibri", false, false).unwrap();
+        assert!(face.kern('A', 'V') <= 0.0);
+        assert_eq!((face.kern('n', 'n'), face.kern('\u{1}', 'A')), (0.0, 0.0));
+        #[cfg(windows)]
+        assert!((-0.1..-0.01).contains(&face.kern('A', 'V')));
     }
 
     #[test]

@@ -261,6 +261,13 @@ pub fn connect(name: &str, given: &Given) -> Result<(), Problem> {
     link.dial(given, true).map(|_| ())
 }
 
+/// The user wants another attempt at once: what has just failed is forgotten.
+pub fn try_again() {
+    for link in lock(&LINKS).iter() {
+        lock(&link.state).failed = None;
+    }
+}
+
 pub fn disconnect(name: &str) {
     if let Ok(link) = link(name) {
         link.close(Status::Offline);

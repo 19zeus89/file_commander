@@ -858,7 +858,7 @@ impl Player<'_> {
             let path = self.moved(&Path::rect(a.0, a.1, b.0 - a.0, b.1 - a.1));
             let (Some(Step::Move(x0, y0)), Some(Step::Line(x1, y1))) = (path.0.first().copied(), path.0.get(2).copied()) else { continue };
             let line = if mode == 0 { [x0, y0, x1, y0] } else { [x0, y0, x0, y1] };
-            let gradient = crate::draw::Gradient { stops: vec![(0.0, from), (1.0, to)], line, round: false };
+            let gradient = crate::draw::Gradient { stops: vec![(0.0, from), (1.0, to)], line, radius: None };
             self.emit(Op::Fill(Rc::new(path), Paint::Gradient(Rc::new(gradient))));
         }
     }

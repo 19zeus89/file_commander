@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime};
 struct Far {
     name: &'static str,
     server: Option<TestServer>,
+    options: Options,
     dir: tempfile::TempDir,
     here: tempfile::TempDir,
 }
@@ -33,7 +34,8 @@ impl Far {
             std::env::set_var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }, home);
         });
         let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::start(Options::new(dir.path()));
+        let options = Options::new(dir.path());
+        let server = TestServer::start(options.clone());
         let mut list = LIST.lock().unwrap();
         list.push(Server {
             name: name.into(),
@@ -46,7 +48,7 @@ impl Far {
         let given = Given { secret: Some("only for tests".into()), trust: Some(server.fingerprint.clone()) };
         commander_ssh::connect(name, &given).unwrap();
         drop(list);
-        Far { name, server: Some(server), dir, here: tempfile::tempdir().unwrap() }
+        Far { name, server: Some(server), options, dir, here: tempfile::tempdir().unwrap() }
     }
 
     /// Of the other computer.
@@ -139,6 +141,37 @@ fn copies_and_moves_both_ways() {
     assert_eq!(get(&one), "one");
 }
 
+/// The other computer does not tell about other contents under the old date.
+#[test]
+fn a_secret_change_is_asked_about() {
+    let t = Far::new("secret");
+    let new = put(t.here("a"), "NEW1");
+    let old = put(t.dir.path().join("a"), "OLD1");
+    let job = |exists| Job::Copy { sources: vec![new.clone()], dest: t.far(""), rename: None, exists, moving: false, options: Default::default() };
+    for changes in [true, false] {
+        let op = Op::spawn(job(Exists::Ask));
+        let mut asked = 0;
+        while !op.is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+            if op.snapshot().question.is_none() {
+                continue;
+            }
+            asked += 1;
+            std::thread::sleep(Duration::from_millis(300));
+            if asked == 1 && changes {
+                let time = fs::metadata(&old).unwrap().modified().unwrap();
+                fs::write(&old, "EDIT").unwrap();
+                fs::set_modified(&old, time).unwrap();
+            }
+            op.answer(Answer::Exists(if asked == 1 { Exists::Overwrite } else { Exists::Skip }, false));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let p = op.wait();
+        assert!(p.errors.is_empty() && asked == 1 + changes as i32, "{asked} {p:?}");
+        assert_eq!(t.there("a"), if changes { "EDIT" } else { "NEW1" });
+    }
+}
+
 #[test]
 fn a_directory_is_listed() {
     let t = Far::new("list");
@@ -146,7 +179,7 @@ fn a_directory_is_listed() {
     put(t.far("d/.hidden"), "");
     fs::create_dir(t.far("d/sub")).unwrap();
     let list = vfs::list(&Location::Local(t.far("d")), false, &AtomicBool::new(false)).unwrap();
-    let mut names: Vec<_> = list.iter().filter(|e| !e.is_parent()).map(|e| (e.name.as_str(), e.is_dir(), e.hidden, e.size)).collect();
+    let mut names: Vec<_> = list.iter().filter(|e| !e.is_parent()).map(|e| (e.name.as_str(), e.is_dir(), e.is_hidden(), e.size)).collect();
     names.sort();
     assert_eq!(names[0], (".hidden", false, true, 0));
     assert_eq!(names[1], ("b.txt", false, false, 5));
@@ -295,6 +328,102 @@ fn tools() {
     assert!(!fsutil::same_file(&t.far("d/one.txt"), &t.here("d/one.txt")));
     assert!(fsutil::is_inside(&t.far("d/sub/new/deep"), &t.far("d")));
     assert!(!fsutil::is_inside(&t.here("d"), &t.far("d")));
+}
+
+/// What could not be copied to the end does not look like the whole file, and nothing
+/// of it stays when the connection is there again.
+#[test]
+fn a_connection_lost_in_the_middle() {
+    let mut t = Far::new("middle");
+    let text: Vec<u8> = (0..40_000_000u32).map(|i| (i * 7 >> 3) as u8).collect();
+    let real = t.dir.path().join("d");
+    for old in [false, true] {
+        fs::write(t.here("big"), &text).unwrap();
+        let _ = std::fs::remove_dir_all(&real);
+        std::fs::create_dir(&real).unwrap();
+        if old {
+            std::fs::write(real.join("big"), "old").unwrap();
+        }
+        let op = Op::spawn(copy(t.here("big"), t.far("d"), true));
+        while op.snapshot().bytes_done < 3_000_000 {
+            assert!(!op.is_finished());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let server = t.server.take().unwrap();
+        let port = server.port;
+        server.stop();
+        let mut asked = 0;
+        while !op.is_finished() {
+            std::thread::sleep(Duration::from_millis(5));
+            if !matches!(op.snapshot().question, Some(Question::Error { .. })) {
+                continue;
+            }
+            asked += 1;
+            if asked == 1 {
+                // The unfinished part has another name.
+                assert_eq!(std::fs::read(real.join("big")).ok(), old.then(|| b"old".to_vec()));
+                t.server = Some(TestServer::start(Options { port, ..t.options.clone() }));
+                // So long nobody tries to connect again.
+                std::thread::sleep(Duration::from_secs(4));
+            }
+            op.answer(if asked < 3 { Answer::Retry } else { Answer::Cancel });
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let p = op.wait();
+        assert!(asked > 0 && p.errors.is_empty() && p.notes.is_empty() && !p.cancelled, "{asked} {p:?}");
+        assert!(std::fs::read(real.join("big")).unwrap() == text && !fs::exists(t.here("big")));
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 1);
+    }
+}
+
+/// A script can be started after a new version of it has come.
+#[test]
+fn the_rights_of_files_stay() {
+    let t = Far::new("rights");
+    let mode = |rel: &str| fs::metadata(t.far(rel)).unwrap().mode().unwrap();
+    let script = put(t.far("d/run.sh"), "old");
+    fs::set_mode(&script, 0o750).unwrap();
+    put(t.here("run.sh"), "a new version");
+    run(copy(t.here("run.sh"), t.far("d"), false));
+    assert_eq!(t.there("d/run.sh"), "a new version");
+    // The files of Unix have rights of their own, the files of Windows have not.
+    if cfg!(windows) {
+        assert_eq!(mode("d/run.sh"), 0o750);
+    }
+    fs::set_mode(&script, 0o751).unwrap();
+    fsutil::save(&script, b"edited").unwrap();
+    assert_eq!((t.there("d/run.sh").as_str(), mode("d/run.sh")), ("edited", 0o751));
+    // Through an archive and back.
+    let file = t.here("x.tar");
+    run(Job::Pack { sources: vec![script], target: file.clone(), prefix: String::new(), options: PackOptions::default(), moving: false });
+    fs::create_dir(t.far("out")).unwrap();
+    run(Job::Extract { file, base: String::new(), picks: vec![], dest: t.far("out"), exists: Exists::Overwrite, moving: false });
+    assert_eq!((t.there("out/run.sh").as_str(), mode("out/run.sh")), ("edited", 0o751));
+}
+
+/// Another computer with Windows or macOS has one file for `a` and `A`.
+#[test]
+fn other_letters_of_a_name() {
+    let t = Far::new("letters");
+    put(t.far("d/report.txt"), "1");
+    run(Job::Rename(vec![(t.far("d/report.txt"), t.far("d/Report.txt"))]));
+    let names = |rel: &str| {
+        let mut all: Vec<_> = fs::read_dir(t.far(rel)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        all.sort();
+        all
+    };
+    assert_eq!((names("d"), t.there("d/Report.txt")), (vec!["Report.txt".to_string()], "1".to_string()));
+    assert!(!fsutil::same_file(&t.far("d/Report.txt"), &t.far("d/other.txt")));
+    // Names that are taken stay as they are, also if two files are there.
+    put(t.far("d/two.txt"), "2");
+    assert!(rename::rename_new(&t.far("d/Report.txt"), &t.far("d/two.txt")).is_err());
+    let two = t.far("d/TWO.txt");
+    let one = fs::exists(&two);
+    assert_eq!(fsutil::same_file(&t.far("d/two.txt"), &two), one);
+    if !one {
+        put(two.clone(), "3");
+        assert!(!fsutil::same_file(&t.far("d/two.txt"), &two) && rename::rename_new(&t.far("d/two.txt"), &two).is_err());
+    }
 }
 
 #[test]

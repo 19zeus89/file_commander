@@ -698,6 +698,80 @@ fn passwords() {
     }
 }
 
+/// Small files share a block of a 7z archive, and a large one is packed by several threads.
+#[test]
+fn many_and_large_files_in_archives() {
+    let d = Dir::new();
+    let text = |n: usize| (0..n).map(|i| format!("{} line {}\n", i * 7919 % 1009, i / 3)).collect::<String>();
+    for i in 0..120 {
+        d.put(&format!("s/{}/{i}.txt", i % 7), &text(i * i % 900));
+    }
+    for name in ["s/none.txt", "s/3/none.txt"] {
+        d.put(name, "");
+    }
+    fs::create_dir_all(d.p("s/empty")).unwrap();
+    d.put("s/large.txt", &text(900_000));
+    let size = fs::metadata(d.p("s/large.txt")).unwrap().len();
+    assert!(size > 12 << 20, "{size}");
+    let same = |a: &str, b: &str| assert!(fs::read(d.p(a)).unwrap() == fs::read(d.p(b)).unwrap(), "{a} {b}");
+    for (name, password) in [("a.7z", None), ("b.7z", Some("пароль")), ("c.tar.xz", None)] {
+        let opt = PackOptions { level: 3, password: password.map(Into::into), ..Default::default() };
+        let job = Job::Pack { sources: vec![d.p("s")], target: d.p(name), prefix: String::new(), options: opt, moving: false };
+        let p = ok(Op::spawn(job).wait());
+        assert_eq!((p.files_done, p.bytes_done), (p.files_total, p.bytes_total), "{name}");
+        let password = || password.map(|p| Answer::Password(p.into()));
+        ok(talk(unpack(&d.p(name), &[], "", d.p(&format!("out-{name}"))), &Vec::from_iter(password())));
+        for i in 0..120 {
+            let rel = format!("s/{}/{i}.txt", i % 7);
+            same(&rel, &format!("out-{name}/{rel}"));
+        }
+        for rel in ["s/none.txt", "s/3/none.txt", "s/large.txt"] {
+            same(rel, &format!("out-{name}/{rel}"));
+        }
+        assert!(d.has(&format!("out-{name}/s/empty")));
+        // Only some of them.
+        let picks = ["s/5/33.txt", "s/none.txt", "s/empty"];
+        let one = unpack(&d.p(name), &picks, "s", d.p(&format!("some-{name}")));
+        let p = ok(Op::spawn(one).wait());
+        assert_eq!((p.files_done, p.bytes_done), (2, p.bytes_total), "{name}");
+        same("s/5/33.txt", &format!("some-{name}/5/33.txt"));
+        assert!(d.has(&format!("some-{name}/none.txt")) && d.has(&format!("some-{name}/empty")) && !d.has(&format!("some-{name}/3")));
+        // Only the first wanted one is given if that is enough.
+        let mut seen = Vec::new();
+        archive::read_each(&d.p(name), &|n| n.ends_with("3.txt"), &mut |n, data| {
+            let mut all = String::new();
+            std::io::Read::read_to_string(data, &mut all).unwrap();
+            assert_eq!(all, d.get(n));
+            seen.push(n.to_string());
+            seen.len() < 2
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 2, "{name}: {seen:?}");
+        ok(Op::spawn(Job::TestArchives(vec![d.p(name)])).wait());
+    }
+}
+
+/// The rest gets into the archive, and the user is told.
+#[cfg(windows)]
+#[test]
+fn a_locked_file_is_left_out() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = Dir::new();
+    for name in ["a", "b", "c"] {
+        d.put(&format!("s/{name}"), name);
+    }
+    let _locked = fs::File::options().read(true).share_mode(0).open(d.p("s/b")).unwrap();
+    for ext in ["7z", "zip"] {
+        let job = Job::Pack { sources: vec![d.p("s")], target: d.p(&format!("a.{ext}")), prefix: String::new(), options: PackOptions::default(), moving: true };
+        let p = Op::spawn(job).wait();
+        assert!(p.errors.len() == 1 && p.errors[0].contains('b'), "{p:?}");
+        let names: Vec<String> = archive::index(&d.p(&format!("a.{ext}"))).unwrap().list("s").iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names, ["a", "c"], "{ext}");
+        // So nothing of it is deleted.
+        assert!(d.has("s/a") && d.has("s/b") && d.has("s/c"), "{ext}");
+    }
+}
+
 #[test]
 fn hostile_archives_stay_inside() {
     let d = Dir::new();

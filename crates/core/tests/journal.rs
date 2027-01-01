@@ -204,8 +204,9 @@ fn a_whole_copy_is_taken_back() {
     d.undo().unwrap();
     assert!(d.names("u").is_empty());
     let back = journal::list().into_iter().find(|r| r.kind == Kind::Other && r.from.starts_with(d.p("u"))).unwrap();
+    // Only the files that were copied are deleted, never a whole folder.
     let items = journal::items(&back);
-    assert!(items.len() == 1 && items[0].did == Did::Deleted && items[0].from == d.p("u/x"), "{items:?}");
+    assert!(items.len() == 1 && items[0].did == Did::Deleted && items[0].from == d.p("u/x/in/b"), "{items:?}");
 }
 
 #[test]
@@ -300,4 +301,108 @@ fn what_cannot_be_taken_back() {
     for f in fs::read_dir(history().join("history")).unwrap() {
         assert!(!fs::read_to_string(f.unwrap().path()).unwrap().contains("12345678"));
     }
+}
+
+/// New contents of the same size and under the old date, as some programs write them.
+fn swap(file: &Path, text: &str) {
+    let time = fs::metadata(file).unwrap().modified().unwrap();
+    assert_eq!(fs::read(file).unwrap().len(), text.len());
+    fs::write(file, text).unwrap();
+    commander_core::fs::set_modified(file, time).unwrap();
+    assert_eq!(fs::metadata(file).unwrap().modified().unwrap(), time);
+}
+
+#[test]
+fn a_copy_with_other_contents_stays() {
+    let d = Dir::new();
+    for f in ["edited", "same", "touched"] {
+        d.put(&format!("s/x/{f}"), "BASE");
+    }
+    clean(&talk(copy(d.p("s/x"), d.p("t"), false, Default::default()), &[]).0);
+    let (r, items) = d.last();
+    if cfg!(windows) {
+        assert!(items.iter().filter(|i| i.did == Did::Copied).all(|i| i.changed.is_some()), "{items:?}");
+    }
+    swap(&d.p("t/x/edited"), "EDIT");
+    // Written once more with the same contents.
+    swap(&d.p("t/x/touched"), "BASE");
+    let undo = journal::undo(&r, &items, false).unwrap();
+    assert_eq!((undo.copies.len(), undo.left.len()), (2, 1), "{undo:?}");
+    assert!(undo.left[0].0.ends_with("edited") && undo.left[0].1.contains("changed since then"), "{undo:?}");
+    d.undo().unwrap();
+    assert_eq!((d.names("t/x"), d.get("t/x/edited")), (vec!["edited".to_string()], "EDIT".into()));
+    assert_eq!(d.names("s/x").len(), 3);
+}
+
+#[test]
+fn a_change_during_the_question_is_seen() {
+    let d = Dir::new();
+    for f in ["a", "b", "in/c", "in/gone"] {
+        d.put(&format!("s/x/{f}"), "BASE");
+    }
+    clean(&talk(copy(d.p("s/x"), d.p("t"), false, Default::default()), &[]).0);
+    let (r, items) = d.last();
+    let undo = journal::undo(&r, &items, false).unwrap();
+    assert_eq!((undo.copies.len(), undo.left.len()), (4, 0));
+    // The question is on the screen, and somebody works on.
+    d.put("t/x/a", "CHANGED DURING CONFIRMATION");
+    swap(&d.p("t/x/in/c"), "EDIT");
+    fs::rename(d.p("t/x/in/gone"), d.p("gone")).unwrap();
+    let (p, _) = talk(Job::Undo(undo), &[]);
+    clean(&p);
+    assert!(p.partial && p.notes.len() == 3, "{p:?}");
+    assert_eq!(p.notes.iter().filter(|n| n.contains("changed since then")).count(), 2, "{p:?}");
+    assert_eq!(p.notes.iter().filter(|n| n.contains("no longer there")).count(), 1, "{p:?}");
+    assert_eq!((d.names("t/x"), d.names("t/x/in")), (vec!["a".into(), "in".to_string()], vec!["c".to_string()]));
+    assert_eq!([d.get("t/x/a"), d.get("t/x/in/c"), d.get("gone")], ["CHANGED DURING CONFIRMATION", "EDIT", "BASE"]);
+    assert!(d.last().0.undone);
+
+    // If nothing has been taken back, it is not called undone.
+    clean(&talk(copy(d.p("s/x/a"), d.p("u"), false, Default::default()), &[]).0);
+    let (r, items) = d.last();
+    let undo = journal::undo(&r, &items, false).unwrap();
+    d.put("u/a", "other");
+    assert!(talk(Job::Undo(undo), &[]).0.partial);
+    assert!(d.get("u/a") == "other" && !d.last().0.undone);
+}
+
+#[test]
+fn without_a_time_of_the_change_the_contents_tell() {
+    let d = Dir::new();
+    let large = "x".repeat(17 << 20);
+    for (f, text) in [("edited", "BASE"), ("large", &*large), ("lost", "BASE"), ("same", "BASE")] {
+        d.put(&format!("s/{f}"), text);
+    }
+    let sources = ["edited", "large", "lost", "same"].map(|f| d.p(&format!("s/{f}"))).into();
+    let job = Job::Copy { sources, dest: d.p("t"), rename: None, exists: Exists::Ask, moving: false, options: Default::default() };
+    clean(&talk(job, &[]).0);
+    // Written by an older version, or by a file system that does not know it.
+    let (r, mut items) = d.last();
+    items.iter_mut().for_each(|i| i.changed = None);
+    swap(&d.p("t/edited"), "EDIT");
+    fs::remove_file(d.p("s/lost")).unwrap();
+    let undo = journal::undo(&r, &items, false).unwrap();
+    let left = |f: &str| undo.left.iter().find(|l| l.0.ends_with(f)).map(|l| l.1.clone()).unwrap_or_default();
+    assert!(undo.left.len() == 2 && left("edited").contains("has been changed") && left("lost").contains("cannot be checked"), "{undo:?}");
+    // It is too large to be read before the question.
+    assert!(undo.text().contains("Compared with the originals first, changed ones stay: 1"), "{}", undo.text());
+    swap(&d.p("t/large"), &("y".to_string() + &large[1..]));
+    let (p, _) = talk(Job::Undo(undo), &[]);
+    clean(&p);
+    assert!(p.notes.len() == 1 && p.notes[0].contains("large"), "{p:?}");
+    assert_eq!(d.names("t"), ["edited", "large", "lost"]);
+}
+
+#[test]
+fn what_was_edited_comes_back_with_the_new_contents() {
+    let d = Dir::new();
+    d.put("s/x/a", "BASE");
+    clean(&talk(copy(d.p("s/x"), d.p("t"), true, Default::default()), &[]).0);
+    swap(&d.p("t/x/a"), "EDIT");
+    d.undo().unwrap();
+    assert_eq!(d.get("s/x/a"), "EDIT");
+    clean(&talk(Job::Rename(vec![(d.p("s/x/a"), d.p("s/x/b"))]), &[]).0);
+    d.put("s/x/b", "longer than before");
+    d.undo().unwrap();
+    assert_eq!((d.get("s/x/a"), d.names("s/x")), ("longer than before".into(), vec!["a".to_string()]));
 }

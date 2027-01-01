@@ -3,9 +3,12 @@
 use crate::config::After;
 use crate::ops::{self, Ctx, PumpError};
 use crate::fs::{self, Metadata};
+use crate::witness::Witness;
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::Arc;
 
 /// Both paths lead to the same existing file.
 pub fn same_file(a: &Path, b: &Path) -> bool {
@@ -15,7 +18,14 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
             fs::symlink_metadata(p).ok().map(|_| (dir, p.file_name().map(|n| n.to_owned())))
         };
         // Files of different computers are never the same.
-        return fs::host(a) == fs::host(b) && (a == b && fs::symlink_metadata(a).is_ok() || place(a).is_some_and(|x| Some(x) == place(b)));
+        if fs::host(a) != fs::host(b) {
+            return false;
+        }
+        if a == b {
+            return fs::symlink_metadata(a).is_ok();
+        }
+        let (Some((dir, x)), Some((other, y))) = (place(a), place(b)) else { return false };
+        return dir == other && (x == y || one_name(&dir, x.as_deref(), y.as_deref()));
     }
     #[cfg(unix)]
     {
@@ -34,6 +44,17 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
             _ => false,
         }
     }
+}
+
+/// `a` and `A` may be two files there, or one. Both are found, so the list tells it.
+fn one_name(dir: &Path, a: Option<&OsStr>, b: Option<&OsStr>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else { return false };
+    if fs::show_name(a).to_lowercase() != fs::show_name(b).to_lowercase() {
+        return false;
+    }
+    let Ok(all) = fs::read_dir(dir).and_then(|d| d.map(|e| Ok(e?.file_name())).collect::<io::Result<Vec<_>>>()) else { return false };
+    let has = |n: &OsStr| all.iter().any(|x| x == n);
+    has(a) != has(b)
 }
 
 /// Canonical parent plus the name as stored on disk; does not follow the last
@@ -238,14 +259,54 @@ pub fn real_place(path: &Path) -> io::Result<PathBuf> {
     Ok(real)
 }
 
+/// When the file system has noted the last change of a file. Unlike the date of a
+/// file, programs do not set it, so new contents under an old date are found.
+/// `None` where there is no such time.
+pub fn change_time(path: &Path) -> Option<i64> {
+    #[cfg(test)]
+    if path.to_string_lossy().contains("like-fa") {
+        return None;
+    }
+    if fs::is_remote(path) {
+        return None;
+    }
+    #[cfg(windows)]
+    return sys::open_link(path, 0).ok().filter(sys::keeps_changes).and_then(|f| sys::change_time(&f));
+    #[cfg(unix)]
+    std::fs::symlink_metadata(path).ok().map(|m| sys::times(&m).0)
+}
+
+/// The same for remembering it. Some file systems only repeat the date of the file,
+/// which tells nothing.
+pub fn own_change_time(path: &Path) -> Option<i64> {
+    #[cfg(unix)]
+    if std::fs::symlink_metadata(path).is_ok_and(|m| sys::times(&m).0 == sys::times(&m).1) {
+        return None;
+    }
+    change_time(path)
+}
+
 /// Tells whether a file is still the one that the user has seen.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Stamp {
     link: bool,
     dir: bool,
     size: u64,
     modified: Option<std::time::SystemTime>,
     created: Option<std::time::SystemTime>,
+    /// Only if it was looked for, see [`Stamp::exact`].
+    changed: Option<i64>,
+    /// Where the file system does not know it, see [`Stamp::guard`].
+    witness: Option<Arc<Witness>>,
+}
+
+impl PartialEq for Stamp {
+    fn eq(&self, other: &Stamp) -> bool {
+        let same = (self.link, self.dir, self.size, self.modified, self.created)
+            == (other.link, other.dir, other.size, other.modified, other.created);
+        let told = |s: &Stamp| s.witness.as_ref().is_some_and(|w| w.told());
+        same && (self.changed == other.changed || self.changed.is_none() || other.changed.is_none()) && !told(self) && !told(other)
+    }
 }
 
 impl Stamp {
@@ -256,7 +317,37 @@ impl Stamp {
             size: m.len(),
             modified: m.modified().ok(),
             created: m.created().ok(),
+            changed: None,
+            witness: None,
         }
+    }
+
+    /// For a file that is about to be replaced or deleted: it may have got new
+    /// contents of the same size and with the same date.
+    pub fn exact(path: &Path) -> Option<Stamp> {
+        fs::symlink_metadata(path).ok().map(|m| Stamp::new(&m).of_file(path))
+    }
+
+    /// The same if the rest is known.
+    pub fn of_file(self, path: &Path) -> Stamp {
+        // A folder changes with everything that is in it.
+        Stamp { changed: if self.is_dir() { None } else { change_time(path) }, ..self }
+    }
+
+    /// From now on changes are noticed that leave no trace in the file system. This is
+    /// for as long as a question is open or a new file is made.
+    pub fn guard(self, path: &Path) -> Stamp {
+        let needed = self.changed.is_none() && self.witness.is_none() && !self.dir && !self.link;
+        match needed.then(|| Witness::new(path, self.size)).flatten() {
+            Some(w) => Stamp { witness: Some(Arc::new(w)), ..self },
+            None => self,
+        }
+    }
+
+    /// Whether `now` is the same file, for the last moment before something happens to
+    /// it. This may read the file.
+    pub fn holds(&self, now: &Stamp) -> bool {
+        self == now && !self.witness.as_ref().is_some_and(|w| w.changed())
     }
 
     pub fn of(path: &Path) -> Option<Stamp> {
@@ -266,6 +357,16 @@ impl Stamp {
     /// A folder itself, not a link to one.
     pub fn is_dir(&self) -> bool {
         self.dir && !self.link
+    }
+}
+
+/// Whether there is still what the user has seen, or still nothing. This is for the last
+/// moment, see [`Stamp::holds`].
+pub fn still(path: &Path, seen: Option<&Stamp>) -> bool {
+    match (Stamp::exact(path), seen) {
+        (None, None) => true,
+        (Some(now), Some(seen)) => seen.holds(&now),
+        _ => false,
     }
 }
 
@@ -287,6 +388,12 @@ pub fn aside(path: &Path) -> PathBuf {
 /// Puts something finished in the place of a file or a link. Until then the old
 /// one is there. After a failure both are.
 pub fn replace(new: &Path, to: &Path) -> io::Result<()> {
+    put_instead(new, to)?;
+    crate::archive::written(to);
+    Ok(())
+}
+
+fn put_instead(new: &Path, to: &Path) -> io::Result<()> {
     let link = is_link(to);
     let local = !fs::is_remote(new) && !fs::is_remote(to);
     if !link {
@@ -398,6 +505,17 @@ pub fn check_replace(to: &Path) -> io::Result<()> {
     }
     let _ = to;
     Ok(())
+}
+
+/// The rights of the file that goes, for the one that comes instead of it: a script on a
+/// server can still be started then.
+pub fn keep_mode(old: &Path, new: &Path) {
+    if !fs::is_remote(new) {
+        return;
+    }
+    if let Some(mode) = fs::symlink_metadata(old).ok().filter(|m| m.is_file()).and_then(|m| m.mode()) {
+        let _ = fs::set_mode(new, mode);
+    }
 }
 
 /// Writes a file as an editor does: it stays the same file, with its rights and its
@@ -707,6 +825,30 @@ mod sys {
         }
     }
 
+    pub fn change_time(f: &std::fs::File) -> Option<i64> {
+        use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO};
+        // SAFETY: plain data of the size that is told; the handle is open during the call.
+        unsafe {
+            let mut i: FILE_BASIC_INFO = std::mem::zeroed();
+            let size = std::mem::size_of::<FILE_BASIC_INFO>() as u32;
+            let done = GetFileInformationByHandleEx(f.as_raw_handle() as HANDLE, FileBasicInfo, (&raw mut i).cast(), size);
+            (done != 0 && i.ChangeTime != 0).then_some(i.ChangeTime)
+        }
+    }
+
+    /// Whether the file system writes down every change of a file. FAT does not.
+    pub fn keeps_changes(f: &std::fs::File) -> bool {
+        use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+        let (mut name, none) = ([0u16; 16], std::ptr::null_mut::<u32>());
+        // SAFETY: the buffer is as long as is told, the rest is not wanted.
+        let done = unsafe {
+            let handle = f.as_raw_handle() as HANDLE;
+            GetVolumeInformationByHandleW(handle, std::ptr::null_mut(), 0, none, none, none, name.as_mut_ptr(), name.len() as u32)
+        };
+        let name = String::from_utf16_lossy(&name);
+        done != 0 && matches!(name.trim_end_matches('\0'), "NTFS" | "ReFS")
+    }
+
     /// The memory for this has to begin at a multiple of the size of a sector.
     pub struct Uncached {
         file: std::fs::File,
@@ -861,6 +1003,12 @@ mod sys {
     pub fn names(m: &Metadata) -> Names {
         use std::os::unix::fs::MetadataExt;
         (m.nlink(), (m.dev(), m.ino()))
+    }
+
+    pub fn times(m: &Metadata) -> (i64, i64) {
+        use std::os::unix::fs::MetadataExt;
+        let whole = |s: i64, n: i64| s.saturating_mul(1_000_000_000).saturating_add(n);
+        (whole(m.ctime(), m.ctime_nsec()), whole(m.mtime(), m.mtime_nsec()))
     }
 
     pub fn set_attrs(path: &Path, mode: u32) -> io::Result<()> {

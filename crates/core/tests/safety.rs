@@ -191,6 +191,74 @@ fn a_file_changed_in_the_meantime_is_asked_about() {
     assert_eq!((d.get("t/a"), d.names("t")), ("written by somebody else".into(), vec!["a".into()]));
 }
 
+/// The same if the new contents have the size and the date of the old ones.
+#[test]
+fn other_contents_under_the_old_date_are_asked_about() {
+    for moving in [false, true] {
+        let d = Dir::new();
+        d.put("s/a", "NEW1");
+        let old = d.put("t/a", "OLD1");
+        let before = std::time::SystemTime::now() - Duration::from_secs(3600);
+        commander_core::fs::set_modified(&old, before).unwrap();
+        let (mut asked, mut answers) = (0, [Exists::Overwrite, Exists::Skip].into_iter());
+        let p = talk(copy(d.p("s/a"), d.p("t"), Exists::Ask, moving), |q| {
+            assert!(matches!(q, Question::FileExists { .. }), "{q:?}");
+            asked += 1;
+            if asked == 1 {
+                let time = fs::metadata(&old).unwrap().modified().unwrap();
+                fs::write(&old, "EDIT").unwrap();
+                commander_core::fs::set_modified(&old, time).unwrap();
+                assert_eq!(fs::metadata(&old).unwrap().modified().unwrap(), time);
+            }
+            Answer::Exists(answers.next().unwrap(), false)
+        });
+        assert!(asked == 2 && p.errors.is_empty(), "{asked} {p:?}");
+        assert_eq!((d.get("t/a"), d.get("s/a"), d.names("t")), ("EDIT".into(), "NEW1".into(), vec!["a".into()]));
+    }
+}
+
+/// A link does not take the place of another file than the user has seen, either.
+#[test]
+fn a_link_replaces_only_what_was_seen() {
+    for moving in [false, true] {
+        let d = Dir::new();
+        d.put("outside/inner", "x");
+        fs::create_dir_all(d.p("s")).unwrap();
+        d.link("s/a", "outside");
+        d.put("t/a", "OLD1");
+        let mut asked = 0;
+        let p = talk(copy(d.p("s/a"), d.p("t"), Exists::Ask, moving), |q| {
+            asked += 1;
+            if asked == 1 {
+                d.put("t/a", "EDIT");
+            }
+            match q {
+                Question::OtherThing { .. } if asked == 1 => Answer::Replace,
+                _ if asked == 1 => Answer::Exists(Exists::Overwrite, false),
+                _ => Answer::Skip,
+            }
+        });
+        assert!(asked == 2 && p.errors.is_empty(), "{asked} {p:?}");
+        assert_eq!((d.get("t/a"), d.has("s/a")), ("EDIT".into(), true));
+    }
+}
+
+/// The recycle bin is not asked about what is not there, and the user gets a message
+/// in plain words.
+#[test]
+fn a_missing_file_is_told_in_plain_words() {
+    let d = Dir::new();
+    let mut told = String::new();
+    let p = talk(Job::Delete { paths: vec![d.p("gone")], mode: DeleteMode::Trash }, |q| {
+        told = q.text();
+        Answer::Skip
+    });
+    assert_eq!(p.errors.len(), 1, "{p:?}");
+    for text in [&told, &p.errors[0]] {
+        assert!(!text.contains("trash") && !text.contains("description"), "{text}");
+    }
+}
+
 #[test]
 fn replaced_files_are_complete() {
     let d = Dir::new();

@@ -124,12 +124,54 @@ fn to_hsl(c: [f32; 3]) -> [f32; 3] {
 }
 
 fn from_hsl([h, s, l]: [f32; 3]) -> [f32; 3] {
-    let (s, l) = (s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
+    // Too much of saturation is not cut off before the end, as in Office.
+    let (s, l) = (s.max(0.0), l.clamp(0.0, 1.0));
     let part = |n: f32| {
         let k = (n + h.rem_euclid(360.0) / 30.0) % 12.0;
         l - s * l.min(1.0 - l) * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)
     };
     [part(0.0), part(8.0), part(4.0)]
+}
+
+/// How the colours of a gradient follow each other.
+#[derive(Clone, Copy, Debug)]
+pub enum Way {
+    /// The angle, and whether it is that of a square which is stretched later.
+    Line(f32, bool),
+    /// From the middle of this part of the shape to the circle around the shape.
+    Circle([f32; 4]),
+    /// From this part of the shape to its edges.
+    Frames([f32; 4]),
+}
+
+/// Office lets two colours flow into each other softly and as light does, and
+/// only between more of them it takes the numbers as they are.
+fn softened(mut stops: Vec<(f32, Color)>) -> Vec<(f32, Color)> {
+    const STEPS: usize = 16;
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let two = match stops[..] {
+        [a, b] => a.1 != b.1,
+        [a, b, c] => a.1 == c.1 && a.1 != b.1,
+        _ => false,
+    };
+    if !two {
+        return stops;
+    }
+    let mut out = vec![stops[0]];
+    for pair in stops.windows(2) {
+        let ((from, a), (to, b)) = (pair[0], pair[1]);
+        for i in 1..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let share = (1.0 - (t * std::f32::consts::PI).cos()) / 2.0;
+            let mix = |n: usize| {
+                let (a, b) = (a[n] as f32 / 255.0, b[n] as f32 / 255.0);
+                let v = if n == 3 { a + (b - a) * t } else { curved(linear(a) + (linear(b) - linear(a)) * share) };
+                (v.clamp(0.0, 1.0) * 255.0).round() as u8
+            };
+            out.push((from + (to - from) * t, [0, 1, 2, 3].map(mix)));
+        }
+    }
+    out
 }
 
 fn linear(v: f32) -> f32 {
@@ -193,7 +235,7 @@ impl Theme {
 pub enum Fill {
     None,
     Color(Color),
-    Gradient { stops: Vec<(f32, Color)>, angle: f32, center: Option<(f32, f32)> },
+    Gradient { stops: Vec<(f32, Color)>, way: Way },
     Picture { picture: usize, cut: [f32; 4], inset: [f32; 4], tile: Option<(f32, f32)>, alpha: u8 },
 }
 
@@ -394,7 +436,7 @@ impl<'a> Art<'a> {
                         "comp" => hsl[0] += 180.0,
                         _ => continue,
                     }
-                    c = from_hsl(hsl);
+                    c = from_hsl(hsl).map(|p| p.clamp(0.0, 1.0));
                 }
             }
         }
@@ -433,13 +475,19 @@ impl<'a> Art<'a> {
                 if stops.is_empty() {
                     return Some(Fill::None);
                 }
-                let center = node.child("path").map(|p| {
-                    let to = p.child("fillToRect");
-                    let v = |n| to.and_then(|t| t.number(n)).unwrap_or(0.0) / 100_000.0;
-                    ((v("l") + 1.0 - v("r")) / 2.0, (v("t") + 1.0 - v("b")) / 2.0)
-                });
-                let angle = node.child("lin").and_then(|l| l.number("ang")).unwrap_or(0.0) / 60_000.0;
-                Fill::Gradient { stops, angle, center }
+                let way = match node.child("path") {
+                    Some(p) => {
+                        let [l, t, r, b] = sides(p.child("fillToRect"));
+                        let inner = [l, t, l.max(1.0 - r), t.max(1.0 - b)];
+                        if p.attr("path") == Some("circle") { Way::Circle(inner) } else { Way::Frames(inner) }
+                    }
+                    None => {
+                        let line = node.child("lin");
+                        let angle = line.and_then(|l| l.number("ang")).unwrap_or(0.0) / 60_000.0;
+                        Way::Line(angle, matches!(line.and_then(|l| l.attr("scaled")), Some("1" | "true")))
+                    }
+                };
+                Fill::Gradient { stops: softened(stops), way }
             }
             "blipFill" => self.picture(node).unwrap_or(Fill::None),
             _ => return None,
@@ -503,11 +551,36 @@ impl<'a> Art<'a> {
         out
     }
 
+    /// What is done with the colours of a picture, in words for the loader, and
+    /// whether something of it becomes transparent.
+    fn change(&self, blip: &Node) -> (String, bool) {
+        let mut all = Vec::new();
+        let mut clear = false;
+        for c in &blip.children {
+            let part = |name: &str| c.number(name).unwrap_or(0.0) / 100_000.0;
+            match &*c.name {
+                "clrChange" => {
+                    let color = |name: &str| c.child(name).and_then(|n| self.color(n, None));
+                    if let (Some(from), Some(to)) = (color("clrFrom"), color("clrTo")) {
+                        let hex = |c: Color| c.map(|b| format!("{b:02x}")).concat();
+                        all.push(format!("swap,{},{}", hex(from), hex(to)));
+                        clear |= to[3] < 255;
+                    }
+                }
+                "lum" => all.push(format!("light,{},{}", part("bright"), part("contrast"))),
+                "grayscl" => all.push("grey".into()),
+                _ => {}
+            }
+        }
+        (all.join(" "), clear)
+    }
+
     /// The picture of a `blipFill`.
     pub fn picture(&self, node: &Node) -> Option<Fill> {
         let blip = node.child("blip")?;
         let link = self.blip(node)?;
-        let picture = self.package.picture(&link.target)?;
+        let (change, clear) = self.change(blip);
+        let picture = self.package.changed(self.package.picture(&link.target)?, &change, clear);
         let alpha = blip.child("alphaModFix").and_then(|a| a.number("amt")).map_or(255, |a| (a / 100_000.0 * 255.0) as u8);
         // Small pictures may fill a place side by side, with 96 pixels in an inch.
         let tile = node.child("tile").map(|t| {
@@ -614,21 +687,7 @@ pub fn paint(fill: &Fill, path: &Rc<Path>, w: f32, h: f32) -> Vec<Op> {
     match fill {
         Fill::None => Vec::new(),
         Fill::Color(c) => vec![Op::Fill(path.clone(), Paint::Color(*c))],
-        Fill::Gradient { stops, angle, center } => {
-            let line = match center {
-                Some((x, y)) => {
-                    let (cx, cy) = (x * w, y * h);
-                    [cx, cy, cx + cx.max(w - cx).hypot(cy.max(h - cy)), cy]
-                }
-                None => {
-                    let (s, c) = angle.to_radians().sin_cos();
-                    let half = ((w * c).abs() + (h * s).abs()) / 2.0;
-                    [w / 2.0 - c * half, h / 2.0 - s * half, w / 2.0 + c * half, h / 2.0 + s * half]
-                }
-            };
-            let gradient = Gradient { stops: stops.clone(), line, round: center.is_some() };
-            vec![Op::Fill(path.clone(), Paint::Gradient(Rc::new(gradient)))]
-        }
+        Fill::Gradient { stops, way } => flow(stops, *way, path, w, h),
         Fill::Picture { picture, tile: Some((tw, th)), alpha, .. } if *tw >= 1.0 && *th >= 1.0 && w / tw * (h / th) < MOST_TILES => {
             let mut ops = Vec::new();
             for y in 0..(h / th).ceil() as usize {
@@ -644,6 +703,58 @@ pub fn paint(fill: &Fill, path: &Rc<Path>, w: f32, h: f32) -> Vec<Op> {
             let shown = Op::Picture(Rc::new(Shown { picture: *picture, place, cut: *cut, alpha: *alpha }));
             let plain = **path == Path::rect(0.0, 0.0, w, h) && *inset == [0.0; 4];
             if plain { vec![shown] } else { vec![Op::Group(Matrix::ONE, Some(path.clone()), [shown].into())] }
+        }
+    }
+}
+
+/// Fills a shape with a gradient.
+fn flow(stops: &[(f32, Color)], way: Way, path: &Rc<Path>, w: f32, h: f32) -> Vec<Op> {
+    let fill = |path: &Rc<Path>, line: [f32; 4], radius: Option<f32>| {
+        Op::Fill(path.clone(), Paint::Gradient(Rc::new(Gradient { stops: stops.to_vec(), line, radius })))
+    };
+    let (first, last) = (stops[0].1, stops[stops.len() - 1].1);
+    let opaque = stops.iter().all(|s| s.1[3] == 255);
+    match way {
+        Way::Line(angle, scaled) => {
+            let (s, c) = angle.to_radians().sin_cos();
+            let (x, y) = if scaled { (c / w.max(0.01), s / h.max(0.01)) } else { (c, s) };
+            let all = ((x * w).abs() + (y * h).abs()).max(1e-6);
+            // Half of the way, which goes through the middle of the shape.
+            let half = all / (x * x + y * y) / 2.0;
+            vec![fill(path, [w / 2.0 - x * half, h / 2.0 - y * half, w / 2.0 + x * half, h / 2.0 + y * half], None)]
+        }
+        Way::Circle([l, t, r, b]) => {
+            let (x, y) = ((l + r) / 2.0 * w, (t + b) / 2.0 * h);
+            let radius = w.hypot(h) / 2.0;
+            let gradient = fill(path, [x, y, w / 2.0, h / 2.0], Some(radius));
+            // Seen from outside of the circle there are places it does not reach.
+            let outside = (x - w / 2.0).hypot(y - h / 2.0) > radius * 0.99;
+            match outside && opaque {
+                true => vec![Op::Fill(path.clone(), Paint::Color(last)), gradient],
+                false => vec![gradient],
+            }
+        }
+        Way::Frames(inner) => {
+            let [l, t, r, b] = inner.map(|v| v.clamp(0.0, 1.0));
+            let (l, t, r, b) = (l * w, t * h, r * w, b * h);
+            let mut ops = Vec::new();
+            if opaque {
+                ops.push(Op::Fill(path.clone(), Paint::Color(first)));
+            }
+            let mut side = |corners: [(f32, f32); 4], line: [f32; 4]| {
+                if line[..2] != line[2..] {
+                    let mut shape = Path::lines(&corners);
+                    shape.0.push(Step::Close);
+                    ops.push(fill(&Rc::new(shape), line, None));
+                }
+            };
+            // What is above and below goes from edge to edge, so there are no
+            // gaps at the corners when the other two are laid over it.
+            side([(0.0, 0.0), (w, 0.0), (w, t), (0.0, t)], [0.0, t, 0.0, 0.0]);
+            side([(0.0, b), (w, b), (w, h), (0.0, h)], [0.0, b, 0.0, h]);
+            side([(0.0, 0.0), (l, t), (l, b), (0.0, h)], [l, 0.0, 0.0, 0.0]);
+            side([(w, 0.0), (r, t), (r, b), (w, h)], [r, 0.0, w, 0.0]);
+            vec![Op::Group(Matrix::ONE, Some(path.clone()), ops.into())]
         }
     }
 }

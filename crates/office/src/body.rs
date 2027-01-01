@@ -82,8 +82,25 @@ impl Body<'_> {
             look.spread = v / 100.0;
         }
         if let Some(v) = rpr.number("baseline") {
-            // Smaller letters above or below the line.
+            // Smaller letters above or below the line; how far, is a part of
+            // their size, which is not known yet.
             look.script = if v > 0.0 { 1 } else if v < 0.0 { -1 } else { 0 };
+            look.raise = v / 100_000.0;
+        }
+        if let Some(v) = rpr.number("kern") {
+            look.kern = v / 100.0;
+        }
+        if let Some(effects) = rpr.child("effectLst") {
+            look.shadow = effects.child("outerShdw").and_then(|s| {
+                let mut color = self.art.color(s, None)?;
+                let (far, turn) = (s.number("dist").unwrap_or(0.0) / UNIT, s.number("dir").unwrap_or(0.0) / 60_000.0);
+                // A soft shadow is paler than one with sharp edges.
+                if s.number("blurRad").unwrap_or(0.0) > 0.0 {
+                    color[3] = (color[3] as f32 * 0.6) as u8;
+                }
+                let (down, right) = turn.to_radians().sin_cos();
+                (far > 0.0).then_some((right * far, down * far, color))
+            });
         }
         match self.art.fill(rpr, None, None) {
             Some(Fill::Color(c)) => look.color = c,
@@ -178,6 +195,14 @@ impl Body<'_> {
         let fit = self.props.iter().find_map(|p| p.child("normAutofit").or(p.child("noAutofit")).or(p.child("spAutoFit")));
         let part = |name: &str, usual: f32| fit.and_then(|f| f.number(name)).map_or(usual, |v| v / 100_000.0);
         let (scale, less) = (part("fontScale", 1.0).clamp(0.1, 1.0), part("lnSpcReduction", 0.0).clamp(0.0, 0.8));
+        // Sizes that were made smaller are whole numbers.
+        let sized = |look: &mut Look| {
+            if scale < 1.0 {
+                look.size = (look.size * scale + 0.5).floor().max(1.0);
+            }
+            let usual = [0.14, 0.0, -0.35][(look.script + 1) as usize];
+            look.raise = if look.script == 0 { 0.0 } else { (look.raise + usual) * look.size };
+        };
         // The numbers of the lists by levels.
         let mut counts: [Option<(String, i32)>; 9] = Default::default();
         let mut out = Vec::new();
@@ -185,7 +210,7 @@ impl Body<'_> {
             let own = p.child("pPr");
             let level = own.and_then(|n| n.number("lvl")).unwrap_or(0.0).clamp(0.0, 8.0) as usize;
             let look = Look { font: self.art.theme.font("+mn-lt").into(), size: 18.0, ..Default::default() };
-            let rule = Rule { every: 72.0, above: true, ..Default::default() };
+            let rule = Rule { every: 72.0, slide: true, ..Default::default() };
             let none = Spacing::Exact(0.0);
             let mut style = Style { look, rule, before: none, after: none, bullet: Bullet::default() };
             let name = format!("lvl{}pPr", level + 1);
@@ -222,13 +247,16 @@ impl Body<'_> {
                         look.underline = true;
                     }
                 }
-                look.size *= scale;
+                sized(&mut look);
                 let look = Rc::new(look);
                 match &*r.name {
                     "r" | "fld" => {
                         let text = r.child("t").map_or("", |t| t.text.as_str());
                         let number = r.is("fld") && r.attr("type") == Some("slidenum") && !self.number.is_empty();
                         let text = if number { self.number } else { text };
+                        if text.is_empty() {
+                            continue;
+                        }
                         first.get_or_insert(look.clone());
                         size = size.max(look.size);
                         for (i, line) in text.split(['\n', '\u{b}']).enumerate() {
@@ -259,13 +287,14 @@ impl Body<'_> {
             if let Some(end) = p.child("endParaRPr") {
                 self.apply_run(&mut last, end);
             }
-            last.size *= scale;
+            sized(&mut last);
+            // An empty last line is as high as the end of the paragraph or, if
+            // nothing is said about it, as the line before it.
+            if let (None, Some(Piece::Break(_, look))) = (p.child("endParaRPr"), pieces.last()) {
+                last = (**look).clone();
+            }
             if size == 0.0 {
                 size = last.size;
-            }
-            if let Some(Piece::Break(..)) = pieces.last() {
-                // The last line is as high as the end of the paragraph.
-                pieces.push(Piece::Text("".into(), Rc::new(last.clone())));
             }
 
             counts[level + 1..].fill(None);
@@ -287,8 +316,10 @@ impl Body<'_> {
                     }
                 };
                 if let Some(text) = text {
+                    // Numbers are always written with the font of the text.
+                    let font = bullet.font.as_deref().filter(|_| bullet.count.is_none());
                     let look = Rc::new(Look {
-                        font: bullet.font.as_deref().map_or(first.font.clone(), |f| f.into()),
+                        font: font.map_or(first.font.clone(), |f| f.into()),
                         color: bullet.color.unwrap_or(first.color),
                         size: first.size * bullet.size.unwrap_or(1.0),
                         bold: first.bold,
@@ -306,15 +337,14 @@ impl Body<'_> {
             };
             rule.spacing = match rule.spacing {
                 Spacing::Times(t) => Spacing::Times((t - less).max(0.2)),
-                Spacing::Exact(h) => Spacing::Exact(h * (1.0 - less)),
                 s => s,
             };
             if label.is_none() && rule.first < 0.0 && style.bullet.text.is_none() && style.bullet.count.is_none() && rule.left == 0.0 {
                 rule.first = 0.0;
             }
             let space = |s: Spacing| match s {
-                Spacing::Times(t) => t * size * 1.2 * (1.0 - less),
-                Spacing::Exact(h) | Spacing::AtLeast(h) => h * scale,
+                Spacing::Times(t) => t * size * 1.2,
+                Spacing::Exact(h) | Spacing::AtLeast(h) => h,
             };
             let label = label.as_ref().map(|l| (&l[..], Align::Left));
             if let Some(shaped) = Shaped::new(self.art.fonts, &pieces, &Rc::new(last), rule, label) {
@@ -407,13 +437,13 @@ fn stacked(paragraphs: &[(Shaped, f32, f32)], width: f32) -> (Vec<(f32, f32, f32
         if i > 0 {
             y += before;
         }
+        let mut spare = 0.0;
         for line in shaped.lines(width) {
             out.push((0.0, y, line.height, line.ops));
             y += line.height;
+            spare = line.spare;
         }
-        if i + 1 < paragraphs.len() {
-            y += after;
-        }
+        y += if i + 1 < paragraphs.len() { *after } else { -spare };
     }
     (out, y)
 }

@@ -9,6 +9,8 @@ use std::rc::Rc;
 
 struct Used {
     face: Rc<Face>,
+    /// Its letters are not read as a text.
+    quiet: bool,
     glyphs: BTreeMap<u16, char>,
 }
 
@@ -147,7 +149,8 @@ impl Writer {
     fn draw(&mut self, ops: &[Op], sheet: &mut Sheet, depth: usize) {
         for op in ops {
             match op {
-                Op::Text(x, y, run) => self.text(*x, *y, run, sheet),
+                Op::Text(x, y, run) => self.text(*x, *y, run, false, sheet),
+                Op::Shadow(x, y, run) => self.text(*x, *y, run, true, sheet),
                 Op::Fill(path, paint @ (Paint::Color(c) | Paint::Odd(c))) => {
                     if c[3] == 0 {
                         continue;
@@ -236,12 +239,12 @@ impl Writer {
         use_it(&mut sheet.pictures, shown.picture);
     }
 
-    fn text(&mut self, x: f32, y: f32, run: &Run, sheet: &mut Sheet) {
+    fn text(&mut self, x: f32, y: f32, run: &Run, quiet: bool, sheet: &mut Sheet) {
         if run.size <= 0.0 || run.letters.is_empty() || run.color[3] == 0 {
             return;
         }
-        let number = run.face.number;
-        let used = self.fonts.entry(number).or_insert_with(|| Used { face: run.face.clone(), glyphs: BTreeMap::new() });
+        let number = run.face.number * 2 + quiet as usize;
+        let used = self.fonts.entry(number).or_insert_with(|| Used { face: run.face.clone(), quiet, glyphs: BTreeMap::new() });
         for l in &run.letters {
             used.glyphs.entry(l.glyph).or_insert(l.c);
         }
@@ -319,15 +322,18 @@ impl Writer {
         let (first, last) = (stops[0].0, stops[stops.len() - 1].0);
         // The first and the last colour need not be at the ends of the line.
         let at = |t: f32| (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
-        let (kind, line) = if g.round {
-            let r = (x1 - x0).hypot(y1 - y0);
-            (3, format!("{0} {1} {2} {0} {1} {3}", N(x0), N(y0), N(r * first), N(r * last)))
-        } else {
-            let ((x0, y0), (x1, y1)) = (at(first), at(last));
-            (2, format!("{} {} {} {}", N(x0), N(y0), N(x1), N(y1)))
+        let ((ax, ay), (bx, by)) = (at(first), at(last));
+        // Circles around a point that lies outside of the last one must not
+        // become larger than it, they would cover everything.
+        let (kind, line, go_on) = match g.radius {
+            Some(r) => {
+                let line = format!("{} {} {} {} {} {}", N(ax), N(ay), N(r * first), N(bx), N(by), N(r * last));
+                (3, line, (x1 - x0).hypot(y1 - y0) < r * 0.99)
+            }
+            None => (2, format!("{} {} {} {}", N(ax), N(ay), N(bx), N(by)), true),
         };
         self.add(format!(
-            "<< /ShadingType {kind} /ColorSpace /{} /Coords [{line}] /Domain [{} {}] /Extend [true true] /Function {function} >>",
+            "<< /ShadingType {kind} /ColorSpace /{} /Coords [{line}] /Domain [{} {}] /Extend [true {go_on}] /Function {function} >>",
             if alpha { "DeviceGray" } else { "DeviceRGB" },
             N(first),
             N(last),
@@ -336,7 +342,8 @@ impl Writer {
 
     fn gradient(&mut self, path: &Path, g: &Gradient, sheet: &mut Sheet) {
         let different = g.stops.windows(2).any(|w| w[0].0 != w[1].0);
-        if g.stops.len() < 2 || !different || g.line[..2] == g.line[2..] {
+        let nowhere = g.radius.map_or(g.line[..2] == g.line[2..], |r| r <= 0.0);
+        if g.stops.len() < 2 || !different || nowhere {
             let color = g.stops.last().map_or([0; 4], |s| s.1);
             return self.draw(&[Op::Fill(Rc::new(path.clone()), Paint::Color(color))], sheet, 0);
         }
@@ -393,7 +400,7 @@ impl Writer {
             let _ = writeln!(map, "{} beginbfchar", part.len());
             for (glyph, c) in part {
                 let _ = write!(map, "<{glyph:04X}> <");
-                for unit in c.encode_utf16(&mut [0; 2]) {
+                for unit in if used.quiet { '\u{feff}' } else { **c }.encode_utf16(&mut [0; 2]) {
                     let _ = write!(map, "{unit:04X}");
                 }
                 map += ">\n";

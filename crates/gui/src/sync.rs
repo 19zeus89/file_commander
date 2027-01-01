@@ -5,6 +5,7 @@ use crate::app::{background, App, Child};
 use crate::tools::{new_window, window};
 use crate::viewer::forget;
 use commander_core::config::Config;
+use commander_core::drives::has_trash;
 use commander_core::ops::{Job, Op, Phase};
 use commander_core::sync::{self, Action, Base, Direction, Item, Options, Part, Scan, Stat, Thing};
 use commander_core::{format, fs, journal, tr, vfs};
@@ -485,8 +486,8 @@ impl SyncTool {
         let mut warning = Vec::new();
         let gone = has(Part::DeletedLeft) + has(Part::DeletedRight);
         if gone > 0 {
-            let remote = has(Part::DeletedLeft) > 0 && fs::is_remote(left) || has(Part::DeletedRight) > 0 && fs::is_remote(right);
-            let how = if self.trash() && !remote { "Files will go to the recycle bin" } else { "Files will be deleted for good" };
+            let for_good = has(Part::DeletedLeft) > 0 && !has_trash(left) || has(Part::DeletedRight) > 0 && !has_trash(right);
+            let how = if self.trash() && !for_good { "Files will go to the recycle bin" } else { "Files will be deleted for good" };
             warning.push(format!("{}: {gone}. {}.", tr("Will be deleted"), tr(how)));
         }
         if scan.empty[0] && has(Part::DeletedRight) > 0 || scan.empty[1] && has(Part::DeletedLeft) > 0 {

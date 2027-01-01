@@ -69,7 +69,7 @@ fn change(bits: &[(&str, u32)], first: &[i32], now: &[i32], inside: bool) -> (u3
 
 /// "31.12.2026" and "15:49:15"
 fn parts(t: Option<SystemTime>) -> (SharedString, SharedString) {
-    let text = format::date_full(t);
+    let text = format::date_to_edit(t);
     let (day, time) = text.split_once(' ').unwrap_or_default();
     (day.into(), time.into())
 }

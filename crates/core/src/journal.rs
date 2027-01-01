@@ -4,10 +4,11 @@
 //! Each operation has a file of its own with one line of JSON for the operation and
 //! one for each thing. Contents of files, passwords and keys are never in it.
 
+use crate::drives::has_trash;
 use crate::filter::CopyOptions;
 use crate::format::date_full;
 use crate::ops::{describe, DeleteMode, Job};
-use crate::{fs, tr};
+use crate::{fs, fsutil, tr};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
@@ -20,6 +21,8 @@ use std::time::{Duration, SystemTime};
 pub const MOST: usize = 20_000;
 /// So many operations.
 const FILES: usize = 500;
+/// So many bytes are compared before the question whether to take something back.
+const AT_ONCE: u64 = 16 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Did {
@@ -61,6 +64,9 @@ pub struct Item {
     /// Of a copy, so that a changed one is not deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<(u64, u64)>,
+    /// What the file system has noted about the copy, see [`fsutil::change_time`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<i64>,
     /// Something else had this place before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replaced: bool,
@@ -101,7 +107,7 @@ pub fn stamp(size: u64, modified: Option<SystemTime>) -> (u64, u64) {
 
 impl Item {
     pub fn new(did: Did, from: &Path, to: &Path) -> Item {
-        Item { did, from: from.into(), to: to.into(), why: String::new(), stamp: None, replaced: false }
+        Item { did, from: from.into(), to: to.into(), why: String::new(), stamp: None, changed: None, replaced: false }
     }
 
     pub fn line(&self) -> String {
@@ -235,7 +241,8 @@ impl Record {
             Job::Sync { steps, .. } => (Kind::Other, "Synchronizing", none(), steps.len(), none()),
             Job::Attributes { paths, .. } => (Kind::Other, "Changing attributes", first(paths), paths.len(), none()),
             Job::Undo(undo) => {
-                let first = undo.renames.iter().chain(&undo.moves).chain(&undo.aside).map(|p| &p.0).chain(&undo.copies).next();
+                let all = undo.renames.iter().chain(&undo.moves).chain(&undo.aside).map(|p| &p.0);
+                let first = all.chain(undo.copies.iter().map(|c| &c.path)).next();
                 (Kind::Other, "Undoing", first.and_then(|p| fs::parent(p)).map_or_else(none, Path::to_path_buf), undo.count(), none())
             }
             _ => return None,
@@ -447,6 +454,74 @@ pub fn retry(record: &Record, items: &[Item]) -> Result<Job, String> {
     }
 }
 
+pub const CHANGED: &str = "It has been changed since then";
+pub const GONE: &str = "It is no longer there";
+const MAYBE: &str = "It may have been changed since then, this cannot be checked";
+
+/// A copy that was made, and how it was then.
+#[derive(Clone, Debug)]
+pub struct Copy {
+    pub path: PathBuf,
+    pub from: PathBuf,
+    stamp: Option<(u64, u64)>,
+    changed: Option<i64>,
+    /// So much has to be read to be sure.
+    pub read: u64,
+}
+
+pub enum Look {
+    Same,
+    /// The size and the date are the same, which says little about the contents.
+    Unsure(u64),
+    /// It is another file now.
+    Left(&'static str),
+}
+
+impl Copy {
+    pub fn look(&self) -> Look {
+        let meta = match fs::symlink_metadata(&self.path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Look::Left(GONE),
+            Err(_) => return Look::Left(MAYBE),
+        };
+        let link = meta.file_type().is_symlink();
+        // Links are remembered without a size and a date.
+        if link && self.stamp == Some((0, 0)) {
+            return Look::Same;
+        }
+        if link || meta.is_dir() || !unchanged(self.stamp, &meta) {
+            return Look::Left(CHANGED);
+        }
+        match self.changed {
+            _ if meta.len() == 0 => Look::Same,
+            Some(old) if fsutil::change_time(&self.path) == Some(old) => Look::Same,
+            _ => Look::Unsure(meta.len()),
+        }
+    }
+
+    /// The reason if the copy is not the same as the original: one of both is not as
+    /// it was.
+    pub fn why_not(&self) -> &'static str {
+        if fs::metadata(&self.from).is_ok_and(|m| unchanged(self.stamp, &m)) { CHANGED } else { MAYBE }
+    }
+
+    /// Like `look`, but reads files that are not too large at once. `budget` is for
+    /// all of them.
+    fn look_closely(&mut self, budget: &mut u64) -> Look {
+        let look = self.look();
+        let Look::Unsure(size) = look else { return look };
+        self.read = size;
+        if size > *budget || fs::is_remote(&self.path) || fs::is_remote(&self.from) {
+            return look;
+        }
+        *budget -= size;
+        match (fs::read(&self.from), fs::read(&self.path)) {
+            (Ok(a), Ok(b)) if a == b => Look::Same,
+            _ => Look::Left(self.why_not()),
+        }
+    }
+}
+
 /// How to take an operation back. Everything is looked at again when it runs.
 #[derive(Clone, Debug, Default)]
 pub struct Undo {
@@ -455,7 +530,9 @@ pub struct Undo {
     pub renames: Vec<(PathBuf, PathBuf)>,
     /// Back to the old place.
     pub moves: Vec<(PathBuf, PathBuf)>,
-    pub copies: Vec<PathBuf>,
+    pub copies: Vec<Copy>,
+    /// So many of them are compared with their originals first.
+    unsure: usize,
     /// Folders that go if they are empty then, and what they were made of.
     pub folders: Vec<(PathBuf, PathBuf)>,
     /// They had to make room, one after the other.
@@ -486,11 +563,15 @@ impl Undo {
         for (what, n) in [
             ("Names that will be given back", self.renames.len() + self.aside.len()),
             ("Moved back to the old place", self.moves.len()),
+            // The question has to be right if they are really deleted.
             (if self.trash { "Copies that go to the recycle bin" } else { "Copies that will be deleted" }, self.copies.len()),
         ] {
             if n > 0 {
                 lines.push(format!("{}: {n}", tr(what)));
             }
+        }
+        if self.unsure > 0 {
+            lines.push(format!("{}: {}", tr("Compared with the originals first, changed ones stay"), self.unsure));
         }
         if !self.left.is_empty() {
             lines.push(format!("\n{}: {}", tr("Stays as it is"), self.left.len()));
@@ -520,6 +601,7 @@ pub fn undo(record: &Record, items: &[Item], trash: bool) -> Result<Undo, String
     // What makes room for something that comes back.
     let leaving: HashSet<&Path> = items.iter().filter(|i| i.did != Did::Skipped && i.did != Did::Failed).map(|i| &*i.to).collect();
     let free = |p: &Path| fs::symlink_metadata(p).is_err() || leaving.contains(p);
+    let mut budget = AT_ONCE;
     for i in items.iter().rev() {
         let mut stay = |why: &str| u.left.push((i.to.clone(), tr(why)));
         match i.did {
@@ -527,11 +609,17 @@ pub fn undo(record: &Record, items: &[Item], trash: bool) -> Result<Undo, String
             Did::Appended => stay("Something was appended to it, that cannot be taken out"),
             Did::Folder => u.folders.push((i.to.clone(), i.from.clone())),
             Did::Copied if i.replaced => stay("It has replaced another file, which cannot be restored"),
-            _ if fs::symlink_metadata(&i.to).is_err() => stay("It is no longer there"),
             Did::Copied => {
-                let same = fs::symlink_metadata(&i.to).is_ok_and(|m| unchanged(i.stamp, &m));
-                if same { u.copies.push(i.to.clone()) } else { stay("It has been changed since then") }
+                let mut c = Copy { path: i.to.clone(), from: i.from.clone(), stamp: i.stamp, changed: i.changed, read: 0 };
+                match c.look_closely(&mut budget) {
+                    Look::Left(why) => stay(why),
+                    look => {
+                        u.unsure += matches!(look, Look::Unsure(_)) as usize;
+                        u.copies.push(c);
+                    }
+                }
             }
+            _ if fs::symlink_metadata(&i.to).is_err() => stay(GONE),
             Did::Moved | Did::Renamed if !free(&i.from) => stay("The old place is taken"),
             Did::Renamed if whole => u.renames.push((i.to.clone(), i.from.clone())),
             Did::Renamed => u.aside.push((i.to.clone(), i.from.clone())),
@@ -549,13 +637,14 @@ pub fn undo(record: &Record, items: &[Item], trash: bool) -> Result<Undo, String
             None => tr("Nothing has been changed"),
         });
     }
+    u.trash = trash && u.copies.iter().all(|c| has_trash(&c.path));
     Ok(u)
 }
 
 /// Some file systems keep only even seconds.
 fn unchanged(stamp: Option<(u64, u64)>, meta: &fs::Metadata) -> bool {
     let now = self::stamp(meta.len(), meta.modified().ok());
-    stamp.is_some_and(|old| meta.file_type().is_symlink() || old.0 == now.0 && old.1.abs_diff(now.1) <= 2)
+    stamp.is_some_and(|old| old.0 == now.0 && old.1.abs_diff(now.1) <= 2)
 }
 
 /// Why something has failed, in one line.

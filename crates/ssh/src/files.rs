@@ -162,6 +162,10 @@ pub fn rename(name: &str, from: &[u8], to: &[u8]) -> io::Result<()> {
     })
 }
 
+fn same_letters(a: &[u8], b: &[u8]) -> bool {
+    String::from_utf8_lossy(a).to_lowercase() == String::from_utf8_lossy(b).to_lowercase()
+}
+
 /// The old file is put aside first, so that it is not lost when this fails.
 async fn replace(sftp: &SftpSession, from: &[u8], to: &[u8]) -> Result<(), Error> {
     let aside = [to, format!(".{}.old", std::process::id()).as_bytes()].concat();
@@ -169,8 +173,12 @@ async fn replace(sftp: &SftpSession, from: &[u8], to: &[u8]) -> Result<(), Error
     match sftp.rename(from, to).await {
         Ok(()) => sftp.remove_file(&aside).await,
         Err(e) => {
-            let _ = sftp.rename(&aside, to).await;
-            Err(e)
+            let back = sftp.rename(&aside, to).await;
+            // It was gone together with the old one and is there again with it: for a
+            // computer that does not tell `a` from `A` they are one file.
+            let gone = matches!(&e, Error::Status(s) if s.status_code == StatusCode::NoSuchFile);
+            let one = back.is_ok() && gone && same_letters(from, to) && sftp.symlink_metadata(from).await.is_ok();
+            if one { Ok(()) } else { Err(e) }
         }
     }
 }

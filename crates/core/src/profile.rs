@@ -1,7 +1,7 @@
 //! Settings that are carried to another computer. Computers, passwords, windows
 //! and histories stay at home.
 
-use crate::config::{Bookmark, Config, Program, Settings, Template, VERSION};
+use crate::config::{Bookmark, Config, Program, Settings, Template, Workspace, VERSION};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +17,7 @@ pub struct Profile {
     pub settings: Settings,
     pub programs: Vec<Program>,
     pub hotlist: Vec<Bookmark>,
+    pub workspaces: Vec<Workspace>,
     pub searches: Vec<Template>,
     pub renames: Vec<crate::rename::Template>,
 }
@@ -56,6 +57,7 @@ pub fn write(cfg: &Config) -> io::Result<String> {
         settings: cfg.settings.clone(),
         programs: cfg.programs.clone(),
         hotlist: cfg.hotlist.clone(),
+        workspaces: cfg.workspaces.clone(),
         searches: cfg.searches.clone(),
         renames: cfg.renames.clone(),
     };
@@ -131,6 +133,11 @@ impl Config {
                 self.hotlist.push(b);
             }
         }
+        for w in new.workspaces {
+            if !self.workspaces.iter().any(|t| t.name == w.name) {
+                self.workspaces.push(w);
+            }
+        }
         for s in new.searches {
             if !self.searches.iter().any(|t| t.name == s.name) {
                 self.searches.push(s);
@@ -170,6 +177,7 @@ mod tests {
         cfg.command_history.push("secret".into());
         cfg.servers.push(commander_ssh::Server { host: "secret".into(), ..Default::default() });
         cfg.programs.push(program("User.1", "Pack"));
+        cfg.keep_workspace(Workspace { name: "Work".into(), ..Default::default() });
         let text = write(&cfg).unwrap();
         assert!(!text.contains("secret"));
         let read = read(&text).unwrap();
@@ -178,6 +186,7 @@ mod tests {
         other.adopt(read.profile);
         assert_eq!(other.settings.theme, Theme::Dark);
         assert_eq!(other.settings.keys, cfg.settings.keys);
+        assert_eq!(other.workspaces, cfg.workspaces);
         // It has not been seen on this computer.
         assert!(!other.programs[0].trusted);
     }

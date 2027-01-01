@@ -2,7 +2,8 @@
 
 use crate::app::App;
 use crate::draw::Canvas;
-use commander_core::config::ViewMode;
+use commander_core::config::{SavedPanel, SavedTab, ViewMode};
+use commander_core::panel::Panel;
 use commander_ssh::testing::{Options, TestServer};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -80,6 +81,17 @@ impl Run {
         self.dir.path().join("right")
     }
 
+    /// The folder on the right has another name when the program starts.
+    fn start_without_right(&mut self) {
+        let right = self.right();
+        std::fs::rename(&right, right.with_file_name("away")).unwrap();
+        let tab = SavedTab { path: right, ..Default::default() };
+        let saved = SavedPanel { tabs: vec![tab], ..Default::default() };
+        self.app.panels[1] = Panel::restore(&saved, ViewMode::Columns, self.left());
+        self.app.refresh(1);
+        self.wait("no folder", |r| r.app.tab(1).missing().is_some());
+    }
+
     fn screen(&mut self) -> String {
         let mut buf = Buffer::empty(Rect::new(0, 0, 100, 30));
         self.app.paint(&mut Canvas { buf: &mut buf });
@@ -88,7 +100,11 @@ impl Run {
     }
 
     fn wait(&mut self, what: &str, done: impl Fn(&mut Run) -> bool) {
-        let end = Instant::now() + Duration::from_secs(10);
+        self.wait_long(what, 10, done);
+    }
+
+    fn wait_long(&mut self, what: &str, seconds: u64, done: impl Fn(&mut Run) -> bool) {
+        let end = Instant::now() + Duration::from_secs(seconds);
         loop {
             self.app.tick();
             if done(self) {
@@ -197,6 +213,91 @@ fn masks_and_the_history() {
     r.keys("Enter");
     r.wait("the way back", |r| !b.exists() && r.app.ops.is_empty());
     assert!(!r.right().join("a.txt").exists() && r.left().join("a.txt").exists());
+}
+
+/// The folder of the other panel is away for a while: it keeps its place, nothing is
+/// written anywhere else, and it is there again after Enter.
+#[test]
+fn a_missing_folder_waits() {
+    let mut r = Run::new();
+    let (right, away) = (r.right(), r.right().with_file_name("away"));
+    r.start_without_right();
+    assert_eq!(r.app.panels[1].save().tabs[0].path, right);
+    r.cursor_on("a.txt");
+    r.keys("F5");
+    r.wait_for("Not possible");
+    r.keys("Enter Tab F7");
+    r.wait_for("Not possible");
+    r.keys("Enter");
+    assert!(!right.exists() && !away.join("a.txt").exists());
+
+    std::fs::rename(&away, &right).unwrap();
+    r.keys("Enter");
+    r.wait("the folder", |r| r.app.tab(1).is_loaded());
+    r.keys("Tab F5 Enter");
+    r.wait_file(&right.join("a.txt"));
+
+    // Or the nearest one.
+    r.start_without_right();
+    r.keys("Tab Ctrl+PgUp");
+    let up = right.parent().unwrap().to_path_buf();
+    r.wait("the folder above", |r| r.app.tab(1).is_loaded() && r.app.tab(1).location.local() == Some(&up));
+}
+
+#[test]
+fn workspaces_by_keys() {
+    let mut run = Run::new();
+    run.keys("Alt+w");
+    run.wait_for("Both panels");
+    run.keys("Enter");
+    run.wait_for("Passwords are never saved");
+    run.text("mine");
+    run.keys("Enter");
+    run.wait("the workspace", |r| r.app.cfg.workspaces.iter().any(|w| w.name == "mine"));
+    let saved = commander_core::config::Config::load().workspaces;
+    let saved = saved.iter().find(|w| w.name == "mine").expect("written at once");
+    assert_eq!((&saved.left.tabs[0].path, &saved.right.tabs[0].path), (&run.left(), &run.right()));
+
+    // Another folder and a filter, then back. What the other version shows as a tree
+    // is a list of files here, and a folder that is away keeps its tab.
+    run.app.cfg.workspaces.retain(|w| w.name == "mine");
+    run.app.cfg.workspaces[0].left.tabs[0].tree = true;
+    let gone = SavedTab { path: run.left().join("gone"), ..Default::default() };
+    run.app.cfg.workspaces[0].right = SavedPanel { tabs: vec![gone], ..Default::default() };
+    run.cursor_on("sub");
+    run.keys("Enter");
+    run.wait_for("deep.txt");
+    run.keys("Alt+w");
+    run.wait_for("mine");
+    run.keys("Enter");
+    run.wait_for("b.txt");
+    run.wait_for("Enter tries it again");
+    assert_eq!(run.app.tab(1).location.work_dir(), run.left().join("gone"));
+    std::fs::create_dir(run.left().join("gone")).unwrap();
+    std::fs::write(run.left().join("gone/here again.txt"), "").unwrap();
+    run.keys("Tab Enter");
+    run.wait_for("here again.txt");
+}
+
+#[test]
+fn only_one_type_of_files() {
+    let mut run = Run::new();
+    std::fs::write(run.left().join("photo.png"), "x").unwrap();
+    run.wait_for("photo.png");
+    run.app.command("FilterKind");
+    run.wait_for("Folders: 1");
+    // Everything, folders, pictures
+    run.keys("Down Down Enter");
+    run.wait("only the picture", |r| r.app.tab(0).rows.len() == 2);
+    let screen = run.screen();
+    assert!(screen.contains("photo.png") && !screen.contains("a.txt"), "{screen}");
+    assert!(screen.contains("Filter: Pictures"), "{screen}");
+    // "Show all" ends it, too.
+    run.keys("Ctrl+f");
+    run.wait_for("Show all");
+    run.keys("Tab Tab Enter");
+    run.wait_for("a.txt");
+    assert!(!run.app.tab(0).is_filtered());
 }
 
 #[test]
@@ -730,6 +831,9 @@ fn pictures() {
         println!("{keys}\n{}", r.screen());
         r.keys("Esc");
     }
+    r.keys("Ctrl+Q");
+    r.start_without_right();
+    println!("{}", r.screen());
 }
 
 #[test]
@@ -760,4 +864,223 @@ fn a_drive_of_another_computer() {
     run.cursor_on("folder");
     run.keys("Enter");
     run.wait_for("ssh://nas/folder");
+}
+
+/// A real place in the network: a folder of Windows or another computer over SSH.
+/// `COMMANDER_TEST_PLACE` is a folder there, a new one is made in it and deleted in the
+/// end. For SSH `COMMANDER_TEST_SERVER` is "user@host:port", its drive is "check" and
+/// its password is in the key store already. `COMMANDER_TEST_DENIED` is a folder that
+/// cannot be read. `COMMANDER_TEST_OWN` is set for our own server. While the file
+/// `COMMANDER_TEST_CUT` exists there is no connection.
+#[test]
+#[ignore]
+fn a_real_place() {
+    use commander_core::{fs, vfs};
+    let var = |name: &str| std::env::var(format!("COMMANDER_TEST_{name}")).ok();
+    let place = vfs::resolve_input(Path::new(""), &var("PLACE").expect("COMMANDER_TEST_PLACE"));
+    let mut r = Run::new();
+    if let Some(server) = var("SERVER") {
+        let (user, rest) = server.split_once('@').unwrap();
+        let (host, port) = rest.rsplit_once(':').unwrap();
+        let (host, user, port) = (host.into(), user.into(), port.parse().unwrap());
+        let server = commander_core::ssh::Server { name: "check".into(), host, port, user, remember: true, ..Default::default() };
+        r.app.cfg.servers.push(server);
+        commander_core::ssh::set_servers(&r.app.cfg.servers);
+    }
+    let started = Instant::now();
+    let told = |what: &str, since: Instant| println!("{what}: {:.1} s", since.elapsed().as_secs_f32());
+    let is_there = |r: &Run, side: usize, dir: &Path| {
+        let t = r.app.tab(side);
+        t.is_loaded() && !t.is_loading() && t.location.local() == Some(dir)
+    };
+
+    r.app.go(0, vfs::Location::Local(place.clone()), None);
+    let asked = |r: &mut Run, text: &str| r.screen().contains(text);
+    r.wait_long("the place", 30, |r| is_there(r, 0, &place) || asked(r, "Connect to a new computer?"));
+    if !is_there(&r, 0, &place) {
+        r.keys("Enter");
+        r.wait_long("the place", 30, |r| is_there(r, 0, &place) || asked(r, "Password required"));
+    }
+    if !is_there(&r, 0, &place) {
+        // That of our own server, another one is never typed here.
+        assert!(var("OWN").is_some(), "the password is not in the key store");
+        r.text("only for tests");
+        r.keys("Enter");
+        r.wait("the place", |r| is_there(r, 0, &place));
+    }
+    told("connected, the folder is shown", started);
+
+    let name = format!("commander_check_{}", std::process::id());
+    let there = place.join(&name);
+    assert!(fs::symlink_metadata(&there).is_err(), "{name} is there already");
+    r.keys("F7");
+    r.text(&name);
+    r.keys("Enter");
+    r.wait("the new folder", |r| r.app.current().is_some_and(|e| e.name == name));
+    r.keys("Enter");
+    r.wait("the new folder", |r| is_there(r, 0, &there));
+
+    // There and back again.
+    let names = ["a b  c.txt", "Ёжик и «ёлка».txt", "日本語.txt", "emoji 😀.txt", "quote's & $HOME `x`.txt"];
+    let right = r.right();
+    for n in names {
+        std::fs::write(right.join(n), n).unwrap();
+    }
+    std::fs::create_dir_all(right.join("many/deep")).unwrap();
+    for i in 0..100 {
+        std::fs::write(right.join(format!("many/{i}.txt")), i.to_string().repeat(i)).unwrap();
+    }
+    let size = var("SIZE").map_or(48, |s| s.parse().unwrap()) << 20;
+    let mut big: Vec<u8> = Vec::with_capacity(size);
+    let mut x = 1u32;
+    while big.len() < size {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        big.extend(x.to_le_bytes());
+    }
+    std::fs::write(right.join("big.bin"), &big).unwrap();
+    let all_done = |r: &mut Run, what: &str| {
+        r.wait_long(what, 60, |r| r.app.ops.is_empty());
+        let screen = r.screen();
+        assert!(r.app.dialogs.is_empty(), "{what}:\n{screen}");
+    };
+    r.app.refresh(1);
+    r.wait("the files here", |r| r.app.tab(1).entries.iter().any(|e| e.name == "big.bin"));
+    let start = Instant::now();
+    r.keys("Tab Ctrl+a F5 Enter");
+    all_done(&mut r, "copying there");
+    told("106 files copied there", start);
+    r.wait("their names", |r| names.iter().all(|n| r.app.tab(0).entries.iter().any(|e| e.name == *n)));
+    let back = right.join("back");
+    std::fs::create_dir(&back).unwrap();
+    r.app.go(1, vfs::Location::Local(back.clone()), None);
+    r.wait("the folder here", |r| is_there(r, 1, &back));
+    let start = Instant::now();
+    r.keys("Tab Ctrl+a F5 Enter");
+    all_done(&mut r, "copying back");
+    told("106 files copied back", start);
+    assert!(std::fs::read(back.join("big.bin")).unwrap() == big);
+    for n in names {
+        assert_eq!(std::fs::read_to_string(back.join(n)).unwrap(), n);
+    }
+    for i in 0..100 {
+        assert_eq!(std::fs::read_to_string(back.join(format!("many/{i}.txt"))).unwrap(), i.to_string().repeat(i));
+    }
+    assert!(back.join("many/deep").is_dir());
+
+    // Another name, and the contents in the viewer.
+    r.keys("Esc");
+    r.cursor_on(names[2]);
+    r.keys("Shift+F6");
+    (0..names[2].chars().count()).for_each(|_| r.keys("End Backspace"));
+    r.text("другое имя.txt");
+    r.keys("Enter");
+    r.wait("the other name", |r| r.app.tab(0).entries.iter().any(|e| e.name == "другое имя.txt"));
+    assert!(fs::symlink_metadata(&there.join(names[2])).is_err());
+    r.cursor_on("другое имя.txt");
+    r.keys("F3");
+    r.wait_for("Encoding");
+    r.wait_for("日");
+    r.keys("Esc");
+
+    // Cancelled on the way: nothing unfinished is left.
+    let half = there.join("half");
+    let begun = |r: &Run| r.app.ops.first().is_some_and(|o| o.op.snapshot().bytes_done > 1 << 20);
+    let copy_big = |r: &mut Run, to: &Path| {
+        fs::create_dir(to).unwrap();
+        r.app.go(0, vfs::Location::Local(to.to_path_buf()), None);
+        r.wait("the empty folder", |r| is_there(r, 0, to));
+        r.app.active = 1;
+        r.cursor_on("big.bin");
+        r.keys("F5 Enter");
+        assert!(!r.app.ops.is_empty(), "{}", r.screen());
+        r.wait("a part of the file", |r| begun(r) || r.app.ops.is_empty());
+    };
+    copy_big(&mut r, &half);
+    let start = Instant::now();
+    match r.app.ops.first() {
+        Some(o) => o.op.cancel(),
+        None => println!("too fast to be cancelled"),
+    }
+    r.wait("the end", |r| r.app.ops.is_empty());
+    told("cancelled", start);
+    let left: Vec<_> = fs::read_dir(&half).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(left.is_empty() || left == ["big.bin"], "{left:?}");
+    r.app.dialogs.clear();
+
+    if let Some(denied) = var("DENIED") {
+        let denied = vfs::resolve_input(Path::new(""), &denied);
+        r.app.go(0, vfs::Location::Local(denied.clone()), None);
+        // Windows looks long for a computer that is not there.
+        let start = Instant::now();
+        r.wait_long("a refusal", 60, |r| !r.app.dialogs.is_empty());
+        told("the folder cannot be shown", start);
+        println!("a folder that cannot be shown:\n{}", r.screen());
+        r.app.dialogs.clear();
+        // A tab keeps such a place, too, and leads away from it.
+        let tab = SavedTab { path: denied.clone(), ..Default::default() };
+        let saved = SavedPanel { tabs: vec![tab], active: 0, tabbed: true };
+        r.app.panels[0] = Panel::restore(&saved, ViewMode::Columns, r.left());
+        r.app.active = 0;
+        r.app.show_tab(0);
+        r.wait_long("the reason", 60, |r| r.app.tab(0).problem().is_some());
+        println!("{}", r.screen());
+        assert_eq!(r.app.tab(0).location.local(), Some(&*denied));
+        r.keys("Ctrl+PgUp");
+        r.wait_long("the nearest folder", 60, |r| r.app.tab(0).is_loaded());
+        println!("the nearest folder: {}", r.app.tab(0).location.display());
+    }
+
+    if let Some(cut) = var("CUT") {
+        // In the middle of a file, and then again.
+        let half = there.join("half again");
+        copy_big(&mut r, &half);
+        std::fs::write(&cut, "").unwrap();
+        let start = Instant::now();
+        r.wait_long("a question or an error", 60, |r| !r.app.dialogs.is_empty());
+        told("the lost connection is noticed", start);
+        println!("{}", r.screen());
+        std::fs::remove_file(&cut).unwrap();
+        // "Retry" is the first button.
+        r.keys("Enter");
+        r.wait_long("the whole file", 60, |r| r.app.ops.is_empty());
+        assert!(fs::read(&half.join("big.bin")).unwrap() == big);
+        println!("the copy goes on after \"Retry\" and is complete");
+        r.app.dialogs.clear();
+
+        // The program starts while the computer is away.
+        std::fs::write(&cut, "").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let tab = SavedTab { path: there.clone(), ..Default::default() };
+        let other = SavedTab { path: r.left(), ..Default::default() };
+        let saved = SavedPanel { tabs: vec![tab, other], active: 0, tabbed: true };
+        r.app.panels[0] = Panel::restore(&saved, ViewMode::Columns, r.left());
+        r.app.active = 0;
+        r.app.show_tab(0);
+        let start = Instant::now();
+        r.wait_long("the missing folder", 30, |r| r.app.tab(0).problem().is_some() || !r.app.dialogs.is_empty());
+        told("a restored tab without a connection", start);
+        println!("{}", r.screen());
+        r.app.dialogs.clear();
+        r.keys("Ctrl+Tab");
+        r.wait_for("b.txt");
+        r.keys("Ctrl+Tab");
+        std::fs::remove_file(&cut).unwrap();
+        r.wait_long("the folder again", 30, |r| {
+            let problem = r.app.tab(0).problem().is_some();
+            if !r.app.dialogs.is_empty() || problem && !r.app.tab(0).is_loading() {
+                r.keys("Enter");
+            }
+            is_there(r, 0, &there)
+        });
+        println!("it is back after Enter");
+    }
+
+    r.app.dialogs.clear();
+    r.app.active = 0;
+    r.app.go(0, vfs::Location::Local(place.clone()), Some(name.clone()));
+    r.wait("the place", |r| is_there(r, 0, &place) && r.app.current().is_some_and(|e| e.name == name));
+    let start = Instant::now();
+    r.keys("F8 Enter");
+    r.wait_long("nothing", 40, |r| r.app.ops.is_empty() && fs::symlink_metadata(&there).is_err());
+    told("everything deleted there", start);
 }

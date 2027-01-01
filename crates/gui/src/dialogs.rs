@@ -348,7 +348,7 @@ pub struct MenuItem {
     pub detail: String,
     pub enabled: bool,
     pub checked: bool,
-    /// `None` is a separator.
+    /// `None` is a separator, or a heading if there is a title.
     pub action: Option<Action>,
 }
 
@@ -374,8 +374,12 @@ impl MenuItem {
     }
 
     pub fn separator() -> MenuItem {
+        MenuItem::heading("")
+    }
+
+    pub fn heading(title: &str) -> MenuItem {
         MenuItem {
-            title: String::new(),
+            title: title.into(),
             detail: String::new(),
             enabled: false,
             checked: false,

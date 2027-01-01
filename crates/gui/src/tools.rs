@@ -2,8 +2,9 @@
 
 use crate::app::{later, theme_index, App, Child};
 use crate::rows::NAME_LENGTHS;
+use crate::thumbs::SIZES;
 use crate::viewer::forget;
-use commander_core::config::{After, MenuKind, Settings, SizeFormat, Theme, LINE, QUICK_ACTIONS};
+use commander_core::config::{After, DateFormat, MenuKind, Settings, SizeFormat, Theme, LINE, QUICK_ACTIONS};
 use commander_core::{i18n, programs, threads, tr};
 use commander_ui::{
     ProgramInfo, QuickChoice, SettingsForm, SettingsWindow,
@@ -97,6 +98,13 @@ fn form(s: &Settings) -> SettingsForm {
         },
         size_format: (s.size_format == SizeFormat::Bytes) as i32,
         show_hidden: s.show_hidden,
+        dots: match s.show_dots {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        date_format: (s.date_format == DateFormat::Regional) as i32,
+        thumb_size: (0..SIZES.len()).min_by_key(|&i| SIZES[i].abs_diff(s.thumb_size)).unwrap() as i32,
         natural_sort: s.natural_sort,
         case_sensitive: s.case_sensitive_sort,
         trash: s.delete_to_trash,
@@ -276,12 +284,19 @@ impl SettingsTool {
             n => format!("{n} × {n}"),
         }));
         self.win.set_icon_sizes(model(sizes.to_vec()));
+        self.win.set_thumb_sizes(model(SIZES.map(|n| SharedString::from(format!("{n} × {n}"))).to_vec()));
+        self.show_date();
         self.win.set_has_title(crate::title::POSSIBLE);
         self.win.set_title_key(app.key_of("Palette").into());
         let most = format!("{} ({})", tr("As many as possible"), threads::available());
         let kinds = [tr("Only one thread"), tr("A given number"), most];
         self.win.set_thread_kinds(model(kinds.map(SharedString::from).to_vec()));
         self.show_setup(app);
+    }
+
+    fn show_date(&self) {
+        let now = commander_core::format::date(Some(std::time::SystemTime::now()));
+        self.win.set_date_sample(now.into());
     }
 
     pub fn apply(&self, app: &Rc<App>) {
@@ -300,6 +315,14 @@ impl SettingsTool {
             };
             s.size_format = if f.size_format == 1 { SizeFormat::Bytes } else { SizeFormat::Human };
             s.show_hidden = f.show_hidden;
+            s.show_dots = match f.dots {
+                0 => None,
+                n => Some(n == 1),
+            };
+            s.date_format = if f.date_format == 1 { DateFormat::Regional } else { DateFormat::Fixed };
+            if f.thumb_size != form(s).thumb_size {
+                s.thumb_size = SIZES.get(f.thumb_size as usize).copied().unwrap_or(128);
+            }
             s.natural_sort = f.natural_sort;
             s.case_sensitive_sort = f.case_sensitive;
             s.delete_to_trash = f.trash;
@@ -351,6 +374,7 @@ impl SettingsTool {
             old != s.language
         };
         app.apply_settings();
+        self.show_date();
         if language {
             self.texts(app);
         }

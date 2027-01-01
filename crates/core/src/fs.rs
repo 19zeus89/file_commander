@@ -568,13 +568,35 @@ pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
 
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     match (split(from.as_ref()), split(to.as_ref())) {
-        (None, None) => std::fs::rename(from, to),
+        (None, None) => {
+            std::fs::rename(&from, &to)?;
+            #[cfg(windows)]
+            rename_letters(from.as_ref(), to.as_ref())?;
+            Ok(())
+        }
         (Some((a, from)), Some((b, to))) if a == b => match a {
             Host::Computer(n) => ssh::rename(&n, &from, &to).map_err(readable),
             Host::Phone(n) => phone::rename(&n, &from, &to),
         },
         _ => Err(io::ErrorKind::CrossesDevices.into()),
     }
+}
+
+/// On exFAT Windows says that `name` has become `NAME`, but it has not. That needs
+/// another name in between.
+#[cfg(windows)]
+fn rename_letters(from: &Path, to: &Path) -> io::Result<()> {
+    let small = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    if from.file_name() == to.file_name() || small(from) != small(to) || from.parent() != to.parent() {
+        return Ok(());
+    }
+    let Ok(real) = std::fs::canonicalize(to) else { return Ok(()) };
+    if real.file_name() == to.file_name() || small(&real) != small(to) {
+        return Ok(());
+    }
+    let between = crate::fsutil::aside(to);
+    std::fs::rename(to, &between)?;
+    std::fs::rename(&between, to).inspect_err(|_| drop(std::fs::rename(&between, from)))
 }
 
 /// Where a link leads. The text is that of the other side: relative or not.

@@ -779,7 +779,7 @@ impl Worker {
             };
             let real_dir = meta.is_dir() && !meta.file_type().is_symlink();
             let entry = Entry::from_item(&item, &meta, None);
-            if entry.hidden && !self.params.hidden {
+            if entry.is_hidden() && !self.params.hidden {
                 continue;
             }
             if self.params.depth.is_none_or(|d| level < d) && self.params.names.enters(&entry.name) {
@@ -1192,7 +1192,7 @@ fn has_attribute(e: &Entry, which: usize, packed: bool) -> bool {
     let windows = cfg!(windows) && e.attrs & fs::UNIX_MODE == 0;
     match which {
         1 if !windows => e.attrs & 0o222 == 0,
-        2 if !windows => e.hidden,
+        2 if !windows => e.is_hidden(),
         _ => windows && e.attrs & [0x20, 0x1, 0x2, 0x4, 0x10, 0x800, 0x4000][which] != 0,
     }
 }

@@ -77,6 +77,9 @@ fn report(read: &profile::Read, known: &dyn Fn(&str) -> bool, title: &dyn Fn(&st
     if !p.hotlist.is_empty() {
         lines.push(format!("{}: {}", tr("Directory hotlist"), p.hotlist.len()));
     }
+    if !p.workspaces.is_empty() {
+        lines.push(format!("{}: {}", tr("Workspaces"), p.workspaces.len()));
+    }
     if !p.searches.is_empty() {
         lines.push(format!("{}: {}", tr("Search templates"), p.searches.len()));
     }

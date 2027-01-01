@@ -1,14 +1,14 @@
 //! Reading and writing of zip, 7z and tar archives, reading of RAR, CAB and ISO.
 
 use crate::entry::{Entry, Kind};
-use crate::ops::{self, Cancelled, Ctx, ExistsChoice, FileInfo, Thing};
+use crate::ops::{self, Cancelled, Ctx, ExistsChoice, FileInfo, Pace, Thing};
 use crate::libarchive::{self, Kind as Old};
-use crate::{busy, fsutil, rar, tr, udf};
+use crate::{busy, fsutil, rar, threads, tr, udf};
 use std::collections::{HashMap, HashSet};
 use crate::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -235,7 +235,8 @@ impl Index {
                 size: if is_dir { 0 } else { item.size },
                 modified: if own { item.modified } else { None },
                 attrs: 0,
-                hidden: name.starts_with('.'),
+                hidden: false,
+                dotted: name.starts_with('.'),
                 selected: false,
                 dir_size: None,
             });
@@ -332,8 +333,30 @@ fn name_in<R: Read>(f: &zip::read::ZipFile<R>, names: usize) -> String {
     zip_name(f.name_raw(), f.name().map(|n| n.into_owned()).map_err(zip_err), names)
 }
 
-type Cached = (PathBuf, Option<SystemTime>, u64, Arc<Index>);
-static CACHE: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
+/// By this a changed archive is known: its date, its size, and when the file system has
+/// noted a change.
+type State = (Option<SystemTime>, u64, Option<i64>);
+
+fn state(file: &Path) -> io::Result<State> {
+    let meta = fs::metadata(file)?;
+    Ok((meta.modified().ok(), meta.len(), fsutil::change_time(file)))
+}
+
+static CACHE: Mutex<Vec<(PathBuf, State, Arc<Index>)>> = Mutex::new(Vec::new());
+/// Counts the archives that this program has written.
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Something new is in the place of a file. If that was an archive, its contents are
+/// read again, even if it looks like the old one: FAT knows the time only to two seconds.
+pub fn written(file: &Path) {
+    if is_archive(file) {
+        WRITTEN.fetch_add(1, Ordering::SeqCst);
+    }
+    CACHE.lock().unwrap().retain(|c| c.0 != file);
+    // What was unpacked is still shown under its name.
+    NESTED.lock().unwrap().iter_mut().filter(|n| n.outer == file).for_each(|n| n.stamp = None);
+}
+
 static PASSWORDS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
 
 /// Remembers a password until the program exits; it is never written to disk.
@@ -362,26 +385,24 @@ fn password(file: &Path) -> Option<String> {
 
 /// Table of contents, cached while the file stays unchanged.
 pub fn index(file: &Path) -> io::Result<Arc<Index>> {
-    let meta = fs::metadata(file)?;
-    let stamp = (meta.modified().ok(), meta.len());
-    if let Some(hit) = CACHE
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|c| c.0 == file && (c.1, c.2) == stamp)
-    {
-        return Ok(hit.3.clone());
+    let written = WRITTEN.load(Ordering::SeqCst);
+    let state = state(file)?;
+    if let Some(hit) = CACHE.lock().unwrap().iter().find(|c| c.0 == file && c.1 == state) {
+        return Ok(hit.2.clone());
     }
     let index = Arc::new(read_index(file).map_err(|e| match needs_password(&e) {
         true => io::Error::other(NeedPassword(Some(file.into()))),
         false => in_archive(name_of(file), e),
     })?);
     let mut cache = CACHE.lock().unwrap();
-    cache.retain(|c| c.0 != file);
-    if cache.len() >= 8 {
-        cache.remove(0);
+    // It may have been replaced since then.
+    if WRITTEN.load(Ordering::SeqCst) == written {
+        cache.retain(|c| c.0 != file);
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((file.to_path_buf(), state, index.clone()));
     }
-    cache.push((file.to_path_buf(), stamp.0, stamp.1, index.clone()));
     Ok(index)
 }
 
@@ -512,7 +533,8 @@ fn each_part(
 /// An archive inside of another one, unpacked for as long as the program runs.
 struct Nested {
     outer: PathBuf,
-    stamp: (Option<SystemTime>, u64),
+    /// Of the outer one. `None` if that has been written since then.
+    stamp: Option<State>,
     path: String,
     file: PathBuf,
 }
@@ -573,8 +595,7 @@ pub fn reach(file: &Path, inner: &str, cancel: &AtomicBool) -> io::Result<(PathB
     let Some((path, rest)) = next_archive(file, inner)? else {
         return Ok((file.into(), String::new(), inner.into()));
     };
-    let meta = fs::metadata(file)?;
-    let stamp = (meta.modified().ok(), meta.len());
+    let stamp = Some(state(file)?);
     let known = |n: &&Nested| n.outer == file && n.path == path && n.stamp == stamp && n.file.exists();
     let known = NESTED.lock().unwrap().iter().find(known).map(|n| n.file.clone());
     let unpacked = match known {
@@ -651,6 +672,48 @@ fn open_7z(file: &Path) -> io::Result<sevenz_rust2::ArchiveReader<BufReader<File
     sevenz_rust2::ArchiveReader::new(BufReader::new(File::open(file)?), pass).map_err(sz_err)
 }
 
+/// Gives all that is wanted in a 7z archive, until the function says `false`. The files
+/// of a block can only be unpacked one after another, but the other blocks are left out.
+fn each_7z(
+    file: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+    each: &mut dyn FnMut(&sevenz_rust2::ArchiveEntry, &mut dyn Read) -> bool,
+) -> Result<(), sevenz_rust2::Error> {
+    let pass = password(file).map_or_else(sevenz_rust2::Password::empty, |p| p.as_str().into());
+    let mut source = BufReader::new(File::open(file)?);
+    let archive = sevenz_rust2::Archive::read(&mut source, &pass)?;
+    let threads = threads::available() as u32;
+    let fits = |e: &sevenz_rust2::ArchiveEntry| wanted(&norm(e.name()));
+    for i in 0..archive.blocks.len() {
+        let block = sevenz_rust2::BlockDecoder::new(threads, i, &archive, &pass, &mut source);
+        let mut left = block.entries().iter().filter(|e| e.has_stream && fits(e)).count();
+        let mut after = block.entries().iter().filter(|e| e.has_stream).count();
+        let mut go_on = true;
+        if left == 0 {
+            continue;
+        }
+        block.for_each_entries(&mut |e, data| {
+            after -= e.has_stream as usize;
+            if e.has_stream && fits(e) {
+                left -= 1;
+                go_on = each(e, data);
+            }
+            // At its end the block is checked.
+            Ok(go_on && (left > 0 || after == 0))
+        })?;
+        if !go_on {
+            return Ok(());
+        }
+    }
+    // Folders and empty files have no data.
+    for e in archive.files.iter().filter(|e| !e.has_stream && fits(e)) {
+        if !each(e, &mut io::empty()) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Reads the wanted files one after another until the function says `false`. Files
 /// with an unknown password are left out.
 pub fn read_each(
@@ -684,11 +747,7 @@ pub fn read_each(
             }
         }
         Format::SevenZ => {
-            let read = open_7z(file)?.for_each_entries(|e, data| {
-                let path = norm(e.name());
-                Ok(e.is_directory() || !wanted(&path) || each(&path, data))
-            });
-            read.map_err(sz_err)?;
+            each_7z(file, wanted, &mut |e, data| e.is_directory() || each(&norm(e.name()), data)).map_err(sz_err)?;
         }
         Format::Tar(codec) => {
             let mut tar = tar::Archive::new(decoder(codec, File::open(file)?)?);
@@ -753,7 +812,8 @@ impl std::error::Error for Unreadable {}
 
 /// What the library has said about a broken archive.
 pub fn details(e: &io::Error) -> Option<&str> {
-    e.get_ref()?.downcast_ref::<Unreadable>().map(|u| &*u.details)
+    let e = e.get_ref()?;
+    e.downcast_ref::<Unreadable>().map(|u| &*u.details).or_else(|| crate::ops::not_in_trash(e))
 }
 
 pub(crate) fn unreadable(format: &'static str, details: impl ToString) -> io::Error {
@@ -1111,9 +1171,8 @@ fn extract_once(
             }
         }
         Format::SevenZ => {
-            let mut reader = open_7z(file)?;
             let mut stop = None;
-            let res = reader.for_each_entries(|e, data| {
+            let res = each_7z(file, &|path| is_picked(path, picks), &mut |e, data| {
                 let path = norm(e.name());
                 let step = (|| -> Result<(), Fail> {
                     ctx.check()?;
@@ -1126,13 +1185,8 @@ fn extract_once(
                     let time = e.has_last_modified_date.then(|| e.last_modified_date().into());
                     write(ctx, &path, &target, e.size(), time, None, &mut Packed(data, "7z"))
                 })();
-                match step {
-                    Ok(()) => Ok(true),
-                    Err(f) => {
-                        stop = Some(f);
-                        Err(sevenz_rust2::Error::Other("stopped".into()))
-                    }
-                }
+                stop = step.err();
+                stop.is_none()
             });
             if let Some(f) = stop {
                 return Err(f);
@@ -1342,6 +1396,9 @@ fn write_item(
         let _ = fs::remove_file(&new);
         return Err(e);
     }
+    if mode.is_none() && seen.is_some() {
+        fsutil::keep_mode(&target, &new);
+    }
     set_mode(&new, mode);
     if new != target && ctx.settle(&source, &new, &target, seen)?.is_none() {
         ctx.skip_file(0);
@@ -1351,17 +1408,16 @@ fn write_item(
     Ok(Some(target))
 }
 
-#[cfg(unix)]
 fn set_mode(target: &Path, mode: Option<u32>) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Some(m) = mode {
-        // Never restore setuid bits from an archive.
-        let _ = fs::set_permissions(target, fs::Permissions::from_mode(m & 0o777));
+    // Never restore setuid bits from an archive. Some programs write no rights at all.
+    let Some(mode) = mode.map(|m| m & 0o777).filter(|m| *m != 0) else { return };
+    if fs::is_remote(target) {
+        let _ = fs::set_mode(target, mode);
+        return;
     }
+    #[cfg(unix)]
+    let _ = fs::set_permissions(target, std::os::unix::fs::PermissionsExt::from_mode(mode));
 }
-
-#[cfg(not(unix))]
-fn set_mode(_: &Path, _: Option<u32>) {}
 
 /// Which folders come into an archive with the files.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1596,14 +1652,83 @@ struct Source {
 struct Tracked<'a> {
     file: File,
     ctx: &'a mut Ctx,
+    /// Reading is not the work then, see [`Ctx::watched`].
+    pace: Option<&'a Pace>,
 }
 
 impl Read for Tracked<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.ctx.check().map_err(|_| io::Error::other(Cancelled))?;
         let n = self.file.read(buf)?;
-        self.ctx.add_bytes(n as u64);
+        match self.pace {
+            Some(p) => _ = p.read.fetch_add(n as u64, Ordering::Relaxed),
+            None => self.ctx.add_bytes(n as u64),
+        }
         Ok(n)
+    }
+}
+
+/// How LZMA packs so many bytes.
+#[derive(Debug)]
+struct Lzma {
+    preset: u32,
+    /// How long a repetition has to be to take it at once.
+    nice: Option<u32>,
+    /// How far back a repetition is looked for. A thread needs about twelve times as
+    /// much memory.
+    dict: u32,
+    /// Every thread gets a part of this size.
+    part: u64,
+    threads: u32,
+}
+
+impl Lzma {
+    fn new(level: u32, size: u64, threads: usize) -> Lzma {
+        const MB: u64 = 1 << 20;
+        let (preset, nice, most) = match level {
+            0..=3 => (level, None, 4 * MB),
+            4..=6 => (4, Some(32), 8 * MB),
+            // The smallest archive, so all in one piece.
+            _ => (level, Some(128), 64 * MB),
+        };
+        let threads = if level > 6 { 1 } else { threads.max(1) as u64 };
+        let part = size.div_ceil(threads).div_ceil(MB).clamp(4, 16) * MB;
+        let threads = threads.min(size.div_ceil(part)).max(1);
+        // The 7z writer notes other sizes as smaller than they are, and nobody could
+        // unpack that: 64 KB, 96 KB, 128 KB, 192 KB ...
+        let mut sizes = (16..27).flat_map(|n| [1u64 << n, 3 << (n - 1)]);
+        let dict = match threads {
+            1 => sizes.find(|d| *d >= size),
+            _ => sizes.take_while(|d| *d <= part).last(),
+        };
+        Lzma { preset, nice, dict: dict.unwrap_or(most).min(most) as u32, part, threads: threads as u32 }
+    }
+
+    fn for_7z(&self, pace: &Pace) -> sevenz_rust2::encoder_options::Lzma2Options {
+        use sevenz_rust2::encoder_options::Lzma2Options;
+        let mut o = match self.threads {
+            1 => Lzma2Options::from_level(self.preset),
+            n => Lzma2Options::from_level_mt(self.preset, n, self.part),
+        };
+        o.set_dictionary_size(self.dict);
+        if let Some(n) = self.nice {
+            o.set_nice_len(n);
+        }
+        o.set_progress(pace.done.clone());
+        o.set_cancellation(pace.stop.clone());
+        o
+    }
+
+    fn for_xz(&self) -> lzma_rust2::XzOptions {
+        let mut o = lzma_rust2::XzOptions::with_preset(self.preset);
+        o.lzma_options.dict_size = self.dict;
+        if let Some(n) = self.nice {
+            o.lzma_options.nice_len = n;
+        }
+        if self.threads > 1 {
+            o.set_block_size(std::num::NonZeroU64::new(self.part));
+        }
+        o
     }
 }
 
@@ -1635,7 +1760,8 @@ pub fn pack(
         }
     };
     let mut target = target.to_path_buf();
-    let mut seen = fsutil::Stamp::of(&target);
+    let guarded = |p: &Path| fsutil::Stamp::exact(p).map(|s| s.guard(p));
+    let mut seen = guarded(&target);
     let mut add = seen.is_some();
     // Only a zip archive can take more files, for others the user decides.
     if add && format != Format::Zip {
@@ -1653,7 +1779,7 @@ pub fn pack(
     let (_taken, waited) = busy::take(ctx, &target)?;
     // Another operation may have made it or added to it.
     if waited && format == Format::Zip {
-        seen = fsutil::Stamp::of(&target);
+        seen = guarded(&target);
         add = seen.is_some();
     }
     let mut items = collect(ctx, sources, prefix, opt.folders)?;
@@ -1781,7 +1907,7 @@ pub fn change(ctx: &mut Ctx, file: &Path, change: &Change) -> Result<(), Cancell
         return Ok(());
     }
     let (_taken, _) = busy::take(ctx, file)?;
-    let seen = fsutil::Stamp::of(file);
+    let seen = fsutil::Stamp::exact(file).map(|s| s.guard(file));
     let tmp = fsutil::aside(file);
     let res = index(file)
         .and_then(|i| change.check(&i))
@@ -1798,10 +1924,15 @@ fn replace(
     seen: Option<fsutil::Stamp>,
 ) -> Result<(), Cancelled> {
     let res = res.and_then(|()| {
-        if fsutil::Stamp::of(to) != seen {
+        if !fsutil::still(to, seen.as_ref()) {
             return Err(io::Error::other(tr("Another program has changed the file in the meantime")));
         }
-        if seen.is_some() { fsutil::replace(tmp, to) } else { fs::rename(tmp, to) }
+        if seen.is_some() {
+            return fsutil::replace(tmp, to);
+        }
+        fs::rename(tmp, to)?;
+        written(to);
+        Ok(())
     });
     if let Err(e) = res {
         let _ = fs::remove_file(tmp);
@@ -1914,7 +2045,7 @@ fn write_zip(
             None => w.start_file(item.name.as_str(), o),
         }
         .map_err(zip_err)?;
-        let mut data = Summed { data: Tracked { file, ctx }, hash: Default::default(), size: 0 };
+        let mut data = Summed { data: Tracked { file, ctx, pace: None }, hash: Default::default(), size: 0 };
         io::copy(&mut data, &mut w)?;
         added.push((item.name.clone(), data.size, data.hash.finalize()));
         ctx.finish_file();
@@ -2006,8 +2137,8 @@ fn open_source(ctx: &mut Ctx, item: &Source) -> Option<File> {
 }
 
 fn write_7z(ctx: &mut Ctx, out: &Path, items: &[Source], opt: &PackOptions) -> io::Result<()> {
-    use sevenz_rust2::{encoder_options as eo, ArchiveEntry, ArchiveWriter};
-    let mut w = ArchiveWriter::new(create(out)?).map_err(sz_err)?;
+    use sevenz_rust2::ArchiveEntry;
+    let mut w = SevenZip::new(create(out)?).map_err(sz_err)?;
     let entry = |item: &Source| {
         if item.meta.local().is_some() {
             return ArchiveEntry::from_path(&item.path, item.name.clone());
@@ -2021,24 +2152,88 @@ fn write_7z(ctx: &mut Ctx, out: &Path, items: &[Source], opt: &PackOptions) -> i
         }
         e
     };
-    let mut methods: Vec<sevenz_rust2::EncoderConfiguration> = Vec::new();
-    if let Some(p) = opt.password.as_deref().filter(|p| !p.is_empty()) {
-        methods.push(eo::AesEncoderOptions::new(p.into()).into());
-    }
-    methods.push(eo::Lzma2Options::from_level(opt.level).into());
-    w.set_content_methods(methods);
+    // Making a key from the password takes its time, so it is one for all.
+    let pass = opt.password.as_deref().filter(|p| !p.is_empty());
+    let lock = pass.map(|p| sevenz_rust2::encoder_options::AesEncoderOptions::new(p.into()));
+    let how = (opt.level, lock);
+    // Small files are packed together, as each of them is like the others.
+    const SMALL: u64 = 8 << 20;
+    const TOGETHER: u64 = 32 << 20;
+    let mut group: Vec<(ArchiveEntry, io::Cursor<Vec<u8>>)> = Vec::new();
+    let mut held = 0;
     for item in items {
         if item.meta.is_dir() {
-            let e = entry(item);
-            w.push_archive_entry::<File>(e, None).map_err(sz_err)?;
+            w.push_archive_entry::<File>(entry(item), None).map_err(sz_err)?;
             continue;
         }
-        let Some(file) = open_source(ctx, item) else { continue };
-        let e = entry(item);
-        w.push_archive_entry(e, Some(Tracked { file, ctx })).map_err(sz_err)?;
-        ctx.finish_file();
+        let Some(mut file) = open_source(ctx, item) else { continue };
+        let size = item.meta.len();
+        if size > SMALL {
+            let pace = Pace::default();
+            ctx.watched(&pace, |ctx| {
+                let data = Tracked { file, ctx, pace: Some(&pace) };
+                push_7z(&mut w, vec![(entry(item), data)], size, &how, &pace)
+            })?;
+            ctx.finish_file();
+            continue;
+        }
+        ctx.check().map_err(io::Error::other)?;
+        let mut data = Vec::with_capacity(size as usize);
+        if let Err(e) = file.read_to_end(&mut data) {
+            ctx.fail(&item.path, &e);
+            ctx.skip_file(size);
+            continue;
+        }
+        if data.is_empty() {
+            w.push_archive_entry::<File>(entry(item), None).map_err(sz_err)?;
+            ctx.finish_file();
+            continue;
+        }
+        held += data.len() as u64;
+        group.push((entry(item), io::Cursor::new(data)));
+        if held >= TOGETHER {
+            push_group(ctx, &mut w, &mut group, &mut held, &how)?;
+        }
     }
+    push_group(ctx, &mut w, &mut group, &mut held, &how)?;
     w.finish()?.flush()
+}
+
+type SevenZip = sevenz_rust2::ArchiveWriter<BufWriter<File>>;
+/// The level, and the password.
+type How = (u32, Option<sevenz_rust2::encoder_options::AesEncoderOptions>);
+
+fn push_group(
+    ctx: &mut Ctx,
+    w: &mut SevenZip,
+    group: &mut Vec<(sevenz_rust2::ArchiveEntry, io::Cursor<Vec<u8>>)>,
+    held: &mut u64,
+    how: &How,
+) -> io::Result<()> {
+    let (files, size) = (std::mem::take(group), std::mem::take(held));
+    let count = files.len();
+    if count == 0 {
+        return Ok(());
+    }
+    let pace = Pace::default();
+    pace.read.store(size, Ordering::Relaxed);
+    ctx.watched(&pace, |_| push_7z(w, files, size, how, &pace))?;
+    (0..count).for_each(|_| ctx.finish_file());
+    Ok(())
+}
+
+/// One block. To unpack a file, all that is before it in the block is needed.
+fn push_7z<R: Read>(
+    w: &mut SevenZip,
+    files: Vec<(sevenz_rust2::ArchiveEntry, R)>,
+    size: u64,
+    (level, lock): &How,
+    pace: &Pace,
+) -> io::Result<()> {
+    let lzma = Lzma::new(*level, size, threads::packing()).for_7z(pace);
+    w.set_content_methods(lock.iter().map(|l| l.clone().into()).chain([lzma.into()]).collect());
+    let (entries, data): (Vec<_>, Vec<_>) = files.into_iter().map(|(e, d)| (e, d.into())).unzip();
+    w.push_archive_entries(entries, data).map(|_| ()).map_err(sz_err)
 }
 
 fn write_tar(
@@ -2048,7 +2243,7 @@ fn write_tar(
     codec: Codec,
     opt: &PackOptions,
 ) -> io::Result<()> {
-    fn fill<W: Write>(ctx: &mut Ctx, w: W, items: &[Source]) -> io::Result<W> {
+    fn fill<W: Write>(ctx: &mut Ctx, w: W, items: &[Source], pace: Option<&Pace>) -> io::Result<W> {
         let mut tar = tar::Builder::new(w);
         for item in items {
             let mut h = tar::Header::new_gnu();
@@ -2072,13 +2267,14 @@ fn write_tar(
             // The header is already written: a file that grows meanwhile is
             // cut, one that shrinks is padded.
             let size = item.meta.len();
-            let data = Tracked { file, ctx }.take(size).chain(io::repeat(0)).take(size);
+            let data = Tracked { file, ctx: &mut *ctx, pace }.take(size).chain(io::repeat(0)).take(size);
             tar.append_data(&mut h, &item.name, data)?;
             ctx.finish_file();
         }
         tar.into_inner()
     }
-    compress(codec, opt, File::create(out)?, |w| fill(ctx, w, items).map(|_| ()))
+    let size = items.iter().map(|i| i.meta.len()).sum();
+    compress(ctx, codec, opt, size, File::create(out)?, |ctx, w, pace| fill(ctx, w, items, pace).map(|_| ()))
 }
 
 fn write_single(
@@ -2098,42 +2294,56 @@ fn write_single(
         return Err(io::ErrorKind::IsADirectory.into());
     }
     let Some(file) = open_source(ctx, item) else { return Ok(()) };
-    compress(codec, opt, File::create(out)?, |w| {
-        io::copy(&mut Tracked { file, ctx }, w).map(|_| ())
+    compress(ctx, codec, opt, item.meta.len(), File::create(out)?, |ctx, w, pace| {
+        io::copy(&mut Tracked { file, ctx, pace }, w).map(|_| ())
     })?;
     ctx.finish_file();
     Ok(())
 }
 
+/// About `size` bytes come from `fill`.
 fn compress(
+    ctx: &mut Ctx,
     codec: Codec,
     opt: &PackOptions,
+    size: u64,
     out: File,
-    fill: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    fill: impl FnOnce(&mut Ctx, &mut dyn Write, Option<&Pace>) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut out = BufWriter::new(out);
     match codec {
-        Codec::Plain => fill(&mut out)?,
+        Codec::Plain => fill(ctx, &mut out, None)?,
         Codec::Gz => {
             let mut w = flate2::write::GzEncoder::new(&mut out, flate2::Compression::new(opt.level));
-            fill(&mut w)?;
+            fill(ctx, &mut w, None)?;
             w.finish()?;
         }
         Codec::Bz2 => {
             let level = bzip2::Compression::new(opt.level.clamp(1, 9));
             let mut w = bzip2::write::BzEncoder::new(&mut out, level);
-            fill(&mut w)?;
+            fill(ctx, &mut w, None)?;
             w.finish()?;
         }
         Codec::Xz => {
-            let options = lzma_rust2::XzOptions::with_preset(opt.level);
-            let mut w = lzma_rust2::XzWriter::new(&mut out, options)?;
-            fill(&mut w)?;
-            w.finish()?;
+            let how = Lzma::new(opt.level, size, threads::packing());
+            if how.threads == 1 {
+                let mut w = lzma_rust2::XzWriter::new(&mut out, how.for_xz())?;
+                fill(ctx, &mut w, None)?;
+                w.finish()?;
+            } else {
+                let pace = Pace::default();
+                let mut w = lzma_rust2::XzWriterMt::new(&mut out, how.for_xz(), how.threads)?;
+                w.set_progress(pace.done.clone())?;
+                w.set_cancellation(pace.stop.clone())?;
+                ctx.watched(&pace, |ctx| {
+                    fill(ctx, &mut w, Some(&pace))?;
+                    w.finish().map(|_| ())
+                })?;
+            }
         }
         Codec::Zst => {
             let mut w = zstd::stream::write::Encoder::new(&mut out, opt.level as i32 * 2)?;
-            fill(&mut w)?;
+            fill(ctx, &mut w, None)?;
             w.finish()?;
         }
     }
@@ -2311,6 +2521,75 @@ mod tests {
         assert!(!is_picked("ab", &["a".into()]));
     }
 
+    #[test]
+    fn parts_for_lzma() {
+        const MB: u64 = 1 << 20;
+        let of = |level, size, threads| {
+            let l = Lzma::new(level, size, threads);
+            (l.threads, l.part / MB, l.dict)
+        };
+        // A small file needs no large dictionary, and no second thread.
+        assert_eq!(of(6, 0, 4), (1, 4, 64 << 10));
+        assert_eq!(of(6, 70_000, 4), (1, 4, 96 << 10));
+        assert_eq!(of(6, 16 * MB, 4), (4, 4, 4 << 20));
+        assert_eq!(of(6, 40 * MB, 4), (4, 10, 8 << 20));
+        assert_eq!(of(6, 5 << 30, 4), (4, 16, 8 << 20));
+        assert_eq!(of(6, 20 * MB, 4), (4, 5, 4 << 20));
+        assert_eq!(of(6, 24 * MB, 4), (4, 6, 6 << 20));
+        assert_eq!(of(3, 5 << 30, 4), (4, 16, 4 << 20));
+        assert_eq!(of(6, 5 << 30, 1), (1, 16, 8 << 20));
+        assert_eq!(of(9, 20 * MB, 4), (1, 16, 24 << 20));
+        assert_eq!(of(9, 5 << 30, 4), (1, 16, 64 << 20));
+        for size in (0..200).map(|n| n * 999_983) {
+            for threads in 1..9 {
+                for level in 0..10 {
+                    let l = Lzma::new(level, size, threads);
+                    // What the 7z writer can note.
+                    assert!((l.dict >> (30 - l.dict.leading_zeros())) << (30 - l.dict.leading_zeros()) == l.dict, "{l:?}");
+                    assert!(l.threads == 1 || l.dict as u64 <= l.part && l.part * l.threads as u64 >= size.min(l.part), "{l:?}");
+                    assert!((1..=threads as u32).contains(&l.threads), "{l:?}");
+                }
+            }
+        }
+    }
+
+    /// A new archive may have the size and the date of the old one.
+    #[test]
+    fn what_was_written_is_read_again() {
+        use crate::ops::{Job, Op};
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("like-fat");
+        std::fs::create_dir(&dir).unwrap();
+        let [one, inner, outer, new] = ["one.txt", "in.zip", "out.zip", "new.zip"].map(|n| dir.join(n));
+        // Not compressed, so that the sizes stay the same.
+        let pack = |from: &PathBuf, to: &PathBuf| {
+            let options = PackOptions { level: 0, ..Default::default() };
+            let job = Job::Pack { sources: vec![from.clone()], target: to.clone(), prefix: String::new(), options, moving: false };
+            assert!(Op::spawn(job).wait().errors.is_empty());
+        };
+        std::fs::write(&one, "1").unwrap();
+        pack(&one, &inner);
+        pack(&inner, &outer);
+        let names = |f: &Path| index(f).unwrap().items.iter().map(|i| i.path.clone()).collect::<Vec<_>>();
+        let inside = || names(&reach(&outer, "in.zip", &AtomicBool::new(false)).unwrap().0);
+        assert!(names(&inner) == ["one.txt"] && inside() == ["one.txt"]);
+        let in_secret = |f: &Path, change: &dyn Fn()| {
+            let old = std::fs::metadata(f).unwrap();
+            change();
+            fs::set_modified(f, old.modified().unwrap()).unwrap();
+            assert_eq!(std::fs::metadata(f).unwrap().len(), old.len());
+        };
+        in_secret(&inner, &|| {
+            let change = Change { rename: vec![("one.txt".into(), "two.txt".into())], ..Default::default() };
+            let p = Op::spawn(Job::ChangeArchive { file: inner.clone(), change }).wait();
+            assert!(p.errors.is_empty(), "{p:?}");
+        });
+        assert_eq!(names(&inner), ["two.txt"]);
+        pack(&inner, &new);
+        in_secret(&outer, &|| fsutil::replace(&new, &outer).unwrap());
+        assert_eq!(inside(), ["two.txt"]);
+    }
+
     /// The old archive is not touched before the new one is complete.
     #[test]
     fn the_old_archive_stays() {
@@ -2329,6 +2608,23 @@ mod tests {
         assert!(Op::spawn(add(&[&first], &good, false)).wait().errors.is_empty());
         let second = dir.path().join("second.bin");
         std::fs::write(&second, (0..40_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect::<Vec<_>>()).unwrap();
+        // With threads of their own, too: these stop soon.
+        for name in ["a.7z", "a.tar.xz"] {
+            let file = dir.path().join(name);
+            let mut job = add(&[&second], &file, true);
+            let Job::Pack { options, .. } = &mut job else { unreachable!() };
+            options.level = 9 - 3 * (name == "a.tar.xz") as u32;
+            let op = Op::spawn(job);
+            while op.snapshot().bytes_done == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let start = std::time::Instant::now();
+            op.cancel();
+            let p = op.wait();
+            assert!(p.cancelled && p.errors.is_empty() && p.bytes_done < p.bytes_total, "{name}: {p:?}");
+            assert!(start.elapsed().as_secs() < 5, "{name}: {:?}", start.elapsed());
+            assert!(second.exists() && std::fs::read_dir(dir.path()).unwrap().count() == 3, "{name}");
+        }
         for place in ["full-disk", "spoil-me", "cancelled"] {
             let place = dir.path().join(place);
             std::fs::create_dir(&place).unwrap();

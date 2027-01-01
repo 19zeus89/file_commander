@@ -218,7 +218,7 @@ export component MainWindow inherits Window {
     title: root.caption;
     icon: Icons.app;
     min-width: 640px;
-    min-height: 400px;
+    min-height: 360px;
     // Must not depend on what is shown, such as a long path: after every change the
     // window library sets the size again and adds the height of the title bar to it.
     preferred-width: 1240px;
@@ -309,12 +309,14 @@ export component MainWindow inherits Window {
     in-out property <string> command-line <=> command-edit.text;
     in property <bool> show-command-line: true;
     in property <bool> show-function-keys: true;
+    // Not bound to the height: what the window needs at least depends on what it shows.
+    property <bool> low;
+    changed height => { root.low = root.height < 440px; }
     in property <bool> show-drives: true;
     in property <bool> show-attributes: true;
     in property <bool> stacked: false;
     in property <bool> show-hidden: false;
     in property <bool> flat: false;
-    in property <bool> brief-view: false;
     in-out property <float> split: 0.5;
     in property <string> toast;
 
@@ -557,8 +559,9 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // Function keys
-            if root.show-function-keys: HorizontalLayout {
+            // Function keys. A low window, such as a small screen at 200 %, needs the
+            // place for files; the keys themselves work as before.
+            if root.show-function-keys && !root.low: HorizontalLayout {
                 padding: 6px;
                 padding-top: 6px;
                 spacing: 4px;
@@ -607,7 +610,8 @@ export component MainWindow inherits Window {
         }
     }
 
-    if root.flyout.open: Flyout {
+    // Recreated for every menu: one that is opened by another one needs the keyboard, too.
+    for g in root.flyout.open ? [root.flyout.generation] : []: Flyout {
         // The menu bar stays alive while its menu is open.
         top: root.open-menu >= 0 ? root.title-height + 40px : 0px;
         above: root.title-height;

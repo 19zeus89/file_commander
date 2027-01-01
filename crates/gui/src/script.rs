@@ -12,10 +12,12 @@
 //! the middle button), `pull X Y X2 Y2` (the same with the right one),
 //! `wheel X Y DELTA`, `zoom X Y DELTA` (the wheel with Ctrl), `cmd Name`, `wait MS`,
 //! `size W H`, `shot FILE.bmp`, `quit`. They go to the window opened last.
+//! `expect NAME` ends the program if the cursor is on another file.
 //!
 //! A wrong click must not reach real files: the program ends at once if a panel
 //! shows a folder outside of `COMMANDER_SCRIPT_ROOT` (without it, outside of the
-//! folder of the script). Other computers are allowed.
+//! folder of the script). Other computers are allowed, or only this folder of them:
+//! `COMMANDER_SCRIPT_FAR`.
 
 use crate::app::App;
 use commander_core::fs;
@@ -51,10 +53,14 @@ pub fn start(app: &Rc<App>) {
     let steps: VecDeque<String> =
         text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
     let steps = RefCell::new(steps);
-    let root = std::env::var_os("COMMANDER_SCRIPT_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(&file).parent().expect("a folder").to_path_buf());
-    let root = root.canonicalize().expect("the folder of the check");
+    // Several ones with `;` between them: a folder and its name in the network.
+    let roots = std::env::var("COMMANDER_SCRIPT_ROOT")
+        .unwrap_or_else(|_| Path::new(&file).parent().expect("a folder").display().to_string());
+    let root = |r: &str| Path::new(r).canonicalize().expect("the folder of the check");
+    let roots: Vec<PathBuf> = roots.split(';').map(root).collect();
+    // Places that are not there and must not be asked: their names only.
+    let dead = std::env::var("COMMANDER_SCRIPT_DEAD").unwrap_or_default();
+    let far = std::env::var_os("COMMANDER_SCRIPT_FAR").map(PathBuf::from);
     let until = RefCell::new(Instant::now() + Duration::from_millis(1500));
     let timer = Rc::new(Timer::default());
     let keep = timer.clone();
@@ -76,14 +82,24 @@ pub fn start(app: &Rc<App>) {
                 // A drive made of an image of the check is as good as its folder.
                 #[cfg(windows)]
                 let dir = commander_core::image::image_of(&dir).unwrap_or(dir);
-                let inside = fs::is_remote(&dir)
+                let inside = fs::is_remote(&dir) && far.as_ref().is_none_or(|f| dir.starts_with(f))
                     || commander_core::network::place(&dir).is_some()
-                    || dir.canonicalize().is_ok_and(|d| d.starts_with(&root));
+                    || dead.split(';').any(|d| !d.is_empty() && dir.starts_with(d))
+                    // A missing folder belongs to the nearest one that is there.
+                    || dir.ancestors().find_map(|d| d.canonicalize().ok()).is_some_and(|d| roots.iter().any(|r| d.starts_with(r)));
                 if !inside {
                     println!("STOPPED before \"{line}\": {} is not for checks", dir.display());
                     std::process::exit(3);
                 }
             }
+        }
+        if word == "expect" {
+            let here = app.with_tab(app.active.get(), |t| t.current().map(|e| e.name.clone()));
+            if here.as_deref() != Some(rest) {
+                println!("STOPPED: the cursor is on {here:?}, not on {rest:?}");
+                std::process::exit(3);
+            }
+            return;
         }
         let start = Instant::now();
         step(&app, word, rest);

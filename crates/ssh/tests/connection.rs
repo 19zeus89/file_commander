@@ -262,7 +262,9 @@ fn a_broken_line_is_noticed_and_repaired() {
 
     // The same computer is back; the password is still known.
     let server = TestServer::start(options);
-    connect("test", &Given::default()).unwrap();
+    assert!(stat("test", b"/f").is_err());
+    // "Retry" does not repeat the old error.
+    try_again();
     assert_eq!(stat("test", b"/f").unwrap().size, 2_000_000);
     use Status::*;
     let statuses: Vec<_> = seen.lock().unwrap().iter().map(|s| s.1).collect();

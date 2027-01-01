@@ -4,14 +4,17 @@ use crate::calendar::MONTHS;
 use crate::dialogs::{Dialog, Menu};
 use crate::viewer::Viewer;
 use crate::icons::Icons;
+use crate::thumbs::Thumbs;
 use crate::rows::{brief_columns, widest_names, Rows};
-use commander_core::config::{Config, Theme as ThemeSetting, ViewMode};
-use commander_core::drives::{Drive, DriveKind};
+use commander_core::config::{Config, SavedTab, SizeFormat, Theme as ThemeSetting, ViewMode, Workspace};
+use commander_core::drives::{self, Drive, DriveKind};
 use commander_core::ops::{Exists, Job, Op, Phase, Progress};
 use commander_core::panel::{Load, Loaded, Panel, Tab};
+use commander_core::tree::Branch;
 use commander_core::watch::Watcher;
 use commander_core::{archive, format, fs, fsutil, network, phone, ssh, tr, vfs, Entry, Location};
 use commander_ui::{
+    FileIcon,
     DriveInfo, FileRow, MainWindow, OpInfo, PanelState, Panels, SearchCard, TabInfo, View, SystemMenu,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
@@ -28,6 +31,22 @@ type After = Box<dyn FnOnce(&Rc<App>, &Progress)>;
 /// The limits for the side of the icons in the panels.
 const SMALLEST_ICON: u32 = 12;
 const LARGEST_ICON: u32 = 96;
+
+/// How the files of a panel are shown now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Look {
+    Columns,
+    /// The files in a column.
+    Brief(usize),
+    /// The files in a line.
+    Thumbs(usize),
+    /// Folders only, see [`commander_core::tree`].
+    Tree,
+}
+
+fn thumb_side(set: u32) -> f32 {
+    set.clamp(48, 384) as f32
+}
 
 /// An operation shown in the corner of the window.
 struct Running {
@@ -52,6 +71,8 @@ pub struct App {
     pub filter_open: [Cell<bool>; 2],
     pub page: [Cell<usize>; 2],
     pub column: [Cell<usize>; 2],
+    /// How many thumbnails are in a line, and the lines that can be seen.
+    pub grid: [Cell<(usize, usize)>; 2],
     pub quick: Cell<bool>,
     quick_file: RefCell<Option<Entry>>,
     quick_timer: Timer,
@@ -61,6 +82,10 @@ pub struct App {
     /// Windows of the viewer, the editor and the tools.
     pub windows: RefCell<Vec<Rc<dyn Child>>>,
     pub icons: Icons,
+    pub thumbs: Thumbs,
+    /// The name of the workspace that was opened last, and the panels before it.
+    pub workspace: RefCell<String>,
+    pub before: RefCell<Option<Workspace>>,
     rows: RefCell<[Option<Rc<Rows>>; 2]>,
     free: RefCell<[Option<u64>; 2]>,
     list_generation: Cell<i32>,
@@ -249,11 +274,7 @@ impl App {
         for (saved, path) in [&mut left, &mut right].into_iter().zip(start) {
             if let Some(path) = path {
                 *saved = Default::default();
-                saved.tabs.push(commander_core::config::SavedTab {
-                    path,
-                    sort: Default::default(),
-                    locked: false,
-                });
+                saved.tabs.push(SavedTab { path: vfs::given(path), ..Default::default() });
             }
         }
         let view = |v: Option<ViewMode>| v.unwrap_or(ViewMode::Columns);
@@ -275,9 +296,13 @@ impl App {
             filter_open: Default::default(),
             page: [Cell::new(20), Cell::new(20)],
             column: [Cell::new(20), Cell::new(20)],
+            grid: [Cell::new((4, 4)), Cell::new((4, 4))],
             quick: Default::default(),
             quick_file: Default::default(),
             icons: Default::default(),
+            thumbs: Default::default(),
+            workspace: Default::default(),
+            before: Default::default(),
             quick_timer: Timer::default(),
             quick_since: Default::default(),
             pane: Default::default(),
@@ -306,12 +331,7 @@ impl App {
             watcher: RefCell::new(Watcher::new(|dirs| {
                 post(move |app| {
                     for side in 0..2 {
-                        let hit = {
-                            let panels = app.panels.borrow();
-                            let dir = panels[side].tab().location.local().map(Path::to_path_buf);
-                            dir.is_some_and(|d| dirs.contains(&d))
-                        };
-                        if hit {
+                        if app.with_tab(side, |t| t.watched().iter().any(|d| dirs.contains(d))) {
                             app.refresh(side);
                         }
                     }
@@ -355,7 +375,9 @@ impl App {
         let mut cfg = self.cfg.borrow_mut();
         let panels = self.panels.borrow();
         // The console version may have been used meanwhile.
-        cfg.tui = Config::load().tui;
+        let disk = Config::load();
+        cfg.keep_up(&disk);
+        cfg.tui = disk.tui;
         cfg.gui.left = panels[0].save();
         cfg.gui.right = panels[1].save();
         cfg.gui.view_left = Some(panels[0].view);
@@ -393,6 +415,7 @@ impl App {
             commander_ui::east_asian_fonts(lang);
             commander_office::set_language(lang, commander_core::tr, locale);
             commander_core::threads::set(set.threads);
+            format::set_dates(set.date_format);
             crate::history::keep(set.history_days);
             self.win.set_show_command_line(set.show_command_line);
             self.win.global::<Panels>().set_drag_moves(set.drag_moves.unwrap_or(false));
@@ -405,6 +428,9 @@ impl App {
                 panels.set_icon_size(side);
                 panels.set_icons(panels.get_icons() + 1);
             }
+            panels.set_thumb_size(thumb_side(set.thumb_size));
+            panels.set_date_sample(format::date_sample().into());
+            panels.set_size_sample(if set.size_format == SizeFormat::Bytes { "888 888 888 888" } else { "1023.9 M" }.into());
             self.win.set_show_hidden(set.show_hidden);
         }
         dress!(self, self.win);
@@ -456,34 +482,57 @@ impl App {
 
     /// Everything about one panel.
     pub fn sync(self: &Rc<Self>, side: usize) {
-        let (count, brief, tabs) = {
-            let panels = self.panels.borrow();
-            let p = &panels[side];
-            let shown = if p.tabbed { &p.tabs[..] } else { &[] };
-            let tabs: Vec<TabInfo> = shown
-                .iter()
-                .map(|t| TabInfo { title: t.location.title().into(), locked: t.locked })
-                .collect();
-            (p.tab().rows.len(), p.view == ViewMode::Brief, tabs)
-        };
-        let tabs = ModelRc::new(VecModel::from(tabs));
-        if side == 0 { self.win.set_left_tabs(tabs) } else { self.win.set_right_tabs(tabs) }
-        let rows = self.rows.borrow()[side].clone();
-        if let Some(r) = rows {
-            r.update(count);
-        }
-        if brief {
-            self.sync_brief(side, count);
-        }
+        self.sync_tabs(side);
+        self.sync_rows(side);
         self.sync_state(side);
         self.sync_drives(side);
         self.sync_cursor(side);
     }
 
-    fn sync_brief(self: &Rc<Self>, side: usize, count: usize) {
-        let columns = brief_columns(self, side, count, self.column[side].get());
-        let model = ModelRc::new(VecModel::from(columns));
-        if side == 0 { self.win.set_left_brief(model) } else { self.win.set_right_brief(model) }
+    fn sync_tabs(&self, side: usize) {
+        let tabs: Vec<TabInfo> = {
+            let panels = self.panels.borrow();
+            let p = &panels[side];
+            let shown = if p.tabbed { &p.tabs[..] } else { &[] };
+            let tab = |t: &Tab| TabInfo { title: t.location.title().into(), locked: t.locked, tree: t.is_tree() };
+            shown.iter().map(tab).collect()
+        };
+        let old = if side == 0 { self.win.get_left_tabs() } else { self.win.get_right_tabs() };
+        if old.iter().eq(tabs.iter().cloned()) {
+            return;
+        }
+        let tabs = ModelRc::new(VecModel::from(tabs));
+        if side == 0 { self.win.set_left_tabs(tabs) } else { self.win.set_right_tabs(tabs) }
+    }
+
+    /// How the files of a panel are shown.
+    pub fn look(&self, side: usize) -> Look {
+        let panels = self.panels.borrow();
+        match panels[side].view {
+            _ if panels[side].tab().is_tree() => Look::Tree,
+            ViewMode::Columns => Look::Columns,
+            ViewMode::Brief => Look::Brief(self.column[side].get()),
+            ViewMode::Thumbs => Look::Thumbs(self.grid[side].get().0),
+        }
+    }
+
+    fn sync_rows(self: &Rc<Self>, side: usize) {
+        let count = self.with_tab(side, |t| t.rows.len());
+        let rows = self.rows.borrow()[side].clone();
+        if let Some(r) = rows {
+            r.update(count);
+        }
+        let look = self.look(side);
+        if let Look::Brief(n) | Look::Thumbs(n) = look {
+            let model = ModelRc::new(VecModel::from(brief_columns(self, side, count, n)));
+            if side == 0 { self.win.set_left_brief(model) } else { self.win.set_right_brief(model) }
+        }
+        if let Look::Brief(_) = look {
+            self.sync_widest(side);
+        }
+    }
+
+    fn sync_widest(&self, side: usize) {
         let (length, whole) = {
             let set = &self.cfg.borrow().settings;
             (set.brief_name_length, set.brief_whole_names)
@@ -499,17 +548,7 @@ impl App {
 
     /// The marks of the files have changed, but not the list.
     pub fn sync_marks(self: &Rc<Self>, side: usize) {
-        let (count, brief) = {
-            let panels = self.panels.borrow();
-            (panels[side].tab().rows.len(), panels[side].view == ViewMode::Brief)
-        };
-        let rows = self.rows.borrow()[side].clone();
-        if let Some(r) = rows {
-            r.update(count);
-        }
-        if brief {
-            self.sync_brief(side, count);
-        }
+        self.sync_rows(side);
         self.sync_state(side);
     }
 
@@ -527,6 +566,12 @@ impl App {
     }
 
     pub fn sync_state(self: &Rc<Self>, side: usize) {
+        let look = self.look(side);
+        if look == Look::Tree {
+            // The cursor tells the folder of the tab.
+            self.with_tab_mut(side, |t| t.settle());
+            self.sync_tabs(side);
+        }
         let state = {
             let cfg = self.cfg.borrow();
             let set = &cfg.settings;
@@ -540,7 +585,9 @@ impl App {
                 n => format!(", {}: {n}", tr("not shown")),
             };
             let only = if tab.only_marked { format!("{}  ·  ", tr("Only the selected files are shown")) } else { String::new() };
-            let status = if tab.has_selection() {
+            let status = if look == Look::Tree {
+                format!("{dirs}: {}", t.dirs)
+            } else if tab.has_selection() {
                 format!(
                     "{only}{}: {files} {} / {}, {dirs} {} / {}, {} / {}{unseen}",
                     tr("Selected"),
@@ -555,14 +602,15 @@ impl App {
                 format!("{only}{files}: {}, {dirs}: {}, {}{unseen}", t.files, t.dirs, set.size(t.size))
             };
             let facts = tab.current().map(|e| crate::facts::of(e, &tab.location, |n| set.size(n)));
-            let far = fs::computer(&tab.location.work_dir());
-            let empty = if tab.is_loading() && !tab.is_loaded() {
+            let missing = tab.missing();
+            let lost = missing.is_some();
+            let empty = if let Some(text) = missing {
+                text
+            } else if tab.is_loading() && !tab.is_loaded() {
                 String::new()
-            } else if let Some(name) = far.filter(|n| !tab.is_loaded() && ssh::status(n) != ssh::Status::Online) {
-                format!("{}: {name}\n{}", tr("No connection"), tr("Choose the drive to connect again"))
-            } else if tab.rows.iter().all(|&i| tab.entries[i].is_parent()) {
+            } else if look != Look::Tree && tab.rows.iter().all(|&i| tab.entries[i].is_parent()) {
                 let hidden = tab.entries.iter().any(|e| !e.is_parent());
-                if hidden && !tab.filter.trim().is_empty() {
+                if hidden && tab.is_filtered() {
                     tr("Nothing matches the filter")
                 } else if hidden {
                     tr("All files here are hidden")
@@ -591,14 +639,21 @@ impl App {
                 can_forward: tab.can_travel(1),
                 sort_key: tab.sort.key as i32,
                 sort_desc: tab.sort.desc,
-                brief: p.view == ViewMode::Brief,
+                brief: matches!(look, Look::Brief(_)),
+                thumbs: matches!(look, Look::Thumbs(_)),
+                tree: look == Look::Tree,
                 loading: tab.is_loading() && self.show_loading.get(),
                 empty: empty.into(),
+                lost,
                 status: status.into(),
                 facts: facts.unwrap_or_default(),
                 free: free.into(),
                 filter: tab.filter.as_str().into(),
                 filter_open: self.filter_open[side].get(),
+                filtered: tab.is_filtered(),
+                kind: tab.kind.map(|k| k.title()).unwrap_or_default().into(),
+                only_marked: tab.only_marked,
+                can_mark: tab.has_selection(),
                 search: if side == self.active.get() {
                     self.search.borrow().as_str().into()
                 } else {
@@ -609,7 +664,6 @@ impl App {
         };
         if side == self.active.get() {
             self.win.set_flat(self.with_tab(side, |t| t.flat));
-            self.win.set_brief_view(state.brief);
             self.win.set_prompt(format!("{}>", fs::show(&self.work_dir())).into());
         }
         if side == 0 { self.win.set_left(state) } else { self.win.set_right(state) }
@@ -663,7 +717,14 @@ impl App {
                 }
                 let gone = |side| app.drive_of(&app.location(side).work_dir()).filter(|d| d.is_gone(&list));
                 let gone = [gone(0), gone(1)];
+                // A missing folder may be there now.
+                let new = |d: &&Drive| !app.drives.borrow().contains(d);
+                let back = |side| app.with_tab(side, |t| t.problem().is_some() && list.iter().filter(new).any(|d| d.has(&t.location.work_dir())));
+                let back = [back(0), back(1)];
                 *app.drives.borrow_mut() = list;
+                for side in (0..2).filter(|&s| back[s]) {
+                    app.refresh(side);
+                }
                 for (side, gone) in gone.into_iter().enumerate() {
                     app.sync_drives(side);
                     app.sync_state(side);
@@ -723,6 +784,7 @@ impl App {
 
     fn finish_load(self: &Rc<Self>, side: usize, loaded: Loaded, free: Option<u64>) {
         let id = loaded.id();
+        let near = loaded.near();
         let (result, target, active, moved) = {
             let cfg = self.cfg.borrow();
             let mut panels = self.panels.borrow_mut();
@@ -741,6 +803,15 @@ impl App {
         match result {
             Ok(_) => {
                 self.logins.borrow_mut().done();
+                if moved {
+                    self.thumbs.cancel();
+                    let panels = self.win.global::<Panels>();
+                    panels.set_icons(panels.get_icons() + 1);
+                }
+                let trouble = self.with_tab_mut(side, |t| t.trouble());
+                if let Some(text) = trouble {
+                    self.toast(text);
+                }
                 if active {
                     self.free.borrow_mut()[side] = free;
                     if let Some(dir) = target.local().filter(|_| moved) {
@@ -757,13 +828,18 @@ impl App {
                     }
                 }
             }
-            Err(e) => self.load_failed(side, target, e),
+            Err(e) => {
+                if active && self.location(side) == target {
+                    self.free.borrow_mut()[side] = free;
+                }
+                self.load_failed(side, target, e, near);
+            }
         }
         self.sync(side);
         self.watch();
     }
 
-    fn load_failed(self: &Rc<Self>, side: usize, target: Location, e: std::io::Error) {
+    fn load_failed(self: &Rc<Self>, side: usize, target: Location, e: std::io::Error, near: Option<Location>) {
         if archive::needs_password(&e) {
             let Location::Archive { file, .. } = &target else { return };
             // It may be an archive inside of the one that is shown.
@@ -783,6 +859,9 @@ impl App {
         let dir = target.work_dir();
         if let Some(problem) = ssh::problem(&e).cloned() {
             // Only somebody who wants to go there is asked for a password.
+            if same && !loaded {
+                return self.with_tab_mut(side, |t| t.lose(commander_core::ops::describe(&e)));
+            }
             if same {
                 return self.toast(format!("{}: {}", fs::computer(&dir).unwrap_or_default(), fs::explain(&problem)));
             }
@@ -796,6 +875,12 @@ impl App {
                 Err(e) => app.io_error(Path::new(&target.display()), &e),
             });
         }
+        if same && !loaded {
+            // The place of the tab, which may come back. Files must not go to another
+            // folder only because that one is there.
+            self.with_tab_mut(side, |t| t.lose(commander_core::ops::describe(&e)));
+            return;
+        }
         if fs::is_remote(&dir) {
             // Nobody has looked whether it exists; it may be a file.
             self.toast(format!("{}\n{}", target.display(), commander_core::ops::describe(&e)));
@@ -804,9 +889,23 @@ impl App {
                 None => {}
             };
         }
-        if same || !loaded {
-            let near = vfs::locate(&dir);
+        if !same && drives::is_network(&dir) {
+            if let Some((up, name)) = vfs::above(&target, near) {
+                if e.kind() != std::io::ErrorKind::NotADirectory {
+                    self.toast(format!("{}\n{}", target.display(), commander_core::ops::describe(&e)));
+                }
+                return self.go(side, up, name);
+            }
+        } else if let Some(near) = near.filter(|_| same || !loaded) {
+            if same && !dir.starts_with(near.work_dir()) {
+                // Not only the folder, but the whole drive.
+                self.with_tab_mut(side, |t| t.lose(commander_core::ops::describe(&e)));
+                return;
+            }
             if near != target {
+                if same {
+                    self.toast(format!("{}\n{}", tr("The folder no longer exists"), target.display()));
+                }
                 return self.go(side, near, None);
             }
         }
@@ -815,8 +914,9 @@ impl App {
 
     /// Watches the directories that are visible now.
     fn watch(&self) {
-        let dirs: Vec<PathBuf> =
-            (0..2).filter_map(|s| self.location(s).local().map(Path::to_path_buf)).collect();
+        /// Nobody opens more branches of a tree than this and looks at all of them.
+        const MOST: usize = 64;
+        let dirs: Vec<PathBuf> = (0..2).flat_map(|s| self.with_tab(s, |t| t.watched())).take(MOST).collect();
         let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
         self.watcher.borrow_mut().set(&dirs);
     }
@@ -839,8 +939,26 @@ impl App {
         self.start_load(side, load);
     }
 
+    /// The user wants to see the folder again, also after a lost connection.
+    pub fn try_again(self: &Rc<Self>, side: usize) {
+        ssh::try_again();
+        if !(self.with_tab(side, |t| t.problem().is_some()) && self.connect_again(side)) {
+            self.refresh(side);
+        }
+    }
+
     pub fn go_parent(self: &Rc<Self>, side: usize) {
         self.search.borrow_mut().clear();
+        if self.with_tab(side, |t| t.problem().is_some()) {
+            let from = self.location(side);
+            return background(move || vfs::way_out(&from), move |app, near| app.go(side, near, None));
+        }
+        if self.look(side) == Look::Tree {
+            self.with_tab_mut(side, |t| t.climb());
+            self.bump();
+            self.sync_state(side);
+            return self.sync_cursor(side);
+        }
         if let Some((up, name)) = self.location(side).parent() {
             self.go(side, up, Some(name));
         }
@@ -863,12 +981,18 @@ impl App {
 
     /// Enter or a double click.
     pub fn open_row(self: &Rc<Self>, side: usize, row: usize) {
+        if self.with_tab(side, |t| t.problem().is_some()) {
+            return self.try_again(side);
+        }
         let (location, entry) = {
             let panels = self.panels.borrow();
             let t = panels[side].tab();
             let Some(e) = t.row(row) else { return };
             (t.location.clone(), e.clone())
         };
+        if self.look(side) == Look::Tree {
+            return self.open_chosen(side);
+        }
         if entry.is_parent() {
             return self.go_parent(side);
         }
@@ -887,6 +1011,42 @@ impl App {
             }
             _ => self.with_file(&entry, |app, path| app.launch(&path)),
         }
+    }
+
+    /// The files of the folder that is chosen in the tree appear in the other panel.
+    fn open_chosen(self: &Rc<Self>, side: usize) {
+        self.with_tab_mut(side, |t| t.commit());
+        self.sync_state(side);
+        if self.quick.get() {
+            self.toggle_quick_view();
+        }
+        self.go(1 - side, self.location(side), None);
+    }
+
+    /// The arrow before a folder of the tree: opens its branch or closes it.
+    pub fn turn_branch(self: &Rc<Self>, side: usize, row: usize) {
+        let open = self.with_tab(side, |t| t.node(row).is_some_and(|n| n.branch == Branch::Open));
+        self.branch(side, row, !open);
+    }
+
+    /// Opens or closes a branch; the arrow keys go on from there.
+    pub fn branch(self: &Rc<Self>, side: usize, row: usize, open: bool) {
+        if open {
+            if let Some(load) = self.with_tab_mut(side, |t| t.deeper(row)) {
+                self.start_load(side, load);
+            }
+            self.sync_state(side);
+        } else {
+            {
+                let cfg = self.cfg.borrow();
+                self.with_tab_mut(side, |t| t.back(row, &cfg.settings));
+            }
+            self.sync(side);
+            self.watch();
+        }
+        self.bump();
+        self.sync_state(side);
+        self.sync_cursor(side);
     }
 
     pub fn launch(self: &Rc<Self>, path: &Path) {
@@ -1186,6 +1346,26 @@ impl App {
         on!(panels, on_icon, |app, key, _turn| {
             let side = app.cfg.borrow().settings.icon_size.clamp(SMALLEST_ICON, LARGEST_ICON);
             app.icons.get(&key, app.win.window().scale_factor(), side as f32)
+        });
+        on!(panels, on_picture, |app, thumb, key, _turn| {
+            let scale = app.win.window().scale_factor();
+            let side = thumb_side(app.cfg.borrow().settings.thumb_size);
+            match app.thumbs.get(&thumb, (side * scale).round() as u32) {
+                // Small pictures keep their size.
+                Some((image, width, height)) => FileIcon { image, side: (width.max(height) as f32 / scale).min(side) },
+                None => app.icons.get(&key, scale, (side * 0.6).min(96.0).round()),
+            }
+        });
+        on!(panels, on_branch, |app, side, row| {
+            app.activate(side as usize);
+            app.win.invoke_focus_list();
+            later(app, move |app| app.turn_branch(side as usize, row as usize));
+        });
+        on!(panels, on_grid_size, |app, side, files, lines| {
+            let (old, _) = app.grid[side as usize].replace((files.max(1) as usize, lines.max(1) as usize));
+            if old != files.max(1) as usize {
+                later(app, move |app| app.sync(side as usize));
+            }
         });
         on!(panels, on_focus_list, |app| app.win.invoke_focus_list());
         on!(panels, on_click, |app, side, row, ctrl, shift| {

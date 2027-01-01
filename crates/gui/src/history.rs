@@ -25,7 +25,6 @@ struct HistoryTool {
     /// Grows with every choice; answers to an older one are too late.
     turn: Cell<u64>,
     retry: RefCell<Option<Job>>,
-    undo: RefCell<Option<Undo>>,
     wanted: RefCell<Option<Wanted>>,
 }
 
@@ -55,7 +54,6 @@ pub fn open(app: &Rc<App>) {
         items: Default::default(),
         turn: Default::default(),
         retry: Default::default(),
-        undo: Default::default(),
         wanted: Default::default(),
     });
     /// Calls a method of the tool when the event is over.
@@ -81,10 +79,19 @@ pub fn open(app: &Rc<App>) {
         }
     });
     on!(on_undo, |me, _app| {
-        let undo = me.undo.borrow().clone();
-        if let Some(undo) = undo {
-            me.ask(undo.text(), tr("Undo"), Wanted::Undo(undo));
-        }
+        let (Some(record), items, trash) = (me.record(), me.items.borrow().clone(), me.trash()) else { return };
+        let (turn, me) = (me.turn.get(), Rc::downgrade(&me));
+        // The files may have been changed since the operation was chosen here.
+        background(move || journal::undo(&record, &items, trash), move |_, undo| {
+            let Some(me) = me.upgrade().filter(|me| me.turn.get() == turn) else { return };
+            match undo {
+                Ok(undo) => me.ask(undo.text(), tr("Undo"), Wanted::Undo(undo)),
+                Err(why) => {
+                    me.win.set_can_undo(false);
+                    me.win.set_status(format!("{}: {why}", tr("Undo")).into());
+                }
+            }
+        });
     });
     on!(on_clear, |me, _app| {
         me.ask(tr("Forget all operations? The files themselves stay as they are."), tr("Clear"), Wanted::Clear)
@@ -130,6 +137,10 @@ impl HistoryTool {
         self.records.borrow().get(self.win.get_current().max(0) as usize).cloned()
     }
 
+    fn trash(&self) -> bool {
+        self.app.upgrade().is_some_and(|a| a.cfg.borrow().settings.delete_to_trash)
+    }
+
     fn load(self: &Rc<Self>) {
         self.win.set_loading(true);
         self.win.set_hint(
@@ -155,7 +166,6 @@ impl HistoryTool {
         self.turn.set(self.turn.get() + 1);
         let turn = self.turn.get();
         self.retry.take();
-        self.undo.take();
         self.win.set_can_retry(false);
         self.win.set_can_undo(false);
         self.win.set_status(Default::default());
@@ -164,7 +174,7 @@ impl HistoryTool {
             self.win.set_items(Default::default());
             return;
         };
-        let trash = self.app.upgrade().is_some_and(|a| a.cfg.borrow().settings.delete_to_trash);
+        let trash = self.trash();
         let me = Rc::downgrade(self);
         // The files may be on a slow disk.
         let work = move || {
@@ -189,7 +199,6 @@ impl HistoryTool {
             };
             me.win.set_status(why.into());
             *me.retry.borrow_mut() = retry.ok();
-            *me.undo.borrow_mut() = undo.ok();
             *me.items.borrow_mut() = items;
         });
     }

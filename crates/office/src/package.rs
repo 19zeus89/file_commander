@@ -128,6 +128,23 @@ impl Package {
         number
     }
 
+    /// The same picture with other colours.
+    pub fn changed(&self, picture: usize, change: &str, clear: bool) -> usize {
+        if change.is_empty() {
+            return picture;
+        }
+        let mut album = self.album.borrow_mut();
+        let source = album.sources[picture].clone();
+        let key = format!("{} {change}", source.key);
+        if let Some(Some(known)) = album.known.get(&key) {
+            return *known;
+        }
+        album.sources.push(Source { key: key.clone(), alpha: source.alpha || clear, ..source });
+        let number = album.sources.len() - 1;
+        album.known.insert(key, Some(number));
+        number
+    }
+
     /// Adds a picture that is a part of another file.
     pub fn keep(&self, data: Vec<u8>) -> Option<usize> {
         let source = self.media.keep(data)?;

@@ -409,7 +409,9 @@ pub struct Failure {
 /// its new name is free, and one of a circle gets another name for a moment.
 /// Links inside of folders are not looked at, see [`crate::ops::Job::Rename`].
 pub fn all(pairs: &[(PathBuf, PathBuf)]) -> Result<(), Failure> {
-    let key = |p: &Path| if cfg!(target_os = "linux") { p.to_path_buf() } else { p.to_string_lossy().to_lowercase().into() };
+    // Another computer may tell `a` from `A`.
+    let exact = |p: &Path| cfg!(target_os = "linux") || fs::is_remote(p);
+    let key = |p: &Path| if exact(p) { p.to_path_buf() } else { p.to_string_lossy().to_lowercase().into() };
     // Where the files are, after each step.
     let mut now: Vec<PathBuf> = pairs.iter().map(|p| p.0.clone()).collect();
     let mut steps: Vec<(usize, PathBuf, PathBuf)> = Vec::new();

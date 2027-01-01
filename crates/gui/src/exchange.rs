@@ -71,9 +71,13 @@ impl App {
 
     /// The folder or the archive that would get the files, `None` if it cannot.
     fn drop_place(&self, side: usize, row: i32, files: &[PathBuf]) -> Option<Location> {
+        if self.with_tab(side, |t| t.problem().is_some()) {
+            return None;
+        }
         let to = self.with_tab(side, |t| {
             let dir = usize::try_from(row).ok().and_then(|r| t.row(r)).filter(|e| e.is_dir());
             match (dir, &t.location) {
+                (Some(e), _) if t.is_tree() => Some(Location::Local(e.path.clone())),
                 (Some(e), Location::Archive { file, .. }) if !e.is_parent() => Some(Location::Archive {
                     file: file.clone(),
                     inner: e.path.to_string_lossy().replace('\\', "/"),
@@ -130,8 +134,8 @@ impl App {
             ]
         } else {
             &[
-                "MakeDir", "EditNew", "PasteFromClipboard", "CopyPathToClip", "-", "Refresh", "ShowSysFiles",
-                "OpenInSystem", "RunTerm",
+                "MakeDir", "EditNew", "PasteFromClipboard", "CopyPathToClip", "-", "ColumnsView", "BriefView",
+                "ThumbsView", "TreeView", "-", "Refresh", "ShowSysFiles", "OpenInSystem", "RunTerm",
             ]
         };
         let quick: Vec<String> = {

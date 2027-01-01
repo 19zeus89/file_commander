@@ -186,6 +186,69 @@ fn texts_without_a_place() {
     assert_eq!((lines, text(&doc, 1).as_str()), (vec!["Placed", "Title", "Free"], "Fine"));
 }
 
+/// Gradients, transparent colours of pictures and shadows are as in PowerPoint.
+#[test]
+fn colours_of_slides() {
+    let dir = tempfile::tempdir().unwrap();
+    let rels = |id: &str, kind: &str, target: &str| format!("<Relationship Id=\"{id}\" Type=\"x/{kind}\" Target=\"{target}\"/>");
+    let place = |x: u32, y: u32, w: u32, h: u32| {
+        let [x, y, w, h] = [x, y, w, h].map(|v| v * 12_700);
+        format!("<a:xfrm><a:off x=\"{x}\" y=\"{y}\"/><a:ext cx=\"{w}\" cy=\"{h}\"/></a:xfrm><a:prstGeom prst=\"rect\"/>")
+    };
+    let flow = |way: &str| {
+        format!("<a:gradFill><a:gsLst><a:gs pos=\"0\"><a:srgbClr val=\"000000\"/></a:gs><a:gs pos=\"100000\"><a:srgbClr val=\"FFFFFF\"/></a:gs></a:gsLst>{way}</a:gradFill>")
+    };
+    let path = |kind: &str| flow(&format!("<a:path path=\"{kind}\"><a:fillToRect l=\"100000\" b=\"100000\"/></a:path>"));
+    let shape = |x: u32, fill: &str| format!("<p:sp><p:spPr>{}{fill}</p:spPr></p:sp>", place(x, 0, 200, 100));
+    let clear = "<a:clrChange><a:clrFrom><a:srgbClr val=\"FF0000\"/></a:clrFrom><a:clrTo><a:srgbClr val=\"FF0000\"><a:alpha val=\"0\"/></a:srgbClr></a:clrTo></a:clrChange>";
+    let picture = |x: u32, change: &str| {
+        format!("<p:pic><p:blipFill><a:blip r:embed=\"rId9\">{change}</a:blip><a:stretch/></p:blipFill><p:spPr>{}</p:spPr></p:pic>", place(x, 200, 50, 50))
+    };
+    let shadow = "<a:effectLst><a:outerShdw dist=\"127000\" dir=\"2700000\"><a:srgbClr val=\"00FF00\"/></a:outerShdw></a:effectLst>";
+    let words = format!(
+        "<p:sp><p:spPr>{}</p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz=\"2000\">{shadow}</a:rPr><a:t>Once</a:t></a:r></a:p></p:txBody></p:sp>",
+        place(0, 300, 400, 50)
+    );
+    let slide = format!(
+        "<p:sld><p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"0000FF\"/></a:solidFill></p:bgPr></p:bg><p:spTree>{}{}{}{}{}{words}</p:spTree></p:cSld></p:sld>",
+        shape(0, &path("rect")),
+        shape(200, &path("circle")),
+        shape(400, &flow("<a:lin ang=\"2700000\" scaled=\"1\"/>")),
+        picture(0, ""),
+        picture(100, clear)
+    );
+    let main = r#"<p:presentation><p:sldIdLst><p:sldId id="1" r:id="rId1"/></p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/></p:presentation>"#;
+    let links = format!("<Relationships>{}</Relationships>", rels("rId1", "slide", "slides/slide1.xml"));
+    let own = format!("<Relationships>{}</Relationships>", rels("rId9", "image", "../media/a.png"));
+    let top = format!("<Relationships>{}</Relationships>", rels("rId1", "officeDocument", "ppt/presentation.xml"));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(8, 8, image::Rgb([255, 0, 0])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let path = zip(
+        &dir,
+        "a.pptx",
+        &[
+            ("_rels/.rels", top.as_bytes()),
+            ("ppt/presentation.xml", main.as_bytes()),
+            ("ppt/_rels/presentation.xml.rels", links.as_bytes()),
+            ("ppt/slides/slide1.xml", slide.as_bytes()),
+            ("ppt/slides/_rels/slide1.xml.rels", own.as_bytes()),
+            ("ppt/media/a.png", &png.into_inner()),
+        ],
+    );
+    let doc = open(path, Kind::Slides);
+    assert_eq!(text(&doc, 0), "Once");
+    // The numbers were measured in PowerPoint; 186 is the middle of black and white.
+    for (x, y, value) in [
+        (1, 1, 255), (100, 1, 186), (198, 1, 0), (198, 50, 186), (100, 50, 186), (100, 98, 255), (198, 98, 255),
+        (201, 1, 255), (300, 1, 186), (397, 2, 15), (398, 50, 186), (201, 98, 255),
+        (401, 1, 0), (598, 1, 186), (500, 50, 186), (401, 98, 186), (598, 98, 255),
+    ] {
+        let [r, g, b] = pixel(&doc, 0, x, y);
+        assert!(r == g && g == b && r.abs_diff(value) <= 12, "{x} {y}: {r} {g} {b} instead of {value}");
+    }
+    assert_eq!((pixel(&doc, 0, 25, 225), pixel(&doc, 0, 125, 225)), ([255, 0, 0], [0, 0, 255]));
+}
+
 #[test]
 fn a_presentation_without_slides() {
     let dir = tempfile::tempdir().unwrap();

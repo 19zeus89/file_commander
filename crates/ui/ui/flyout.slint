@@ -6,6 +6,7 @@ import { Icon } from "widgets.slint";
 export struct MenuItemInfo {
     title: string,
     detail: string,
+    // With a title it is the heading of a group.
     separator: bool,
     enabled: bool,
     checked: bool,
@@ -42,6 +43,10 @@ export global QuickIcons {
             : name == "QuickView" ? Icons.quickview
             : name == "ColumnsView" ? Icons.columns
             : name == "BriefView" ? Icons.brief
+            : name == "ThumbsView" ? Icons.thumbs
+            : name == "TreeView" ? Icons.tree
+            : name == "Workspaces" ? Icons.workspace
+            : name == "FilterKind" ? Icons.filter
             : name == "RunTerm" ? Icons.terminal
             : name == "DirHotList" ? Icons.star
             : name == "DirHistory" ? Icons.history
@@ -233,8 +238,19 @@ export component Flyout inherits Rectangle {
                         Rectangle { height: 1px; background: Theme.divider; }
                     }
                     for item[i] in root.items: Rectangle {
-                        height: item.separator ? 9px : 32px;
-                        if item.separator: Rectangle { height: 1px; background: Theme.divider; }
+                        height: !item.separator ? 32px : item.title == "" ? 9px : 28px;
+                        if item.separator && item.title != "": Text {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            text: item.title;
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if item.separator && item.title == "": Rectangle { height: 1px; background: Theme.divider; }
                         if !item.separator: Rectangle {
                             border-radius: 4px;
                             background: i == root.current ? Theme.hover : transparent;
@@ -250,7 +266,9 @@ export component Flyout inherits Rectangle {
                                         visible: item.checked;
                                     }
                                 }
-                                Text {
+                                name := Text {
+                                    // A long detail must not push the name out.
+                                    min-width: min(self.preferred-width, parent.width * 0.4);
                                     text: item.title;
                                     color: item.enabled ? Theme.text : Theme.text-disabled;
                                     vertical-alignment: center;
@@ -263,6 +281,7 @@ export component Flyout inherits Rectangle {
                                     color: Theme.text-tertiary;
                                     vertical-alignment: center;
                                     horizontal-alignment: right;
+                                    overflow: elide;
                                 }
                             }
                             TouchArea {

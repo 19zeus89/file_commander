@@ -28,7 +28,10 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
     /// Windows file attributes or the Unix mode.
     pub attrs: u32,
+    /// Has the attribute "hidden", or lies in a folder that has it.
     pub hidden: bool,
+    /// The same for a name that begins with a dot.
+    pub dotted: bool,
     pub selected: bool,
     /// Filled in when the user asks to calculate the size of a directory.
     pub dir_size: Option<u64>,
@@ -44,6 +47,7 @@ impl Entry {
             modified: None,
             attrs: 0,
             hidden: false,
+            dotted: false,
             selected: false,
             dir_size: None,
         }
@@ -90,7 +94,7 @@ impl Entry {
             Kind::Other
         };
         let attrs = raw_attrs(meta);
-        let hidden = is_hidden(&path, meta);
+        let (hidden, dotted) = (marked_hidden(meta), is_dotted(&path));
         Entry {
             name,
             path,
@@ -99,6 +103,7 @@ impl Entry {
             modified,
             attrs,
             hidden,
+            dotted,
             selected: false,
             dir_size: None,
         }
@@ -111,6 +116,11 @@ impl Entry {
 
     pub fn is_parent(&self) -> bool {
         self.kind == Kind::Parent
+    }
+
+    /// Usually not shown, for whatever reason.
+    pub fn is_hidden(&self) -> bool {
+        self.hidden || self.dotted
     }
 
     pub fn is_link(&self) -> bool {
@@ -184,26 +194,25 @@ pub fn raw_attrs(meta: &Metadata) -> u32 {
 }
 
 /// A dot in front of the name hides a file everywhere, on Windows as well.
-pub fn is_hidden(path: &Path, meta: &Metadata) -> bool {
+pub fn is_dotted(path: &Path) -> bool {
     path.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"."))
-        || marked_hidden(meta)
 }
 
 /// The attribute "hidden". Files that are only "system" can be seen in the
 /// Explorer too, like the folder of the fonts.
 #[cfg(windows)]
-fn marked_hidden(meta: &Metadata) -> bool {
+pub fn marked_hidden(meta: &Metadata) -> bool {
     meta.local().is_some() && raw_attrs(meta) & 0x2 != 0
 }
 
 /// `UF_HIDDEN`, what the Finder does not show.
 #[cfg(target_os = "macos")]
-fn marked_hidden(meta: &Metadata) -> bool {
+pub fn marked_hidden(meta: &Metadata) -> bool {
     use std::os::macos::fs::MetadataExt;
     meta.local().is_some_and(|m| m.st_flags() & 0x8000 != 0)
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn marked_hidden(_: &Metadata) -> bool {
+pub fn marked_hidden(_: &Metadata) -> bool {
     false
 }

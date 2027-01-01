@@ -1231,6 +1231,7 @@ dependencies = [
  "chardetng",
  "chrono",
  "clipboard-win",
+ "commander-icons",
  "commander-ssh",
  "crc32fast",
  "dirs",

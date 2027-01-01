@@ -1,10 +1,10 @@
 //! Commands, their hotkeys and menus. The names and the keys are those of
 //! Double Commander.
 
-use crate::app::{later, App};
+use crate::app::{later, App, Look};
 use crate::dialogs::{Dialog, Menu, MenuItem};
 use crate::keys;
-use commander_core::config::{After, Bookmark, Program, ViewMode, LINE, SPACE};
+use commander_core::config::{After, Program, ViewMode, LINE, SPACE};
 use commander_core::launch;
 use commander_core::keyboard::latin;
 use commander_core::sort::SortKey;
@@ -12,7 +12,7 @@ use commander_core::drives::DriveKind;
 use commander_core::{archive, clip, fs, tr, Location};
 use commander_ui::{SystemMenu, SystemMenuInfo, SystemMenuItem};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 /// What can be put at the top of the context menu.
@@ -102,10 +102,14 @@ commands! {
 
     "Search", "Search for files", "Alt+F7";
     "QuickFilter", "Quick filter", "Ctrl+F";
+    "FilterKind", "Filter by type", "Ctrl+Shift+F";
+    "NoFilter", "Show all files again";
     "QuickSearch", "Quick search", "Ctrl+S";
     "SyncDirs", "Synchronize directories";
     "CompareContents", "Compare by contents";
     "DirHotList", "Directory hotlist", "Ctrl+D";
+    "EditHotList", "Favourites and workspaces";
+    "Workspaces", "Workspaces", "Ctrl+Shift+W";
     "DirHistory", "Directory history", "Alt+Down";
     "CmdHistory", "Command history", "Alt+F8", "Ctrl+Down";
     "RunTerm", "Terminal", "F9";
@@ -135,6 +139,7 @@ commands! {
     "ChangeDirToRoot", "Root of the drive", "Ctrl+\\";
     "ChangeDirToHome", "Home folder", "Ctrl+Shift+Home";
     "EditPath", "Edit the path", "Ctrl+G", "Alt+D";
+    "ChooseFolder", "Choose another folder";
     "LeftOpenDrives", "Drives of the left panel", "Alt+F1";
     "RightOpenDrives", "Drives of the right panel", "Alt+F2";
     "TransferLeft", "Show in the left panel", "Ctrl+Left";
@@ -150,6 +155,8 @@ commands! {
 
     "BriefView", "Brief", "Ctrl+F1";
     "ColumnsView", "Columns", "Ctrl+F2";
+    "ThumbsView", "Thumbnails", "Ctrl+Shift+F1";
+    "TreeView", "Folder tree", "Ctrl+F8";
     "SortByName", "Sort by name", "Ctrl+F3";
     "SortByExt", "Sort by extension", "Ctrl+F4";
     "SortByDate", "Sort by date", "Ctrl+F5";
@@ -167,6 +174,10 @@ commands! {
     "About", "About the program";
 }
 
+/// These put files into the other panel, and these into the same one.
+const INTO_OTHER: [&str; 6] = ["Copy", "Rename", "PackFiles", "ExtractFiles", "FileSpliter", "FileLinker"];
+const INTO_THIS: [&str; 3] = ["MakeDir", "EditNew", "PasteFromClipboard"];
+
 /// What the title alone does not say.
 pub fn about(name: &str) -> &'static str {
     match name {
@@ -182,6 +193,11 @@ pub fn about(name: &str) -> &'static str {
         "LoadSelectionFromFile" | "LoadSelectionFromClip" => "Only marks files, nothing is changed on the disk",
         "QuickFilter" => "Shows only the files whose names fit",
         "FlatView" => "The files of all subfolders in one list",
+        "FilterKind" => "Pictures, documents, archives and so on",
+        "NoFilter" => "Ends the filter by name, by type and by selection",
+        "Workspaces" => "Both panels with their tabs, filters and views under a name",
+        "ThumbsView" => "What is in pictures, documents and videos",
+        "TreeView" => "The tab shows the folders of the drive, Enter opens one in the other panel",
         "QuickView" => "Shows the current file in the other panel",
         "TransferLeft" | "TransferRight" => "Opens the folder under the cursor there",
         "TargetEqualSource" => "Opens the current folder there",
@@ -209,9 +225,9 @@ pub const MENUS: &[(&str, &[&str])] = &[
         "CopyFullNamesToClip", "CopyPathToClip", "CopyRelativeToClip", "CopyNetworkToClip",
     ]),
     ("Commands", &[
-        "Search", "QuickFilter", "QuickSearch", "MultiRename", "SyncDirs", "CompareContents", "-",
-        "DirHotList", "DirHistory", "CmdHistory", "OperationHistory", "-", "CountDirContent", "ExportList", "RunTerm",
-        "OpenInSystem", "ConnectComputer", "-", "Exchange", "TargetEqualSource", "-",
+        "Search", "QuickFilter", "FilterKind", "NoFilter", "QuickSearch", "MultiRename", "SyncDirs", "CompareContents", "-",
+        "DirHotList", "Workspaces", "EditHotList", "DirHistory", "CmdHistory", "OperationHistory", "-", "CountDirContent", "ExportList", "RunTerm",
+        "OpenInSystem", "-", "ConnectComputer", "EjectDrive", "ArchiveNames", "-", "Exchange", "TargetEqualSource", "-",
         "Palette",
     ]),
     ("Tabs", &[
@@ -219,7 +235,7 @@ pub const MENUS: &[(&str, &[&str])] = &[
         "PrevTab",
     ]),
     ("Show", &[
-        "ColumnsView", "BriefView", "-", "SortByName", "SortByExt", "SortBySize", "SortByDate",
+        "ColumnsView", "BriefView", "ThumbsView", "TreeView", "-", "SortByName", "SortByExt", "SortBySize", "SortByDate",
         "SortByAttr", "ReverseOrder", "-", "ShowSysFiles", "FlatView", "QuickView",
         "HorizontalFilePanels", "FullScreen", "-", "Refresh",
     ]),
@@ -229,7 +245,7 @@ pub const MENUS: &[(&str, &[&str])] = &[
 
 /// Those that have a mark in the menu.
 const CHECKABLE: &[&str] = &[
-    "ColumnsView", "BriefView", "SortByName", "SortByExt", "SortBySize", "SortByDate", "SortByAttr",
+    "ColumnsView", "BriefView", "ThumbsView", "TreeView", "SortByName", "SortByExt", "SortBySize", "SortByDate", "SortByAttr",
     "ReverseOrder", "ShowSysFiles", "FlatView", "QuickView", "HorizontalFilePanels", "FullScreen",
     "LockTab", "OnlyMarked",
 ];
@@ -283,6 +299,11 @@ fn join(base: &str, ctrl: bool, alt: bool, shift: bool) -> String {
     s + base
 }
 
+/// Whether a key only types something: it has neither Ctrl nor Alt.
+fn is_character(key: &str) -> bool {
+    key.chars().count() == 1
+}
+
 /// The letter that a text field has to get with Ctrl instead of the typed one:
 /// the fields know "c", but neither "с" of the Russian layout nor "C".
 pub fn field_key(text: &str, ctrl: bool, alt: bool, shift: bool) -> Option<char> {
@@ -324,20 +345,32 @@ impl App {
         }
         let side = self.active.get();
         let searching = !self.search.borrow().is_empty();
-        if searching && self.search_key(&key) {
+        if searching && self.search_key(&key, text) {
             return true;
         }
-        let page = self.page[side].get() as isize;
-        let brief = self.panels.borrow()[side].view == ViewMode::Brief;
-        let column = self.column[side].get() as isize;
-        let page = if brief { column } else { page - 1 }.max(1);
         let far = isize::MAX / 2;
+        // How far the arrows to the side go, and a page.
+        let (aside, page) = match self.look(side) {
+            // To the next column, or to the ends of the list if there is only one.
+            Look::Columns | Look::Tree => (far, self.page[side].get() as isize - 1),
+            Look::Brief(n) => (n as isize, n as isize),
+            Look::Thumbs(n) => (1, (self.grid[side].get().1 * n) as isize),
+        };
+        let page = page.max(1);
+        match (self.look(side), key.as_str()) {
+            (Look::Tree, "Right" | "+") => return self.branch_here(side, true),
+            (Look::Tree, "Left" | "-") => return self.branch_here(side, false),
+            (Look::Thumbs(n), "Up" | "Shift+Up") => return self.line_step(n, -1, shift),
+            (Look::Thumbs(n), "Down" | "Shift+Down") => return self.line_step(n, 1, shift),
+            _ => {}
+        }
         match key.as_str() {
             "Up" => self.step(-1, false),
             "Down" => self.step(1, false),
-            // To the next column, or to the ends of the list if there is only one.
-            "Left" => self.step(if brief { -column } else { -far }, false),
-            "Right" => self.step(if brief { column } else { far }, false),
+            "Left" => self.step(-aside, false),
+            "Right" => self.step(aside, false),
+            "Shift+Left" if aside == 1 => self.step(-1, true),
+            "Shift+Right" if aside == 1 => self.step(1, true),
             "PgUp" => self.step(-page, false),
             "PgDn" => self.step(page, false),
             "Home" => self.step(-far, false),
@@ -369,8 +402,8 @@ impl App {
                 }
             }
             "Esc" => {
-                if self.filter_open[side].get() {
-                    self.command("QuickFilter");
+                if self.filter_open[side].get() || self.with_tab(side, |t| t.is_filtered()) {
+                    self.no_filter();
                 } else {
                     self.win.set_command_line(SharedString::new());
                 }
@@ -391,6 +424,22 @@ impl App {
                     return false;
                 }
             }
+        }
+        true
+    }
+
+    fn branch_here(self: &Rc<Self>, side: usize, open: bool) -> bool {
+        let row = self.with_tab(side, |t| t.cursor);
+        self.branch(side, row, open);
+        true
+    }
+
+    /// Up and down between the lines of thumbnails, `n` in each; not out of the first
+    /// or the last one.
+    fn line_step(self: &Rc<Self>, n: usize, by: isize, mark: bool) -> bool {
+        let (at, last) = self.with_tab(self.active.get(), |t| (t.cursor / n, t.rows.len().saturating_sub(1) / n));
+        if at.checked_add_signed(by).is_some_and(|to| to <= last) {
+            self.step(by * n as isize, mark);
         }
         true
     }
@@ -457,8 +506,9 @@ impl App {
         true
     }
 
-    /// Keys with a special meaning while a search is going on.
-    fn search_key(self: &Rc<Self>, key: &str) -> bool {
+    /// Keys with a special meaning while a search is going on. All characters belong
+    /// to the name then, also those that are commands otherwise, like "-".
+    fn search_key(self: &Rc<Self>, key: &str, text: &str) -> bool {
         let side = self.active.get();
         let back = match key {
             "Esc" => {
@@ -474,7 +524,7 @@ impl App {
             "Down" => false,
             "Up" => true,
             "Space" => return self.search_more(" "),
-            k if k.chars().count() == 1 => return false,
+            k if is_character(k) => return self.search_more(text),
             _ => {
                 self.search.borrow_mut().clear();
                 self.sync_state(side);
@@ -581,8 +631,11 @@ impl App {
         let panels = self.panels.borrow();
         let tab = panels[side].tab();
         match name {
-            "BriefView" => panels[side].view == ViewMode::Brief,
-            "ColumnsView" => panels[side].view == ViewMode::Columns,
+            "BriefView" => panels[side].view == ViewMode::Brief && !tab.is_tree(),
+            "ColumnsView" => panels[side].view == ViewMode::Columns && !tab.is_tree(),
+            "ThumbsView" => panels[side].view == ViewMode::Thumbs && !tab.is_tree(),
+            "TreeView" => tab.is_tree(),
+            "FilterKind" => tab.kind.is_some(),
             "SortByName" => tab.sort.key == SortKey::Name,
             "SortByExt" => tab.sort.key == SortKey::Ext,
             "SortBySize" => tab.sort.key == SortKey::Size,
@@ -805,53 +858,6 @@ impl App {
         self.show_menu(menu, x, y, current);
     }
 
-    fn hotlist_menu(self: &Rc<Self>) {
-        let side = self.active.get();
-        let list = self.cfg.borrow().hotlist.clone();
-        let count = list.len();
-        let mut items: Vec<MenuItem> = list
-            .into_iter()
-            .map(|b| {
-                let path = b.path.clone();
-                MenuItem::new(b.title, move |app| {
-                    app.go(side, commander_core::vfs::locate(&path), None)
-                })
-                .detail(short_path(&b.path))
-            })
-            .collect();
-        if count > 0 {
-            items.push(MenuItem::separator());
-        }
-        items.push(MenuItem::new(tr("Add the current folder"), move |app| {
-            let path = app.work_dir();
-            let title = app.location(app.active.get()).title();
-            Dialog::new(tr("Directory hotlist"))
-                .text(&tr("Name"), title)
-                .text(&tr("Folder"), fs::show(&path))
-                .buttons(&["Add", "Cancel"])
-                .accept(app, |app, r| {
-                    let mark = Bookmark { title: r.text(0), path: commander_core::vfs::resolve_input(Path::new(""), &r.text(1)) };
-                    app.cfg.borrow_mut().hotlist.push(mark);
-                });
-        }));
-        let menu = Menu {
-            title: tr("Directory hotlist"),
-            hint: if count > 0 { tr("Del removes") } else { String::new() },
-            items,
-            quick: Vec::new(),
-            letters: false,
-            width: 420.0,
-            on_remove: Some(Rc::new(move |app, i| {
-                if i < count {
-                    app.cfg.borrow_mut().hotlist.remove(i);
-                    app.hotlist_menu();
-                }
-            })),
-        };
-        let (x, y) = self.menu_place(side);
-        self.show_menu(menu, x, y, 0);
-    }
-
     fn history_menu(self: &Rc<Self>) {
         let side = self.active.get();
         let items: Vec<MenuItem> = self
@@ -906,6 +912,12 @@ impl App {
         later(self, |app| app.sync_tools());
         if let Some(p) = self.program(name) {
             return self.run_program(p);
+        }
+        // A missing folder must not be made by mistake.
+        let side = self.active.get();
+        let wanted = [INTO_THIS.contains(&name).then_some(side), INTO_OTHER.contains(&name).then_some(1 - side)];
+        if let Some(text) = wanted.into_iter().flatten().find_map(|s| self.with_tab(s, |t| t.missing())) {
+            return self.info(&tr("Not possible"), text);
         }
         let side = self.active.get();
         match name {
@@ -986,23 +998,18 @@ impl App {
             "Options" => crate::tools::open_settings(self, 0),
             "Help" => crate::tools::open_settings(self, 3),
             "Palette" => self.open_palette(),
+            "QuickFilter" if self.look(side) == Look::Tree => self.toast(tr("There are only folders in the tree")),
+            "QuickFilter" if self.filter_open[side].get() => self.no_filter(),
             "QuickFilter" => {
-                let open = !self.filter_open[side].get();
-                self.filter_open[side].set(open);
-                if !open {
-                    let cfg = self.cfg.borrow();
-                    let mut panels = self.panels.borrow_mut();
-                    let t = panels[side].tab_mut();
-                    t.filter.clear();
-                    t.arrange(&cfg.settings);
-                }
+                self.filter_open[side].set(true);
                 self.sync(side);
-                if !open {
-                    self.win.invoke_focus_list();
-                }
             }
+            "FilterKind" => self.kinds_menu(),
+            "NoFilter" => self.no_filter(),
             "QuickSearch" => self.toast(tr("Just start typing the name of the file")),
             "DirHotList" => self.hotlist_menu(),
+            "EditHotList" => crate::marked::open(self, 0),
+            "Workspaces" => self.workspaces_menu(),
             "DirHistory" => self.history_menu(),
             "CmdHistory" => self.command_history_menu(),
             "RunTerm" => {
@@ -1027,8 +1034,8 @@ impl App {
             "Refresh" => {
                 self.load_drives();
                 self.icons.forget_files();
-                self.refresh(0);
-                self.refresh(1);
+                self.try_again(side);
+                self.refresh(1 - side);
             }
             "FocusCmdLine" => self.win.invoke_focus_command(),
             "AddPathToCmdLine" => {
@@ -1076,6 +1083,7 @@ impl App {
             }
             "ChangeDirToHome" => self.go_typed(side, "~"),
             "EditPath" => self.win.invoke_edit_path(side as i32),
+            "ChooseFolder" => self.choose_folder(),
             "LeftOpenDrives" => self.drives_menu(0),
             "RightOpenDrives" => self.drives_menu(1),
             "TransferLeft" | "TransferRight" => {
@@ -1128,10 +1136,24 @@ impl App {
                 self.show_tab(side);
             }
 
-            "BriefView" | "ColumnsView" => {
-                self.panels.borrow_mut()[side].view =
-                    if name == "BriefView" { ViewMode::Brief } else { ViewMode::Columns };
+            "BriefView" | "ColumnsView" | "ThumbsView" => {
+                self.panels.borrow_mut()[side].view = match name {
+                    "BriefView" => ViewMode::Brief,
+                    "ThumbsView" => ViewMode::Thumbs,
+                    _ => ViewMode::Columns,
+                };
+                self.bump();
+                // The files of the chosen folder come back into the tab.
+                if self.look(side) == Look::Tree {
+                    let load = self.with_tab_mut(side, |t| t.toggle_tree());
+                    self.start_load(side, load);
+                }
                 self.sync(side);
+            }
+            "TreeView" => {
+                self.filter_open[side].set(false);
+                let load = self.with_tab_mut(side, |t| t.toggle_tree());
+                self.start_load(side, load);
             }
             "SortByName" => self.sort(side, SortKey::Name),
             "SortByExt" => self.sort(side, SortKey::Ext),
@@ -1228,16 +1250,6 @@ fn for_panel(key: &str) -> bool {
     }
 }
 
-pub fn short_path(p: &std::path::Path) -> String {
-    let s = fs::show(p);
-    let n = s.chars().count();
-    if n <= 40 {
-        return s;
-    }
-    let tail: String = s.chars().skip(n - 38).collect();
-    format!("…{tail}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1295,5 +1307,21 @@ mod tests {
                 assert!(find(name).is_some(), "{name}");
             }
         }
+        // A message about the names in an archive sends the user there.
+        let commands = MENUS.iter().find(|m| m.0 == "Commands").unwrap().1;
+        assert!(["ArchiveNames", "EjectDrive"].iter().all(|n| commands.contains(n)));
+        assert!(INTO_OTHER.iter().chain(&INTO_THIS).all(|n| find(n).is_some()));
+    }
+
+    #[test]
+    fn signs_are_typed_while_searching() {
+        let key = |text, ctrl, alt| key_name(text, ctrl, alt, false).unwrap();
+        // They are commands as long as nothing is searched for.
+        for sign in ["+", "-", "*"] {
+            assert!(keys::command(&keys::Own::new(), &key(sign, false, false)).is_some(), "{sign}");
+            assert!(is_character(&key(sign, false, false)), "{sign}");
+            assert!(!is_character(&key(sign, true, false)) && !is_character(&key(sign, false, true)), "{sign}");
+        }
+        assert!(is_character(&key("ы", false, false)) && !is_character(&key("\u{f708}", false, false)));
     }
 }

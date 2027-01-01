@@ -1,15 +1,21 @@
 //! What the panels show: rows are made from the entries only when visible.
 
 use crate::app::App;
+use commander_core::config::ViewMode;
 use commander_core::entry::Kind;
-use commander_core::{format, tr, Entry, Location};
+use commander_core::panel::Panel;
+use commander_core::tree::Branch;
+use commander_core::{format, fs, tr, Entry};
 use commander_ui::{BriefColumn, FileRow};
 use slint::{Model, ModelNotify, ModelRc, ModelTracker, SharedString};
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
 
-fn make_row(app: &App, e: &Entry, location: &Location) -> FileRow {
+fn make_row(app: &App, e: &Entry, panel: &Panel, row: usize) -> FileRow {
     let set = &app.cfg.borrow().settings;
+    let (tab, location) = (panel.tab(), &panel.tab().location);
+    let node = tab.node(row);
+    let pictures = panel.view == ViewMode::Thumbs && node.is_none() && !location.is_archive();
     let size = match e.is_dir() {
         true => e.dir_size.map(|n| set.size(n)).unwrap_or_default(),
         // It would look like an empty file.
@@ -18,17 +24,28 @@ fn make_row(app: &App, e: &Entry, location: &Location) -> FileRow {
     };
     let place = if e.is_parent() { None } else { location.place(&e.path) };
     FileRow {
-        name: e.stem().into(),
+        name: if node.is_some() { e.name.as_str().into() } else { e.stem().into() },
         place: place.unwrap_or_default().into(),
         ext: e.ext().into(),
         size: size.into(),
         date: if e.is_parent() { SharedString::new() } else { format::date(e.modified).into() },
         attr: if e.is_parent() { SharedString::new() } else { format::attrs(e.attrs).into() },
-        icon: crate::icons::key(e, !location.is_archive()).into(),
+        icon: match node {
+            Some(n) if n.depth == 0 && !fs::is_remote(&e.path) => format!("{}|disk", e.path.display()).into(),
+            Some(n) if n.depth == 0 => "|disk".into(),
+            _ => crate::icons::key(e, !location.is_archive()).into(),
+        },
         folder: e.is_dir(),
         up: e.is_parent(),
         selected: e.selected,
-        hidden: e.hidden,
+        hidden: e.is_hidden(),
+        thumb: if pictures { crate::thumbs::id(e).into() } else { SharedString::new() },
+        depth: node.map_or(0, |n| n.depth as i32),
+        branch: node.map_or(0, |n| match n.branch {
+            Branch::Closed => 0,
+            Branch::Open => 1,
+            Branch::Leaf => 2,
+        }),
     }
 }
 
@@ -74,9 +91,9 @@ impl Model for Rows {
         }
         let app = self.app.upgrade()?;
         let panels = app.panels.borrow();
-        let tab = panels[self.side].tab();
+        let (panel, row) = (&panels[self.side], self.first + row);
         // The list may be shorter already: the notification comes next.
-        Some(tab.row(self.first + row).map(|e| make_row(&app, e, &tab.location)).unwrap_or_default())
+        Some(panel.tab().row(row).map(|e| make_row(&app, e, panel, row)).unwrap_or_default())
     }
 
     fn model_tracker(&self) -> &dyn ModelTracker {

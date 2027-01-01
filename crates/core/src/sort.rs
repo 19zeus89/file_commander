@@ -107,6 +107,36 @@ mod tests {
 
     const NAT: SortOptions = SortOptions { natural: true, case_sensitive: false };
 
+    /// By the values and not by the texts that are shown for them.
+    #[test]
+    fn dates_and_sizes() {
+        use crate::entry::{Entry, Kind};
+        use std::time::{Duration, SystemTime};
+        let day = |text: &str| crate::format::parse_date_seconds(text);
+        let file = |name: &str, size, modified| Entry {
+            name: name.into(),
+            kind: Kind::File,
+            size,
+            modified,
+            ..Entry::parent(name.into())
+        };
+        let mut list = [
+            // "01.02.2027" comes before "31.12.2026" as a text, "9.0 K" after "10.0 M".
+            file("new", 9 * 1024, day("2027-02-01 08:00:00")),
+            file("old", 10 << 20, day("2026-12-31 21:24:00")),
+            file("same minute", 9 * 1024 + 1, day("2026-12-31 21:24:00").map(|t: SystemTime| t + Duration::from_secs(1))),
+            file("none", 5 << 30, None),
+        ];
+        let mut by = |key, desc| {
+            list.sort_by(|a, b| compare(a, b, Sort { key, desc }, NAT));
+            list.iter().map(|e| e.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(by(SortKey::Date, false), ["none", "old", "same minute", "new"]);
+        assert_eq!(by(SortKey::Date, true), ["new", "same minute", "old", "none"]);
+        assert_eq!(by(SortKey::Size, false), ["new", "same minute", "old", "none"]);
+        assert_eq!(by(SortKey::Size, true), ["none", "old", "same minute", "new"]);
+    }
+
     #[test]
     fn natural_and_case() {
         let mut v = vec!["file10", "File2", "file1", "file02", "яблоко", "Арбуз"];

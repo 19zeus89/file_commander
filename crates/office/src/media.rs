@@ -84,17 +84,62 @@ pub fn look(data: &[u8]) -> Option<(u32, u32, bool)> {
 
 /// Brings a picture by the key of its source.
 pub fn load(key: &[u8]) -> Option<Picture> {
-    let (id, number) = std::str::from_utf8(key).ok()?.split_once(' ')?;
+    let mut parts = std::str::from_utf8(key).ok()?.split(' ');
+    let (id, number) = (parts.next()?, parts.next()?);
     let id: u64 = id.parse().ok()?;
     let media = {
         let open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
         open.iter().filter_map(Weak::upgrade).find(|m| m.id == id)?
     };
-    if let Some(number) = number.strip_prefix("own") {
-        let data = media.own.lock().unwrap_or_else(PoisonError::into_inner).get(number.parse::<usize>().ok()?)?.clone();
-        return decode(data.to_vec());
+    let data = match number.strip_prefix("own") {
+        Some(number) => {
+            let own = media.own.lock().unwrap_or_else(PoisonError::into_inner).get(number.parse::<usize>().ok()?)?.clone();
+            own.to_vec()
+        }
+        None => read(&media.archive, number.parse().ok()?, PART_LIMIT)?,
+    };
+    parts.try_fold(decode(data)?, |picture, change| changed(picture, &change.split(',').collect::<Vec<_>>()))
+}
+
+/// Does with the colours of a picture what the document asks for.
+fn changed(picture: Picture, change: &[&str]) -> Option<Picture> {
+    let (mut data, mut alpha, width, height) = match picture {
+        Picture::Jpeg(file) => {
+            let plain = image::load_from_memory_with_format(&file, ImageFormat::Jpeg).ok()?.into_rgb8();
+            let (width, height) = plain.dimensions();
+            (plain.into_raw(), None, width, height)
+        }
+        Picture::Pixels { data, alpha, width, height } => (data, alpha, width, height),
+    };
+    let count = width as usize * height as usize;
+    if data.len() == count {
+        data = data.iter().flat_map(|v| [*v; 3]).collect();
     }
-    decode(read(&media.archive, number.parse().ok()?, PART_LIMIT)?)
+    let pixels = data.as_chunks_mut::<3>().0;
+    match *change {
+        ["swap", from, to] => {
+            let color = |text: &str| Some(u32::from_str_radix(text, 16).ok()?.to_be_bytes());
+            let ([r, g, b, _], [to_r, to_g, to_b, clear]) = (color(from)?, color(to)?);
+            let alpha = alpha.get_or_insert_with(|| vec![255; count]);
+            for (pixel, alpha) in pixels.iter_mut().zip(alpha).filter(|(p, _)| **p == [r, g, b]) {
+                (*pixel, *alpha) = ([to_r, to_g, to_b], clear);
+            }
+        }
+        ["light", bright, contrast] => {
+            let (bright, contrast): (f32, f32) = (bright.parse().ok()?, contrast.parse().ok()?);
+            let times = if contrast > 0.0 { 1.0 / (1.0 - contrast).max(0.01) } else { 1.0 + contrast };
+            let value = |v: u8| (((v as f32 / 255.0 - 0.5) * times + 0.5 + bright).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let table: Vec<u8> = (0..=255).map(value).collect();
+            pixels.iter_mut().flatten().for_each(|v| *v = table[*v as usize]);
+        }
+        ["grey"] => {
+            for p in pixels {
+                *p = [((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114 + 500) / 1000) as u8; 3];
+            }
+        }
+        _ => {}
+    }
+    Some(Picture::Pixels { data, alpha, width, height })
 }
 
 fn decode(data: Vec<u8>) -> Option<Picture> {
@@ -141,5 +186,23 @@ mod tests {
         assert_eq!((data.len(), alpha.unwrap().len()), (105, 35));
         assert!(matches!(decode(file(DynamicImage::new_rgb8(7, 5), ImageFormat::Jpeg)), Some(Picture::Jpeg(_))));
         assert!(load(b"77777 1").is_none() && load(b"").is_none());
+    }
+
+    #[test]
+    fn colours_of_pictures_change() {
+        let picture = || Picture::Pixels { data: vec![255, 255, 255, 100, 150, 200], alpha: None, width: 2, height: 1 };
+        let pixels = |p: Option<Picture>| match p {
+            Some(Picture::Pixels { data, alpha, .. }) => (data, alpha),
+            _ => panic!(),
+        };
+        let (data, alpha) = pixels(changed(picture(), &["swap", "ffffffff", "ffffff00"]));
+        assert_eq!((&data[3..], alpha.unwrap()), (&[100, 150, 200][..], vec![0, 255]));
+        assert_eq!(pixels(changed(picture(), &["light", "0.1", "0"])).0, [255, 255, 255, 126, 176, 226]);
+        assert_eq!(pixels(changed(picture(), &["grey"])).0, [255, 255, 255, 141, 141, 141]);
+        // Pictures of one value for a pixel and whole files are changed, too.
+        let grey = Picture::Pixels { data: vec![255, 7], alpha: None, width: 2, height: 1 };
+        assert_eq!(pixels(changed(grey, &["swap", "ffffffff", "00ff00ff"])).0, [0, 255, 0, 7, 7, 7]);
+        let jpeg = Picture::Jpeg(file(DynamicImage::new_rgb8(7, 5), ImageFormat::Jpeg));
+        assert_eq!(pixels(changed(jpeg, &["swap", "000000ff", "00000000"])).1.unwrap(), vec![0; 35]);
     }
 }

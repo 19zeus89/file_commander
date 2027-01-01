@@ -134,10 +134,11 @@ impl Path {
 pub struct Gradient {
     /// From 0 to 1.
     pub stops: Vec<(f32, Color)>,
-    /// The line from the first colour to the last one, or for a round gradient
-    /// the point of the first colour and one that is as far away as the last.
+    /// The line from the first colour to the last one.
     pub line: [f32; 4],
-    pub round: bool,
+    /// A round gradient goes from the first point of the line to a circle of this
+    /// size around the second one.
+    pub radius: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -164,6 +165,8 @@ pub struct Run {
 pub enum Op {
     /// The text begins at this place of the line it stands on.
     Text(f32, f32, Rc<Run>),
+    /// The shadow of a text, which nobody wants to find or to copy.
+    Shadow(f32, f32, Rc<Run>),
     Fill(Rc<Path>, Paint),
     /// With the width of the line and the lengths of strokes and gaps.
     Stroke(Rc<Path>, Color, f32, Rc<[f32]>),

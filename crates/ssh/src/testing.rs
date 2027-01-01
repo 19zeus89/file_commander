@@ -79,9 +79,10 @@ impl TestServer {
         let listener = runtime.block_on(tokio::net::TcpListener::bind(("127.0.0.1", options.port))).unwrap();
         let port = listener.local_addr().unwrap().port();
         let links = Arc::new(Mutex::new(HashMap::new()));
+        let modes = Modes::default();
         runtime.spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let user = User { options: options.clone(), channels: HashMap::new(), links: links.clone() };
+                let user = User { options: options.clone(), channels: HashMap::new(), links: links.clone(), modes: modes.clone() };
                 let config = config.clone();
                 tokio::spawn(async move {
                     if let Ok(session) = russh::server::run_stream(config, stream, user).await {
@@ -106,11 +107,13 @@ impl Drop for TestServer {
 }
 
 type Links = Arc<Mutex<HashMap<String, String>>>;
+type Modes = Arc<Mutex<HashMap<PathBuf, u32>>>;
 
 struct User {
     options: Options,
     channels: HashMap<ChannelId, Channel<Msg>>,
     links: Links,
+    modes: Modes,
 }
 
 impl Handler for User {
@@ -166,7 +169,7 @@ impl Handler for User {
         session.channel_success(id)?;
         let mut stream = channel.into_stream();
         let Some(program) = &self.options.program else {
-            let disk = Disk { root: self.options.root.clone(), links: self.links.clone(), ..Default::default() };
+            let disk = Disk { root: self.options.root.clone(), links: self.links.clone(), modes: self.modes.clone(), ..Default::default() };
             russh_sftp::server::run(stream, disk).await;
             return Ok(());
         };
@@ -196,6 +199,8 @@ struct Disk {
     root: PathBuf,
     /// Links are only remembered: Windows does not let everybody make them.
     links: Links,
+    /// The rights of files, which Windows does not have.
+    modes: Modes,
     open: HashMap<Vec<u8>, Open>,
     count: u32,
 }
@@ -335,8 +340,12 @@ impl russh_sftp::server::Handler for Disk {
     }
 
     async fn stat(&mut self, id: u32, path: SftpString) -> Reply<Attrs> {
-        let meta = fs::metadata(self.local(&path)).map_err(code)?;
-        Ok(Attrs { id, attrs: attributes(&meta) })
+        let path = self.local(&path);
+        let mut attrs = attributes(&fs::metadata(&path).map_err(code)?);
+        if let Some(mode) = self.modes.lock().unwrap().get(&path) {
+            attrs.permissions = Some(0o100000 | mode);
+        }
+        Ok(Attrs { id, attrs })
     }
 
     async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Reply<Attrs> {
@@ -345,7 +354,11 @@ impl russh_sftp::server::Handler for Disk {
     }
 
     async fn setstat(&mut self, id: u32, path: SftpString, attrs: FileAttributes) -> Reply<Status> {
-        change(&self.local(&path), &attrs).map_err(code)?;
+        let path = self.local(&path);
+        change(&path, &attrs).map_err(code)?;
+        if let Some(mode) = attrs.permissions.filter(|_| path.is_file()) {
+            self.modes.lock().unwrap().insert(path, mode & 0o7777);
+        }
         ok(id)
     }
 
@@ -386,6 +399,7 @@ impl russh_sftp::server::Handler for Disk {
     async fn remove(&mut self, id: u32, path: SftpString) -> Reply<Status> {
         if self.links.lock().unwrap().remove(&absolute(&path)).is_none() {
             fs::remove_file(self.local(&path)).map_err(code)?;
+            self.modes.lock().unwrap().remove(&self.local(&path));
         }
         ok(id)
     }
@@ -410,7 +424,11 @@ impl russh_sftp::server::Handler for Disk {
         if to.exists() {
             return Err(StatusCode::Failure);
         }
-        fs::rename(from, to).map_err(code)?;
+        fs::rename(&from, &to).map_err(code)?;
+        let mut modes = self.modes.lock().unwrap();
+        if let Some(mode) = modes.remove(&from) {
+            modes.insert(to, mode);
+        }
         ok(id)
     }
 

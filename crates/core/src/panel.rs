@@ -3,12 +3,15 @@
 
 use crate::config::{SavedPanel, SavedTab, Settings, ViewMode};
 use crate::entry::Entry;
+use crate::kinds::FileKind;
 use crate::mask::MaskList;
 use crate::sort::{self, Sort, SortKey};
+use crate::tree::{self, Branch, Grown, Node, Tree, Wish};
 use crate::vfs::{self, Location};
+use crate::{fs, tr};
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -23,14 +26,35 @@ pub struct Tab {
     pub flat: bool,
     /// Only the marked files are shown.
     pub only_marked: bool,
+    /// Only files of this kind are shown.
+    pub kind: Option<FileKind>,
+    /// Then the rows are folders of the drive and the one under the cursor is the
+    /// folder of the tab.
+    tree: Option<Tree>,
     /// The directory cannot be changed; navigation opens a new tab.
     pub locked: bool,
     history: Vec<Location>,
     position: usize,
+    /// The way to another place.
     pending: u64,
     cancel: Arc<AtomicBool>,
+    /// A refresh has its own number: it comes at any time, and a folder of the network
+    /// that takes long to open must not be forgotten because of it.
+    renewal: u64,
+    renewal_cancel: Arc<AtomicBool>,
     loaded: bool,
+    /// Why the folder cannot be shown. It stays the folder of this tab until the user
+    /// chooses another one.
+    problem: Option<String>,
     stored_selection: HashSet<String>,
+}
+
+impl Drop for Tab {
+    /// Nobody waits for the answer any more.
+    fn drop(&mut self) {
+        self.renewal_cancel.store(true, Ordering::Relaxed);
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 /// A request to read a location.
@@ -42,18 +66,40 @@ pub struct Load {
     focus: Option<String>,
     refresh: bool,
     history: Option<usize>,
+    /// The folder was missing, so it may be something else now.
+    again: bool,
+    /// Folders for the tree instead of files.
+    tree: Option<Wish>,
     cancel: Arc<AtomicBool>,
 }
 
 pub struct Loaded {
     load: Load,
-    result: io::Result<Vec<Entry>>,
+    result: io::Result<Found>,
+    near: Option<Location>,
+}
+
+enum Found {
+    Files(Vec<Entry>),
+    Folders(Grown),
 }
 
 impl Load {
-    pub fn run(self) -> Loaded {
-        let result = vfs::list(&self.location, self.flat, &self.cancel);
-        Loaded { load: self, result }
+    pub fn run(mut self) -> Loaded {
+        if let (true, Location::Local(dir)) = (self.again, &self.location) {
+            self.location = vfs::remembered(dir);
+        }
+        let result = match (self.tree.take(), &self.location) {
+            (Some(wish), Location::Local(dir)) => tree::read(dir, wish, &self.cancel).map(|g| {
+                self.location = Location::Local(g.at.clone());
+                Found::Folders(g)
+            }),
+            _ => vfs::list(&self.location, self.flat, &self.cancel).map(Found::Files),
+        };
+        let dir = self.location.work_dir();
+        let failed = result.is_err() && !self.cancel.load(Ordering::Relaxed) && !fs::is_remote(&dir);
+        let near = failed.then(|| vfs::nearest(&dir));
+        Loaded { load: self, result, near }
     }
 
     pub fn id(&self) -> u64 {
@@ -63,6 +109,10 @@ impl Load {
     /// Puts the cursor on this file when a refresh is done.
     pub fn focus_on(&mut self, name: String) {
         self.focus = Some(name);
+        // Something new may be in a branch that is still closed.
+        if let (Some(wish), Location::Local(dir)) = (&mut self.tree, &self.location) {
+            wish.look_into(dir);
+        }
     }
 }
 
@@ -73,6 +123,11 @@ impl Loaded {
 
     pub fn location(&self) -> &Location {
         &self.load.location
+    }
+
+    /// After an error: the nearest folder that there is, see [`vfs::nearest`].
+    pub fn near(&self) -> Option<Location> {
+        self.near.clone()
     }
 }
 
@@ -100,11 +155,16 @@ impl Tab {
             filter: String::new(),
             flat: false,
             only_marked: false,
+            kind: None,
+            tree: None,
             locked: false,
             position: 0,
             pending: 0,
             cancel: Arc::default(),
+            renewal: 0,
+            renewal_cancel: Arc::default(),
             loaded: false,
+            problem: None,
             stored_selection: HashSet::new(),
         }
     }
@@ -121,21 +181,51 @@ impl Tab {
             focus: None,
             refresh: false,
             history: None,
+            again: false,
+            tree: None,
             cancel: self.cancel.clone(),
         }
     }
 
     /// Goes to another location; `focus` is the name to put the cursor on.
     pub fn begin(&mut self, location: Location, focus: Option<String>) -> Load {
-        Load { focus, ..self.load(location) }
+        let tree = self.tree.as_ref().map(Tree::wish);
+        Load { focus, tree, ..self.load(location) }
     }
 
     pub fn refresh(&mut self) -> Load {
-        let flat = self.flat;
-        Load { refresh: true, flat, ..self.load(self.location.clone()) }
+        self.settle();
+        let (flat, again) = (self.flat, self.problem.is_some());
+        let tree = self.tree.as_ref().map(|t| t.wish_again().near(self.loaded));
+        self.renewal_cancel.store(true, Ordering::Relaxed);
+        self.renewal_cancel = Arc::default();
+        self.renewal = NEXT.fetch_add(1, Ordering::Relaxed);
+        Load {
+            id: self.renewal,
+            location: self.location.clone(),
+            flat,
+            focus: None,
+            refresh: true,
+            history: None,
+            again,
+            tree,
+            cancel: self.renewal_cancel.clone(),
+        }
+    }
+
+    /// The folders of the drive instead of the files, and back.
+    pub fn toggle_tree(&mut self) -> Load {
+        self.settle();
+        let tree = self.tree.is_none().then(Wish::default);
+        let place = match &tree {
+            Some(_) => Location::Local(self.location.work_dir()),
+            None => self.location.clone(),
+        };
+        Load { tree, ..self.load(place) }
     }
 
     pub fn toggle_flat(&mut self) -> Load {
+        self.settle();
         let flat = !self.flat;
         Load { flat, ..self.load(self.location.clone()) }
     }
@@ -149,7 +239,133 @@ impl Tab {
     pub fn travel(&mut self, step: isize) -> Option<Load> {
         let to = self.position.checked_add_signed(step)?;
         let location = self.history.get(to)?.clone();
-        Some(Load { history: Some(to), ..self.load(location) })
+        let tree = self.tree.as_ref().map(Tree::wish);
+        Some(Load { history: Some(to), tree, ..self.load(location) })
+    }
+
+    pub fn is_tree(&self) -> bool {
+        self.tree.is_some()
+    }
+
+    /// A program without the tree shows the files instead. Nothing has been read yet.
+    pub fn without_tree(&mut self) {
+        self.tree = None;
+    }
+
+    pub fn node(&self, row: usize) -> Option<Node> {
+        self.tree.as_ref()?.node(row)
+    }
+
+    /// Why a branch could not be opened, once.
+    pub fn trouble(&mut self) -> Option<String> {
+        self.tree.as_mut()?.trouble()
+    }
+
+    /// In the tree the folder under the cursor is the folder of the tab.
+    pub fn settle(&mut self) {
+        if let (Some(_), Some(e)) = (&self.tree, self.current()) {
+            if !matches!(&self.location, Location::Local(p) if *p == e.path) {
+                self.location = Location::Local(e.path.clone());
+            }
+        }
+    }
+
+    /// The chosen folder of the tree becomes a step that the user can come back to.
+    pub fn commit(&mut self) {
+        self.settle();
+        self.step_to(self.location.clone());
+    }
+
+    fn step_to(&mut self, place: Location) {
+        if self.history[self.position] != place {
+            self.history.truncate(self.position + 1);
+            self.history.push(place);
+            self.position += 1;
+        }
+    }
+
+    /// The right arrow in the tree: opens the branch, and goes into an open one.
+    pub fn deeper(&mut self, row: usize) -> Option<Load> {
+        let (node, dir) = (self.node(row)?, self.row(row)?.path.clone());
+        self.cursor = row;
+        match node.branch {
+            Branch::Leaf => {}
+            Branch::Open => self.cursor += 1,
+            Branch::Closed => {
+                self.settle();
+                let tree = self.tree.as_mut()?;
+                tree.open(&dir);
+                let tree = Some(tree.wish().near(true));
+                return Some(Load { refresh: true, tree, ..self.load(self.location.clone()) });
+            }
+        }
+        self.settle();
+        None
+    }
+
+    /// The left arrow in the tree: closes the branch, and goes up from a closed one.
+    pub fn back(&mut self, row: usize, set: &Settings) {
+        let Some(node) = self.node(row) else { return };
+        if node.branch == Branch::Open {
+            return self.fold(row, set);
+        }
+        self.cursor = row;
+        self.climb();
+    }
+
+    /// To the folder above in the tree.
+    pub fn climb(&mut self) {
+        let Some(node) = self.node(self.cursor) else { return };
+        let up = (0..self.cursor).rev().find(|&i| self.node(i).is_some_and(|n| n.depth < node.depth));
+        self.cursor = up.unwrap_or(self.cursor);
+        self.settle();
+    }
+
+    /// The folder that the files of an operation lie in. In the tree they are the
+    /// chosen folder itself.
+    pub fn place(&self) -> Location {
+        match (&self.tree, &self.location) {
+            (Some(_), Location::Local(dir)) => Location::Local(fs::parent(dir).unwrap_or(dir).to_path_buf()),
+            (_, here) => here.clone(),
+        }
+    }
+
+    /// Closes a branch. A folder chosen in it is no longer seen, so the branch itself
+    /// is chosen then.
+    pub fn fold(&mut self, row: usize, set: &Settings) {
+        self.settle();
+        let Some(dir) = self.row(row).map(|e| e.path.clone()) else { return };
+        let Some(tree) = &mut self.tree else { return };
+        tree.close(&dir);
+        if fs::ancestors(&self.location.work_dir()).any(|a| a == dir) {
+            self.cursor = row;
+            self.settle();
+        }
+        self.arrange(set);
+    }
+
+    /// The folders whose changes can be seen here.
+    pub fn watched(&self) -> Vec<PathBuf> {
+        match (&self.tree, &self.location) {
+            (Some(tree), _) => tree.shown(),
+            (None, Location::Local(dir)) => vec![dir.clone()],
+            (None, _) => Vec::new(),
+        }
+    }
+
+    /// Whether files are left out because the user wants it so now.
+    pub fn is_filtered(&self) -> bool {
+        !self.filter.trim().is_empty() || self.kind.is_some() || self.only_marked
+    }
+
+    /// The kinds of files that are here and how many there are of each.
+    pub fn kinds(&self, set: &Settings) -> Vec<(FileKind, usize)> {
+        let mut out = FileKind::ALL.map(|k| (k, 0));
+        for e in self.entries.iter().filter(|e| !e.is_parent() && set.shows(e)) {
+            let kind = FileKind::of(e);
+            out.iter_mut().filter(|(k, _)| *k == kind).for_each(|(_, n)| *n += 1);
+        }
+        out.into_iter().filter(|(k, n)| *n > 0 || self.kind == Some(*k)).collect()
     }
 
     pub fn can_travel(&self, step: isize) -> bool {
@@ -157,26 +373,71 @@ impl Tab {
     }
 
     pub fn is_loading(&self) -> bool {
-        self.pending != 0
+        self.pending != 0 || self.renewal != 0
     }
 
     pub fn is_loaded(&self) -> bool {
         self.loaded
     }
 
+    /// Why there is nothing to see, see [`Tab::lose`].
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
+    /// The same for the user, with the path.
+    pub fn missing(&self) -> Option<String> {
+        let (why, dir) = (self.problem()?, self.location.display());
+        Some(format!("{}\n{dir}\n\n{why}", tr("This folder is not available now")))
+    }
+
+    /// The folder cannot be shown now. The tab keeps its place, so that nothing goes
+    /// to another folder by mistake; a refresh tries it again.
+    pub fn lose(&mut self, why: String) {
+        self.entries.clear();
+        self.rows.clear();
+        self.cursor = 0;
+        self.only_marked = false;
+        self.tree = self.tree.take().map(|_| Tree::default());
+        self.loaded = false;
+        self.problem = Some(why);
+    }
+
     pub fn owns(&self, id: u64) -> bool {
-        self.pending == id
+        self.pending == id || self.renewal == id
     }
 
     /// Shows the result. On an error the panel stays where it was. Results of
     /// outdated requests are ignored (`Ok(false)`).
     pub fn finish(&mut self, loaded: Loaded, set: &Settings) -> io::Result<bool> {
-        let Loaded { load, result } = loaded;
-        if load.id != self.pending {
+        let Loaded { load, result, .. } = loaded;
+        if load.id == self.renewal {
+            self.renewal = 0;
+        } else if load.id == self.pending {
+            self.pending = 0;
+            if result.is_ok() {
+                // What is being read is the place that is left now.
+                self.renewal_cancel.store(true, Ordering::Relaxed);
+                self.renewal = 0;
+            }
+        } else {
             return Ok(false);
         }
-        self.pending = 0;
-        let mut entries = result?;
+        if load.again {
+            // The same place, but perhaps an archive now.
+            self.location = load.location.clone();
+            self.history[self.position] = load.location.clone();
+        }
+        let mut entries = match result? {
+            Found::Files(list) => {
+                self.tree = None;
+                list
+            }
+            Found::Folders(grown) => {
+                self.show_tree(load, grown, set);
+                return Ok(true);
+            }
+        };
         let here = self.current().map(|e| e.name.clone());
         let old_cursor = self.cursor;
         if load.refresh {
@@ -193,18 +454,11 @@ impl Tab {
                 }
             }
         } else {
-            self.filter.clear();
-            self.only_marked = false;
-            self.stored_selection.clear();
+            self.show_everything();
         }
         match load.history {
             Some(p) => self.position = p,
-            None if load.location != self.location => {
-                self.history.truncate(self.position + 1);
-                self.history.push(load.location.clone());
-                self.position += 1;
-            }
-            None => {}
+            None => self.step_to(load.location.clone()),
         }
         self.location = load.location;
         self.flat = load.flat;
@@ -212,6 +466,7 @@ impl Tab {
         // They point into the old list.
         self.rows.clear();
         self.loaded = true;
+        self.problem = None;
         self.arrange(set);
         let focus = if load.refresh { load.focus.or(here) } else { load.focus };
         if !focus.is_some_and(|n| self.focus(&n)) {
@@ -221,8 +476,56 @@ impl Tab {
         Ok(true)
     }
 
+    fn show_everything(&mut self) {
+        self.filter.clear();
+        self.only_marked = false;
+        self.kind = None;
+        self.stored_selection.clear();
+    }
+
+    fn show_tree(&mut self, load: Load, grown: Grown, set: &Settings) {
+        self.settle();
+        match load.history {
+            Some(p) => self.position = p,
+            // The disk may write the name in another way.
+            None if load.refresh && !self.loaded => self.history[self.position] = load.location.clone(),
+            None if load.refresh => {}
+            None => self.step_to(load.location.clone()),
+        }
+        // The user may have gone on while the branches were read.
+        let stay = load.refresh && self.loaded;
+        let before = self.location.clone();
+        if !stay {
+            self.location = load.location;
+        }
+        self.show_everything();
+        self.flat = false;
+        self.tree.get_or_insert_default().take(grown, !load.refresh || !self.loaded);
+        self.entries.clear();
+        self.rows.clear();
+        self.loaded = true;
+        self.problem = None;
+        self.arrange(set);
+        if let (Some(name), true, Location::Local(dir)) = (load.focus, stay && self.location != before, &self.location) {
+            let new = fs::child(dir, &name);
+            if let Some(i) = self.entries.iter().position(|e| e.path == new) {
+                self.cursor = i;
+                self.settle();
+            }
+        }
+    }
+
     /// Filters and sorts again, keeping the cursor on the same file.
     pub fn arrange(&mut self, set: &Settings) {
+        self.settle();
+        if let Some(tree) = &mut self.tree {
+            let at = self.location.work_dir();
+            self.entries = tree.rows(&at, set);
+            self.rows = (0..self.entries.len()).collect();
+            let row = |p: &Path| self.entries.iter().position(|e| e.path == p);
+            self.cursor = fs::ancestors(&at).find_map(row).unwrap_or(0);
+            return self.settle();
+        }
         let here = self.current().map(|e| e.path.clone());
         let filter = self.filter.trim();
         let masks = (!filter.is_empty()).then(|| {
@@ -235,7 +538,7 @@ impl Tab {
         });
         for e in &mut self.entries {
             // What is not visible must not take part in operations.
-            if e.hidden && !set.show_hidden {
+            if !set.shows(e) {
                 e.selected = false;
             }
         }
@@ -244,7 +547,8 @@ impl Tab {
             .filter(|&i| {
                 let e = &self.entries[i];
                 e.is_parent()
-                    || ((set.show_hidden || !e.hidden)
+                    || (set.shows(e)
+                        && self.kind.is_none_or(|k| FileKind::of(e) == k)
                         && (e.selected || !self.only_marked)
                         && masks.as_ref().is_none_or(|m| m.matches(&e.name)))
             })
@@ -299,6 +603,8 @@ impl Tab {
     }
 
     pub fn set_selected(&mut self, row: usize, on: bool) {
+        // Marks in a tree would be out of sight as soon as a branch is closed.
+        let on = on && self.tree.is_none();
         if let Some(e) = self.row_mut(row) {
             e.selected = on && !e.is_parent();
         }
@@ -326,6 +632,9 @@ impl Tab {
     }
 
     fn for_rows(&mut self, mut f: impl FnMut(&mut Entry)) {
+        if self.tree.is_some() {
+            return;
+        }
         for i in 0..self.rows.len() {
             if let Some(e) = self.row_mut(i).filter(|e| !e.is_parent()) {
                 f(e);
@@ -498,9 +807,14 @@ impl Panel {
             .tabs
             .iter()
             .map(|s| {
-                let mut t = Tab::new(vfs::locate(&s.path));
+                let mut t = Tab::new(vfs::remembered(&s.path));
                 t.sort = s.sort;
                 t.locked = s.locked;
+                t.flat = s.flat;
+                t.filter = s.filter.clone();
+                t.kind = s.kind;
+                let folder = matches!(t.location, Location::Local(_));
+                t.tree = (s.tree && folder).then(Tree::default);
                 t
             })
             .collect();
@@ -513,15 +827,25 @@ impl Panel {
     }
 
     pub fn save(&self) -> SavedPanel {
-        SavedPanel {
-            tabs: self
-                .tabs
-                .iter()
-                .map(|t| SavedTab { path: t.location.work_dir(), sort: t.sort, locked: t.locked })
-                .collect(),
-            active: self.active,
-            tabbed: self.tabbed,
+        let mut saved = self.save_all();
+        for t in &mut saved.tabs {
+            (t.flat, t.filter, t.kind) = (false, String::new(), None);
         }
+        saved
+    }
+
+    /// With the filters, for a workspace.
+    pub fn save_all(&self) -> SavedPanel {
+        let tab = |t: &Tab| SavedTab {
+            path: t.location.work_dir(),
+            sort: t.sort,
+            locked: t.locked,
+            tree: t.is_tree(),
+            flat: t.flat,
+            filter: t.filter.clone(),
+            kind: t.kind,
+        };
+        SavedPanel { tabs: self.tabs.iter().map(tab).collect(), active: self.active, tabbed: self.tabbed }
     }
 
     pub fn tab(&self) -> &Tab {
@@ -683,6 +1007,103 @@ mod tests {
     }
 
     #[test]
+    fn kinds_of_files() {
+        let dir = fixture();
+        for n in ["p.png", "q.JPG", ".r.png"] {
+            fs::write(dir.path().join(n), "x").unwrap();
+        }
+        let mut t = open(dir.path());
+        let kinds = t.kinds(&set());
+        assert_eq!(kinds, [(FileKind::Folders, 2), (FileKind::Pictures, 2), (FileKind::Documents, 3)]);
+        t.kind = Some(FileKind::Pictures);
+        t.arrange(&set());
+        assert!(t.is_filtered());
+        assert_eq!(names(&t), ["..", "p.png", "q.JPG"]);
+        // All filters together: what is seen has to pass each of them.
+        t.filter = "q".into();
+        t.arrange(&set());
+        assert_eq!(names(&t), ["..", "q.JPG"]);
+        // Names with a dot have their own setting.
+        t.filter.clear();
+        t.arrange(&Settings { show_dots: Some(true), ..set() });
+        assert_eq!(names(&t), ["..", ".r.png", "p.png", "q.JPG"]);
+        // Another folder is shown whole.
+        let l = t.begin(Location::Local(dir.path().join("alpha")), None).run();
+        t.finish(l, &set()).unwrap();
+        assert!(!t.is_filtered());
+        assert_eq!(names(&t), ["..", "deep.txt"]);
+    }
+
+    #[test]
+    fn a_refresh_does_not_stop_the_way() {
+        let dir = fixture();
+        let alpha = Location::Local(dir.path().join("alpha"));
+        let mut t = open(dir.path());
+        // The refresh comes while another folder is being opened, and is ready first.
+        let way = t.begin(alpha.clone(), None);
+        let fresh = t.refresh().run();
+        assert!(t.finish(fresh, &set()).unwrap());
+        assert!(t.is_loading());
+        assert_eq!(t.location.work_dir(), dir.path());
+        let way = way.run();
+        assert!(t.owns(way.id()) && t.finish(way, &set()).unwrap());
+        assert!(t.location == alpha && !t.is_loading());
+        // It is ready last: that place is left already.
+        let way = t.begin(Location::Local(dir.path().into()), None).run();
+        let late = t.refresh().run();
+        assert!(t.finish(way, &set()).unwrap());
+        assert!(!t.owns(late.id()) && !t.finish(late, &set()).unwrap());
+        assert!(t.location.work_dir() == dir.path() && !t.is_loading());
+        // The other folder cannot be opened: the refresh still counts.
+        let way = t.begin(Location::Local(dir.path().join("none")), None).run();
+        std::fs::write(dir.path().join("new.txt"), "x").unwrap();
+        let fresh = t.refresh().run();
+        assert!(t.finish(way, &set()).is_err());
+        assert!(t.finish(fresh, &set()).unwrap());
+        assert!(names(&t).contains(&"new.txt") && !t.is_loading());
+    }
+
+    #[test]
+    fn a_missing_folder_keeps_its_place() {
+        let dir = fixture();
+        let (alpha, away) = (dir.path().join("alpha"), dir.path().join("away"));
+        let saved = |path: &std::path::Path| SavedPanel {
+            tabs: vec![SavedTab { path: path.into(), ..Default::default() }],
+            ..Default::default()
+        };
+        fs::rename(&alpha, &away).unwrap();
+        let mut p = Panel::restore(&saved(&alpha), ViewMode::Columns, dir.path().into());
+        let t = p.tab_mut();
+        for _ in 0..2 {
+            let l = t.refresh().run();
+            let e = t.finish(l, &set()).unwrap_err();
+            t.lose(e.to_string());
+            assert!(!t.is_loaded() && t.problem().is_some() && t.rows.is_empty());
+            assert_eq!(t.location, Location::Local(alpha.clone()));
+        }
+        assert_eq!(p.save().tabs[0].path, alpha);
+        // It has come back.
+        fs::rename(&away, &alpha).unwrap();
+        let t = p.tab_mut();
+        let l = t.refresh().run();
+        t.finish(l, &set()).unwrap();
+        assert_eq!((names(t), t.problem(), t.can_travel(-1)), (vec!["..", "deep.txt"], None, false));
+
+        // The same with an archive.
+        let zip = dir.path().join("x.zip");
+        let mut p = Panel::restore(&saved(&zip), ViewMode::Columns, dir.path().into());
+        let t = p.tab_mut();
+        let l = t.refresh().run();
+        let e = t.finish(l, &set()).unwrap_err();
+        t.lose(e.to_string());
+        // An empty one.
+        fs::write(&zip, [b"PK\x05\x06".to_vec(), vec![0; 18]].concat()).unwrap();
+        let l = t.refresh().run();
+        t.finish(l, &set()).unwrap();
+        assert!(t.location.is_archive() && !t.can_travel(-1), "{:?}", t.location);
+    }
+
+    #[test]
     fn navigation() {
         let dir = fixture();
         let mut t = open(dir.path());
@@ -703,7 +1124,11 @@ mod tests {
         assert!(t.location == Location::Local(dir.path().join("beta")));
         // An outdated answer is dropped.
         let old = t.begin(Location::Local(dir.path().to_path_buf()), None);
-        let new = t.refresh();
+        let new = t.begin(Location::Local(dir.path().join("alpha")), None);
+        assert!(!t.finish(old.run(), &set()).unwrap());
+        assert!(t.finish(new.run(), &set()).unwrap());
+        assert!(t.location == Location::Local(dir.path().join("alpha")));
+        let (old, new) = (t.refresh(), t.refresh());
         assert!(!t.finish(old.run(), &set()).unwrap());
         assert!(t.finish(new.run(), &set()).unwrap());
     }

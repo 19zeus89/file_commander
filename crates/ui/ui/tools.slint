@@ -24,6 +24,10 @@ export struct SettingsForm {
     language: int,
     size-format: int,
     show-hidden: bool,
+    // 0: like hidden files, 1: always, 2: never.
+    dots: int,
+    date-format: int,
+    thumb-size: int,
     space-view: bool,
     natural-sort: bool,
     case-sensitive: bool,
@@ -156,6 +160,9 @@ export component SettingsWindow inherits Window {
     in property <string> system-editor;
     // The installed programs that match the filter.
     in property <[string]> icon-sizes;
+    in property <[string]> thumb-sizes;
+    // How a date looks with the chosen format.
+    in property <string> date-sample;
     // The program can have its own title bar here.
     in property <bool> has-title;
     in property <string> title-key;
@@ -253,8 +260,13 @@ export component SettingsWindow inherits Window {
                             Heading { text: @tr("Panels"); }
                             SettingRow {
                                 title: @tr("Show hidden files");
-                                description: @tr("Those with a dot in front of the name too");
+                                description: @tr("Those with the attribute “hidden”");
                                 Switch { checked <=> root.form.show-hidden; toggled => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Names with a dot in front");
+                                description: @tr("Like .git; on other systems such files are the hidden ones");
+                                ComboBox { width: 260px; model: [@tr("Like hidden files"), @tr("Always shown"), @tr("Never shown")]; current-index <=> root.form.dots; selected => { root.changed(); } }
                             }
                             SettingRow {
                                 title: @tr("Attributes column");
@@ -273,6 +285,15 @@ export component SettingsWindow inherits Window {
                             SettingRow {
                                 title: @tr("Size format");
                                 ComboBox { width: 200px; model: [@tr("Short (1.5 M)"), @tr("Bytes")]; current-index <=> root.form.size-format; selected => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Date format");
+                                description: root.date-sample;
+                                ComboBox { width: 200px; model: ["31.12.2026 21:24", @tr("Like in the system")]; current-index <=> root.form.date-format; selected => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Size of the thumbnails");
+                                ComboBox { width: 200px; model: root.thumb-sizes; current-index <=> root.form.thumb-size; selected => { root.changed(); } }
                             }
                             SettingRow {
                                 title: @tr("Natural sorting");

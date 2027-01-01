@@ -8,14 +8,14 @@ use crate::menu::{self, Menu, MENUS};
 use crate::viewer::{Series, Viewer};
 use crate::{keys, Screen};
 use commander_core::config::{Config, SavedPanel, SavedTab, ViewMode};
-use commander_core::drives::Drive;
+use commander_core::drives::{self, Drive};
 use commander_core::ops::{Exists, Job, Op, Phase, Progress, Question};
 use commander_core::panel::{Load, Loaded, Panel, Tab};
 use commander_core::sort::SortKey;
 use commander_core::view::FileView;
 use commander_core::watch::Watcher;
 use commander_core::ssh::{self, Given, Problem};
-use commander_core::{archive, fs, fsutil, i18n, network, tr, vfs, Entry, Location};
+use commander_core::{archive, format, fs, fsutil, i18n, network, tr, vfs, Entry, Location};
 use crossterm::event::{Event, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use std::collections::VecDeque;
 use std::io::{self, Write};
@@ -77,6 +77,12 @@ pub struct App {
     single: bool,
 }
 
+/// The folder tree is a thing of the windowed version, here the same tab shows files.
+pub fn plain(mut panel: Panel) -> Panel {
+    panel.tabs.iter_mut().for_each(|t| t.without_tree());
+    panel
+}
+
 enum Shell {
     Run(String),
     /// Ctrl+O: just look at the output.
@@ -88,18 +94,20 @@ impl App {
         let cfg = Config::load();
         i18n::set_language(&cfg.settings.language);
         commander_core::threads::set(cfg.settings.threads);
+        format::set_dates(cfg.settings.date_format);
         commander_core::journal::keep(Config::dir().join("history"), cfg.settings.history_days);
         let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut saved = [cfg.tui.left.clone(), cfg.tui.right.clone()];
         for (s, p) in saved.iter_mut().zip(paths) {
-            let tab = SavedTab { path: p, sort: Default::default(), locked: false };
+            let tab = SavedTab { path: vfs::given(p), ..Default::default() };
             *s = SavedPanel { tabs: vec![tab], ..Default::default() };
         }
         let views = [cfg.tui.view_left, cfg.tui.view_right].map(|v| v.unwrap_or(ViewMode::Columns));
         let panels = [
             Panel::restore(&saved[0], views[0], here.clone()),
             Panel::restore(&saved[1], views[1], here),
-        ];
+        ]
+        .map(plain);
         let (sender, tasks) = channel::<Task>();
         let tx = sender.clone();
         let watcher = Watcher::new(move |dirs| {
@@ -176,6 +184,7 @@ impl App {
         }
         // The windowed version may have been used meanwhile.
         let disk = Config::load();
+        self.cfg.keep_up(&disk);
         self.cfg.gui = disk.gui;
         // Computers are added only there.
         self.cfg.servers = disk.servers;
@@ -671,7 +680,7 @@ impl App {
             self.panels[s].tabs.iter().position(|t| t.owns(id)).map(|i| (s, i))
         });
         let Some((side, i)) = found else { return };
-        let target = loaded.location().clone();
+        let (target, near) = (loaded.location().clone(), loaded.near());
         let tab = &mut self.panels[side].tabs[i];
         let moved = !tab.is_loaded() || tab.location != target;
         match tab.finish(loaded, &self.cfg.settings) {
@@ -684,14 +693,19 @@ impl App {
                     }
                 }
             }
-            Err(e) => self.load_failed(side, target, e),
+            Err(e) => {
+                if i == self.panels[side].active && self.tab(side).location == target {
+                    self.free[side] = free;
+                }
+                self.load_failed(side, target, e, near);
+            }
         }
         let dirs: Vec<PathBuf> =
             (0..2).filter_map(|s| self.tab(s).location.local().map(Path::to_path_buf)).collect();
         self.watcher.set(&dirs.iter().map(PathBuf::as_path).collect::<Vec<_>>());
     }
 
-    fn load_failed(&mut self, side: usize, target: Location, e: io::Error) {
+    fn load_failed(&mut self, side: usize, target: Location, e: io::Error, near: Option<Location>) {
         if archive::needs_password(&e) {
             let Location::Archive { file, .. } = &target else { return };
             // It may be an archive inside of the one that is shown.
@@ -709,10 +723,16 @@ impl App {
         let same = self.tab(side).location == target;
         if let (Some(name), Some(problem)) = (fs::computer(&dir), ssh::problem(&e).cloned()) {
             // Only somebody who wants to go there is asked for a password.
-            return match same && self.tab(side).is_loaded() {
-                true => self.error(format!("{name}\n{}", fs::explain(&problem))),
-                false => self.not_connected(side, name, Some(target), Given::default(), problem),
-            };
+            if same && self.tab(side).is_loaded() {
+                return self.error(format!("{name}\n{}", fs::explain(&problem)));
+            }
+            if same {
+                self.tab_mut(side).lose(commander_core::ops::describe(&e));
+                if !matches!(problem, Problem::NeedSecret { .. } | Problem::NewKey { .. }) {
+                    return;
+                }
+            }
+            return self.not_connected(side, name, Some(target), Given::default(), problem);
         }
         if !(same && self.tab(side).is_loaded()) && self.logins.wanted(&dir, &e) {
             let tx = self.sender.clone();
@@ -726,6 +746,11 @@ impl App {
             });
             return;
         }
+        if same && !self.tab(side).is_loaded() {
+            // The place of the tab, which may come back. Files must not go to another
+            // folder only because that one is there.
+            return self.tab_mut(side).lose(commander_core::ops::describe(&e));
+        }
         if fs::is_remote(&dir) {
             // Nobody has looked whether it exists; it may be a file.
             self.io_error(&dir, &e);
@@ -735,9 +760,19 @@ impl App {
             return;
         }
         let t = self.tab(side);
-        if t.location == target || !t.is_loaded() {
+        if !same && drives::is_network(&dir) {
+            if let Some((up, name)) = vfs::above(&target, near) {
+                if e.kind() != io::ErrorKind::NotADirectory {
+                    self.io_error(&dir, &e);
+                }
+                return self.go(side, up, name);
+            }
+        } else if let Some(near) = near.filter(|_| same || !t.is_loaded()) {
             // The directory has disappeared: the nearest one that exists.
-            let near = vfs::locate(&dir);
+            if same && !dir.starts_with(near.work_dir()) {
+                // Not only the folder, but the whole drive.
+                return self.tab_mut(side).lose(commander_core::ops::describe(&e));
+            }
             if near != target {
                 return self.go(side, near, None);
             }
@@ -806,6 +841,16 @@ impl App {
         self.load(load);
     }
 
+    /// The user wants to see the folder again, also after a lost connection.
+    pub fn try_again(&mut self, side: usize) {
+        ssh::try_again();
+        let here = self.tab(side).location.clone();
+        match fs::computer(&here.work_dir()).filter(|_| self.tab(side).problem().is_some()) {
+            Some(name) => self.visit(side, name, Some(here), Given::default()),
+            None => self.refresh(side),
+        }
+    }
+
     pub fn refresh(&mut self, side: usize) {
         let load = self.tab_mut(side).refresh();
         self.load(load);
@@ -818,6 +863,15 @@ impl App {
     }
 
     pub fn go_parent(&mut self, side: usize) {
+        if self.tab(side).problem().is_some() {
+            let from = self.tab(side).location.clone();
+            let tx = self.sender.clone();
+            std::thread::spawn(move || {
+                let near = vfs::way_out(&from);
+                let _ = tx.send(Box::new(move |app: &mut App| app.go(side, near, None)));
+            });
+            return;
+        }
         if let Some((up, name)) = self.tab(side).location.parent() {
             self.go(side, up, Some(name));
         }
@@ -831,6 +885,9 @@ impl App {
 
     fn open_current(&mut self) {
         let side = self.active;
+        if self.tab(side).problem().is_some() {
+            return self.try_again(side);
+        }
         let Some(e) = self.current().cloned() else { return };
         if e.is_parent() {
             return self.go_parent(side);

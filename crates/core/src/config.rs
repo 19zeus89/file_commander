@@ -1,3 +1,5 @@
+use crate::entry::Entry;
+use crate::kinds::FileKind;
 use crate::sort::{Sort, SortOptions};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -27,7 +29,14 @@ pub const LINE: &str = "-";
 /// What follows is at the right edge.
 pub const SPACE: &str = ">";
 
-pub const TOOLBAR: [&str; 25] = [
+pub const TOOLBAR: [&str; 27] = [
+    "MakeDir", LINE, "Copy", "Rename", "RenameOnly", "Delete", LINE, "PackFiles", "ExtractFiles", LINE, "Search",
+    "MultiRename", "SyncDirs", "CompareContents", SPACE, "Refresh", "Exchange", "FlatView", "ShowSysFiles",
+    "QuickView", LINE, "ColumnsView", "BriefView", "ThumbsView", "TreeView", LINE, "RunTerm",
+];
+
+/// The buttons of the version without thumbnails and the tree.
+const OLD_TOOLBAR: [&str; 25] = [
     "MakeDir", LINE, "Copy", "Rename", "RenameOnly", "Delete", LINE, "PackFiles", "ExtractFiles", LINE, "Search",
     "MultiRename", "SyncDirs", "CompareContents", SPACE, "Refresh", "Exchange", "FlatView", "ShowSysFiles",
     "QuickView", LINE, "ColumnsView", "BriefView", LINE, "RunTerm",
@@ -67,10 +76,22 @@ pub enum Theme {
     Dark,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewMode {
+    #[default]
     Columns,
     Brief,
+    /// Small pictures of the files; only the program with windows has them.
+    Thumbs,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DateFormat {
+    /// 31.12.2026 21:24
+    #[default]
+    Fixed,
+    /// As the system writes it in this region.
+    Regional,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,11 +107,15 @@ pub struct Settings {
     /// "auto" or a code from [`crate::i18n::languages`].
     pub language: String,
     pub show_hidden: bool,
+    /// Names that begin with a dot; `None` treats them like hidden files, as older
+    /// versions have always done.
+    pub show_dots: Option<bool>,
     /// The space bar opens the quick view instead of marking a file.
     pub space_view: bool,
     pub natural_sort: bool,
     pub case_sensitive_sort: bool,
     pub size_format: SizeFormat,
+    pub date_format: DateFormat,
     pub delete_to_trash: bool,
     pub confirm_delete: bool,
     pub confirm_copy: bool,
@@ -132,6 +157,8 @@ pub struct Settings {
     pub font_size: f32,
     /// The side of the icons in the panels.
     pub icon_size: u32,
+    /// The side of the thumbnails.
+    pub thumb_size: u32,
     /// The search for commands has a field in the title bar (Windows); otherwise
     /// it only appears over the window when it is called.
     pub title_commands: bool,
@@ -156,10 +183,12 @@ impl Default for Settings {
             theme: Theme::System,
             language: "auto".into(),
             show_hidden: false,
+            show_dots: None,
             space_view: false,
             natural_sort: true,
             case_sensitive_sort: false,
             size_format: SizeFormat::Human,
+            date_format: DateFormat::Fixed,
             delete_to_trash: true,
             confirm_delete: true,
             confirm_copy: true,
@@ -185,6 +214,7 @@ impl Default for Settings {
             csv: true,
             font_size: 13.0,
             icon_size: 16,
+            thumb_size: 128,
             title_commands: true,
             viewer_font_size: 0.0,
             hex_group: 1,
@@ -201,6 +231,11 @@ impl Settings {
         SortOptions { natural: self.natural_sort, case_sensitive: self.case_sensitive_sort }
     }
 
+    /// Whether the settings let a file be seen.
+    pub fn shows(&self, e: &Entry) -> bool {
+        (self.show_hidden || !e.hidden) && (self.show_dots.unwrap_or(self.show_hidden) || !e.dotted)
+    }
+
     pub fn size(&self, n: u64) -> String {
         match self.size_format {
             SizeFormat::Human => crate::format::human(n),
@@ -209,16 +244,30 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SavedTab {
     pub path: PathBuf,
     #[serde(default)]
     pub sort: Sort,
     #[serde(default)]
     pub locked: bool,
+    /// The tab shows the folders of the drive.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub tree: bool,
+    // Only in workspaces: nobody expects that a usual start leaves out files.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub flat: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub filter: String,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub kind: Option<FileKind>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedPanel {
     pub tabs: Vec<SavedTab>,
@@ -226,10 +275,25 @@ pub struct SavedPanel {
     pub tabbed: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Bookmark {
     pub title: String,
     pub path: PathBuf,
+    /// Empty for those without a group.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub group: String,
+}
+
+/// Both panels under a name, see [`crate::workspace`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Workspace {
+    pub name: String,
+    pub left: SavedPanel,
+    pub right: SavedPanel,
+    pub active_right: bool,
+    pub view_left: Option<ViewMode>,
+    pub view_right: Option<ViewMode>,
 }
 
 /// What the program remembers between runs.
@@ -262,6 +326,7 @@ pub struct Config {
     pub settings: Settings,
     pub programs: Vec<Program>,
     pub hotlist: Vec<Bookmark>,
+    pub workspaces: Vec<Workspace>,
     /// Computers that are reached over SSH, shown as drives.
     pub servers: Vec<commander_ssh::Server>,
     pub dir_history: Vec<PathBuf>,
@@ -278,6 +343,9 @@ pub struct Config {
     /// The two programs remember their windows separately.
     pub gui: Session,
     pub tui: Session,
+    /// The favourites and the workspaces as they were in the file the last time.
+    #[serde(skip)]
+    pub(crate) seen: Option<(Vec<Bookmark>, Vec<Workspace>)>,
 }
 
 const HISTORY: usize = 50;
@@ -317,7 +385,16 @@ impl Config {
             let _ = fs::copy(&file, file.with_extension(format!("v{}.json", read.version)));
         }
         read.version = VERSION;
+        read.bring_up();
+        read.remember_lists();
         read
+    }
+
+    /// New buttons for those who have never chosen their own ones.
+    fn bring_up(&mut self) {
+        if self.settings.toolbar == OLD_TOOLBAR {
+            self.settings.toolbar = TOOLBAR.map(String::from).to_vec();
+        }
     }
 
     fn lenient(mut value: serde_json::Value) -> Config {
@@ -385,6 +462,41 @@ mod tests {
         assert!(c.settings.delete_to_trash);
         let text = serde_json::to_string(&c).unwrap();
         assert!(serde_json::from_str::<Config>(&text).is_ok());
+    }
+
+    #[test]
+    fn a_file_of_an_older_version() {
+        let text = r#"{"version":1,
+            "settings":{"show_hidden":true,"toolbar":["Copy"]},
+            "hotlist":[{"title":"Work","path":"D:\\work"}],
+            "gui":{"left":{"tabs":[{"path":"C:\\a","sort":{"key":"Size","desc":true},"locked":true},{"path":"C:\\b"}],"active":1,"tabbed":true},
+                   "view_left":"Brief"}}"#;
+        let mut c: Config = serde_json::from_str(text).unwrap();
+        c.bring_up();
+        let dot = Entry { dotted: true, ..Entry::parent(PathBuf::new()) };
+        assert!(c.settings.shows(&dot), "both kinds of hidden files had one setting");
+        assert_eq!((c.settings.date_format, c.settings.toolbar.len()), (DateFormat::Fixed, 1));
+        assert_eq!((c.hotlist[0].title.as_str(), c.hotlist[0].group.as_str()), ("Work", ""));
+        let left = &c.gui.left;
+        assert_eq!((left.tabs.len(), left.active, left.tabbed, c.gui.view_left), (2, 1, true, Some(ViewMode::Brief)));
+        assert!(left.tabs[0].locked && !left.tabs[0].tree && left.tabs[0].filter.is_empty());
+        // The usual buttons get the new ones, chosen ones stay as they are.
+        c.settings.toolbar = OLD_TOOLBAR.map(String::from).to_vec();
+        c.bring_up();
+        assert_eq!(c.settings.toolbar, TOOLBAR);
+    }
+
+    #[test]
+    fn hidden_files_and_dots() {
+        let e = |hidden, dotted| Entry { hidden, dotted, ..Entry::parent(PathBuf::new()) };
+        let seen = |show_hidden, show_dots| {
+            let s = Settings { show_hidden, show_dots, ..Default::default() };
+            [e(true, false), e(false, true), e(true, true)].map(|e| s.shows(&e))
+        };
+        assert_eq!(seen(false, None), [false, false, false]);
+        assert_eq!(seen(true, None), [true, true, true]);
+        assert_eq!(seen(false, Some(true)), [false, true, false]);
+        assert_eq!(seen(true, Some(false)), [true, false, false]);
     }
 
     #[test]

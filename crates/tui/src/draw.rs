@@ -1,6 +1,7 @@
 //! Drawing: helpers over the ratatui buffer and the main screen.
 
 use crate::app::App;
+use crate::dialog::wrap;
 use crate::theme::*;
 use commander_core::config::ViewMode;
 use commander_core::ops::Phase;
@@ -165,7 +166,7 @@ fn file_style(e: &Entry) -> Style {
     match e.kind {
         Kind::LinkBroken => BROKEN,
         Kind::Parent => DIR,
-        _ if e.hidden => HIDDEN,
+        _ if e.is_hidden() => HIDDEN,
         Kind::Dir | Kind::LinkDir => DIR,
         Kind::LinkFile => LINK,
         _ if e.is_executable() => EXE,
@@ -247,7 +248,7 @@ impl App {
         // Command line
         let row = self.layout.command;
         c.fill(row, COMMAND);
-        let dir = self.panels[self.active].tab().location.work_dir().display().to_string();
+        let dir = fs::show(&self.panels[self.active].tab().location.work_dir());
         let prompt = format!("{}> ", tail(&dir, a.width as usize / 2));
         c.text(0, row.y, &prompt, COMMAND);
         let px = width(&prompt) as u16;
@@ -342,7 +343,8 @@ impl App {
                 c.text(area.x + 1 + w as u16, y, "│", FRAME);
             }
         } else {
-            let (sw, dw) = (9, if inner > 44 { 16 } else { 0 });
+            let dw = width(&format::date_sample());
+            let (sw, dw) = (9, if inner > 28 + dw { dw } else { 0 });
             let nw = inner.saturating_sub(sw + 1 + if dw > 0 { dw + 1 } else { 0 });
             let title = sort(SortKey::Name, "Name");
             let center = |w: usize, t: &str| (w.saturating_sub(width(t)) / 2) as u16;
@@ -405,6 +407,17 @@ impl App {
             }
         }
 
+        if let Some(text) = tab.missing() {
+            let keys = tr("Enter tries it again, Ctrl+PgUp opens the nearest folder");
+            let text = format!("{text}\n\n{keys}");
+            let lines: Vec<String> = text.lines().flat_map(|l| wrap(l, inner.saturating_sub(2))).collect();
+            let first = list.y + list.height.saturating_sub(lines.len() as u16) / 2;
+            for (y, line) in (first..list.bottom()).zip(&lines) {
+                c.fill(Rect { x: list.x, y, width: list.width, height: 1 }, PANEL);
+                c.text(list.x + (inner.saturating_sub(width(line)) / 2) as u16, y, line, PANEL);
+            }
+        }
+
         // The file under the cursor and the totals.
         if mini {
             let y = list.bottom();
@@ -448,8 +461,10 @@ impl App {
             Some(n) => format!(" {} {} ", tr("Free:"), format::human(n)),
             None => String::new(),
         };
-        if !tab.filter.is_empty() {
-            foot = format!(" {}: {} {foot}", tr("Filter"), tab.filter);
+        if tab.is_filtered() {
+            let kind = tab.kind.map(|k| k.title());
+            let all = [Some(tab.filter.trim().to_string()), kind].into_iter().flatten().filter(|t| !t.is_empty());
+            foot = format!(" {}: {} {foot}", tr("Filter"), all.collect::<Vec<_>>().join(", "));
         }
         if tab.is_loading() {
             foot = format!(" {} {foot}", tr("Reading…"));
