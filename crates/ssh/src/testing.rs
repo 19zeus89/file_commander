@@ -45,6 +45,7 @@ pub enum Stage {
     Open,
     /// The file is made, but nobody gets to know it.
     Opened,
+    Write,
     /// Everything is written, but not closed.
     Close,
     /// The attributes of a closed file.
@@ -452,6 +453,7 @@ impl russh_sftp::server::Handler for Disk {
     }
 
     async fn write(&mut self, id: u32, handle: SftpHandle, offset: u64, data: Vec<u8>) -> Reply<Status> {
+        self.pass(Stage::Write).await;
         if let Some(Open::Lazy(l)) = self.open.get(handle.as_bytes()) {
             let _ = l.parts.as_ref().expect("open").send((offset, data));
             return ok(id);

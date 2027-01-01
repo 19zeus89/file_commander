@@ -1975,36 +1975,52 @@ fn create(path: &Path) -> io::Result<BufWriter<File>> {
 }
 
 /// After an error nothing is written any more: the library tries to end the archive even
-/// then, and would tell on the console that this does not work.
+/// then, and would tell on the console that this does not work. It gets to know the places
+/// where everything would be, otherwise it stops the whole operation.
 struct Ended<W> {
     out: W,
     failed: bool,
+    at: u64,
+    size: u64,
 }
 
 impl<W> Ended<W> {
-    fn run<T>(&mut self, instead: T, f: impl FnOnce(&mut W) -> io::Result<T>) -> io::Result<T> {
+    fn new(out: W) -> Self {
+        Ended { out, failed: false, at: 0, size: 0 }
+    }
+
+    fn run<T>(&mut self, f: impl FnOnce(&mut W) -> io::Result<T>) -> io::Result<Option<T>> {
         if self.failed {
-            return Ok(instead);
+            return Ok(None);
         }
         let res = f(&mut self.out);
         self.failed = res.as_ref().is_err_and(|e| e.kind() != io::ErrorKind::Interrupted);
-        res
+        res.map(Some)
     }
 }
 
 impl<W: Write> Write for Ended<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.run(buf.len(), |w| w.write(buf))
+        let n = self.run(|w| w.write(buf))?.unwrap_or(buf.len());
+        self.at += n as u64;
+        self.size = self.size.max(self.at);
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.run((), |w| w.flush())
+        self.run(|w| w.flush()).map(|_| ())
     }
 }
 
 impl<W: Seek> Seek for Ended<W> {
-    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
-        self.run(0, |w| w.seek(to))
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let would_be = match to {
+            SeekFrom::Start(n) => n,
+            SeekFrom::Current(n) => self.at.saturating_add_signed(n),
+            SeekFrom::End(n) => self.size.saturating_add_signed(n),
+        };
+        self.at = self.run(|w| w.seek(to))?.unwrap_or(would_be);
+        Ok(self.at)
     }
 }
 
@@ -2019,7 +2035,7 @@ fn write_zip(
     opt: &PackOptions,
     check: bool,
 ) -> io::Result<()> {
-    let mut w = zip::ZipWriter::new(Ended { out: create(out)?, failed: false });
+    let mut w = zip::ZipWriter::new(Ended::new(create(out)?));
     let mut opt = opt.clone();
     opt.password = opt.password.filter(|p| !p.is_empty());
     // The files that have to be in the new archive.
@@ -2124,7 +2140,7 @@ fn check_zip(
     added: &[(String, u64, u32)],
     password: Option<&str>,
 ) -> io::Result<()> {
-    let wrong = |e: io::Error| match is_cancel(&e) {
+    let wrong = |e: io::Error| match is_cancel(&e) || fs::is_lost(&e) {
         true => e,
         false => io::Error::other(tr("The new archive is not as it should be, so nothing has been changed")),
     };
@@ -2534,6 +2550,43 @@ impl From<crate::ops::PumpError> for Fail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Wherever the writing stops, the library has to take it calmly.
+    #[test]
+    fn a_zip_that_cannot_be_written_to_the_end() {
+        struct Short(io::Cursor<Vec<u8>>, usize);
+        impl Write for Short {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.1 = self.1.checked_sub(buf.len()).ok_or(io::ErrorKind::NotConnected)?;
+                self.0.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Seek for Short {
+            fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+                self.0.seek(to)
+            }
+        }
+        let data: Vec<u8> = (0..100_000u32).map(|n| (n.wrapping_mul(n) >> 7) as u8).collect();
+        for room in (0..210_000).step_by(1700) {
+            let mut w = zip::ZipWriter::new(Ended::new(Short(Default::default(), room)));
+            let mut write = || -> io::Result<()> {
+                for name in ["a", "b", "c"] {
+                    w.start_file(name, zip::write::SimpleFileOptions::default()).map_err(zip_err)?;
+                    w.write_all(&data)?;
+                }
+                let _ = w.set_comment("end");
+                Ok(())
+            };
+            let _ = write();
+            if let Ok(out) = w.finish() {
+                let whole = || zip::ZipArchive::new(out.out.0).is_ok_and(|z| z.len() == 3);
+                assert!(out.failed || whole(), "{room}");
+            }
+        }
+    }
 
     #[test]
     fn names_follow_the_format() {

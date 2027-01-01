@@ -394,6 +394,16 @@ fn bytes(n: u32) -> Vec<u8> {
     (0..n).map(|i| (i * 7 >> 3) as u8 ^ (i >> 11) as u8).collect()
 }
 
+/// Nothing can make this smaller.
+fn noise(size: usize) -> Vec<u8> {
+    let mut n = 1u64;
+    let mut next = || {
+        n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (n >> 56) as u8
+    };
+    (0..size).map(|_| next()).collect()
+}
+
 /// What is in a folder of the server besides of the file `big`.
 fn rest(dir: &Path) -> Vec<String> {
     let names = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
@@ -603,13 +613,7 @@ fn a_connection_lost_while_something_is_added() {
 #[test]
 fn other_writers_wait_for_a_slow_server() {
     let mut t = Far::new("writers");
-    // Nothing can make this smaller.
-    let mut n = 1u64;
-    let mut next = || {
-        n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (n >> 56) as u8
-    };
-    let text: Vec<u8> = (0..6 << 20).map(|_| next()).collect();
+    let text = noise(6 << 20);
     let (src, real) = (t.here("src"), t.dir.path().join("d"));
     std::fs::create_dir(&src).unwrap();
     std::fs::create_dir(&real).unwrap();
@@ -649,6 +653,37 @@ fn other_writers_wait_for_a_slow_server() {
         t.start(port, |_| {});
         commander_ssh::connect("writers", &Given::default()).unwrap();
         assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0, "{name}: {:?}", rest(&real));
+    }
+}
+
+/// An archive is not written once more, but it is an error that the user can understand,
+/// and nothing stays on the server.
+#[test]
+fn a_connection_lost_while_something_is_packed() {
+    let mut t = Far::new("packed");
+    let text = noise(12_000_000);
+    std::fs::create_dir(t.dir.path().join("d")).unwrap();
+    std::fs::write(t.here("big"), &text).unwrap();
+    for (name, writes) in [("x.zip", 0), ("x.zip", 20), ("x.7z", 20), ("x.tar", 20), ("x.tar.gz", 20)] {
+        let hold = Hold::new(Stage::Write, writes);
+        let port = t.stop();
+        t.start(port, |o| o.hold = Some(hold.clone()));
+        commander_ssh::connect("packed", &Given::default()).unwrap();
+        let op = Op::spawn(Job::Pack {
+            sources: vec![t.here("big")],
+            target: t.far(&format!("d/{name}")),
+            prefix: String::new(),
+            options: PackOptions { level: 0, ..Default::default() },
+            moving: true,
+        });
+        wait_for(name, || hold.reached());
+        t.stop();
+        let p = op.wait();
+        assert_eq!(p.errors, [format!("ssh://packed/d/{name}: The connection to the computer is lost")]);
+        t.start(port, |_| {});
+        commander_ssh::connect("packed", &Given::default()).unwrap();
+        assert_eq!(rest(&t.dir.path().join("d")), [""; 0], "{name}");
+        assert!(std::fs::read(t.here("big")).unwrap() == text);
     }
 }
 
