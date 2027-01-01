@@ -4,6 +4,7 @@
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
 use russh::server::{Auth, Handler, Msg, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, MethodKind, MethodSet};
+use russh_sftp::server::StatusReply;
 use russh_sftp::protocol::{
     Attrs, Data, File as Named, FileAttributes, Handle, Name, OpenFlags, SftpHandle, SftpString, Status, StatusCode,
 };
@@ -11,7 +12,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::UNIX_EPOCH;
 use tokio::runtime::Runtime;
 
@@ -29,6 +31,47 @@ pub struct Options {
     pub host_key: PrivateKey,
     /// The program `sftp-server` of OpenSSH instead of the own one.
     pub program: Option<PathBuf>,
+    /// Says at once that the data is written, but writes only so many bytes in a second.
+    /// The file is complete when it is closed.
+    pub lazy: Option<u64>,
+    /// The server does not answer any more when it comes to this.
+    pub hold: Option<Arc<Hold>>,
+    /// Nothing may be changed.
+    pub read_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Open,
+    /// The file is made, but nobody gets to know it.
+    Opened,
+    /// Everything is written, but not closed.
+    Close,
+    /// The attributes of a closed file.
+    Attributes,
+    BeforeRename,
+    /// It is done, but nobody gets to know it.
+    AfterRename,
+    /// The same for a file that is deleted.
+    Remove,
+}
+
+/// Where a server stops to answer.
+pub struct Hold {
+    stage: Stage,
+    /// So many of them pass before.
+    left: AtomicU32,
+    reached: AtomicBool,
+}
+
+impl Hold {
+    pub fn new(stage: Stage, left: u32) -> Arc<Hold> {
+        Arc::new(Hold { stage, left: AtomicU32::new(left), reached: AtomicBool::new(false) })
+    }
+
+    pub fn reached(&self) -> bool {
+        self.reached.load(Ordering::SeqCst)
+    }
 }
 
 impl Options {
@@ -42,6 +85,9 @@ impl Options {
             interactive: false,
             host_key: new_key(),
             program: None,
+            lazy: None,
+            hold: None,
+            read_only: false,
         }
     }
 }
@@ -169,11 +215,19 @@ impl Handler for User {
         session.channel_success(id)?;
         let mut stream = channel.into_stream();
         let Some(program) = &self.options.program else {
-            let disk = Disk { root: self.options.root.clone(), links: self.links.clone(), modes: self.modes.clone(), ..Default::default() };
+            let disk = Disk {
+                root: self.options.root.clone(),
+                links: self.links.clone(),
+                modes: self.modes.clone(),
+                open: HashMap::new(),
+                count: 0,
+                options: self.options.clone(),
+            };
             russh_sftp::server::run(stream, disk).await;
             return Ok(());
         };
         let child = tokio::process::Command::new(program)
+            .args(self.options.read_only.then_some("-R"))
             .current_dir(&self.options.root)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -191,10 +245,45 @@ impl Handler for User {
 
 enum Open {
     File(fs::File),
+    Lazy(Lazy),
     Dir(Option<Vec<Named>>),
 }
 
-#[derive(Default)]
+/// A file that is written later than the server says.
+struct Lazy {
+    parts: Option<mpsc::Sender<(u64, Vec<u8>)>>,
+    done: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// The server is gone, and what is not written is lost.
+    dead: Arc<AtomicBool>,
+}
+
+impl Lazy {
+    fn new(mut file: fs::File, speed: u64) -> Lazy {
+        let (parts, get) = mpsc::channel::<(u64, Vec<u8>)>();
+        let (tell, done) = tokio::sync::oneshot::channel();
+        let dead = Arc::new(AtomicBool::new(false));
+        let stop = dead.clone();
+        std::thread::spawn(move || {
+            for (offset, data) in get {
+                std::thread::sleep(std::time::Duration::from_secs_f64(data.len() as f64 / speed as f64));
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let _ = file.seek(SeekFrom::Start(offset)).and_then(|_| file.write_all(&data));
+            }
+            drop(file);
+            let _ = tell.send(());
+        });
+        Lazy { parts: Some(parts), done: Some(done), dead }
+    }
+}
+
+impl Drop for Lazy {
+    fn drop(&mut self) {
+        self.dead.store(true, Ordering::SeqCst);
+    }
+}
+
 struct Disk {
     root: PathBuf,
     /// Links are only remembered: Windows does not let everybody make them.
@@ -203,9 +292,10 @@ struct Disk {
     modes: Modes,
     open: HashMap<Vec<u8>, Open>,
     count: u32,
+    options: Options,
 }
 
-type Reply<T> = Result<T, StatusCode>;
+type Reply<T> = Result<T, StatusReply>;
 
 fn code(e: std::io::Error) -> StatusCode {
     match e.kind() {
@@ -285,8 +375,27 @@ impl Disk {
     fn file(&mut self, handle: &SftpHandle) -> Reply<&mut fs::File> {
         match self.open.get_mut(handle.as_bytes()) {
             Some(Open::File(f)) => Ok(f),
-            _ => Err(StatusCode::Failure),
+            _ => Err(StatusCode::Failure.into()),
         }
+    }
+
+    async fn pass(&self, stage: Stage) {
+        let Some(h) = self.options.hold.as_ref().filter(|h| h.stage == stage) else { return };
+        if h.left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_err() {
+            h.reached.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn may_write(&self) -> Reply<()> {
+        if self.options.read_only {
+            return Err(StatusReply {
+                status_code: StatusCode::Failure,
+                error_message: Some("Read-only file system".into()),
+                language_tag: None,
+            });
+        }
+        Ok(())
     }
 
     fn link(&self, path: &SftpString) -> Option<String> {
@@ -299,21 +408,38 @@ fn link_attributes() -> FileAttributes {
 }
 
 impl russh_sftp::server::Handler for Disk {
-    type Error = StatusCode;
+    type Error = StatusReply;
 
-    fn unimplemented(&self) -> StatusCode {
-        StatusCode::OpUnsupported
+    fn unimplemented(&self) -> StatusReply {
+        StatusCode::OpUnsupported.into()
     }
 
     async fn open(&mut self, id: u32, name: SftpString, flags: OpenFlags, _: FileAttributes) -> Reply<Handle> {
+        self.pass(Stage::Open).await;
+        if flags.contains(OpenFlags::WRITE) {
+            self.may_write()?;
+        }
         // Every request tells its place, so nothing has to be added at the end.
         let options: fs::OpenOptions = OpenFlags::from_bits_truncate(flags.bits() & !OpenFlags::APPEND.bits()).into();
         let file = options.open(self.local(&name)).map_err(code)?;
-        self.keep(id, Open::File(file))
+        if flags.contains(OpenFlags::WRITE) {
+            self.pass(Stage::Opened).await;
+        }
+        match self.options.lazy.filter(|_| flags.contains(OpenFlags::WRITE) && !flags.contains(OpenFlags::READ)) {
+            Some(speed) => self.keep(id, Open::Lazy(Lazy::new(file, speed))),
+            None => self.keep(id, Open::File(file)),
+        }
     }
 
     async fn close(&mut self, id: u32, handle: SftpHandle) -> Reply<Status> {
-        self.open.remove(handle.as_bytes()).ok_or(StatusCode::Failure)?;
+        if !matches!(self.open.get(handle.as_bytes()), Some(Open::Dir(_))) {
+            self.pass(Stage::Close).await;
+        }
+        let mut file = self.open.remove(handle.as_bytes()).ok_or(StatusCode::Failure)?;
+        if let Open::Lazy(l) = &mut file {
+            l.parts = None;
+            let _ = l.done.take().expect("closed once").await;
+        }
         ok(id)
     }
 
@@ -322,10 +448,14 @@ impl russh_sftp::server::Handler for Disk {
         f.seek(SeekFrom::Start(offset)).map_err(code)?;
         let mut data = Vec::new();
         f.take(len.min(1 << 17).into()).read_to_end(&mut data).map_err(code)?;
-        if data.is_empty() { Err(StatusCode::Eof) } else { Ok(Data { id, data }) }
+        if data.is_empty() { Err(StatusCode::Eof.into()) } else { Ok(Data { id, data }) }
     }
 
     async fn write(&mut self, id: u32, handle: SftpHandle, offset: u64, data: Vec<u8>) -> Reply<Status> {
+        if let Some(Open::Lazy(l)) = self.open.get(handle.as_bytes()) {
+            let _ = l.parts.as_ref().expect("open").send((offset, data));
+            return ok(id);
+        }
         let f = self.file(&handle)?;
         f.seek(SeekFrom::Start(offset)).map_err(code)?;
         f.write_all(&data).map_err(code)?;
@@ -354,6 +484,8 @@ impl russh_sftp::server::Handler for Disk {
     }
 
     async fn setstat(&mut self, id: u32, path: SftpString, attrs: FileAttributes) -> Reply<Status> {
+        self.pass(Stage::Attributes).await;
+        self.may_write()?;
         let path = self.local(&path);
         change(&path, &attrs).map_err(code)?;
         if let Some(mode) = attrs.permissions.filter(|_| path.is_file()) {
@@ -392,19 +524,22 @@ impl russh_sftp::server::Handler for Disk {
     async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Reply<Name> {
         match self.open.get_mut(handle.as_bytes()) {
             Some(Open::Dir(list)) => Ok(Name { id, files: list.take().ok_or(StatusCode::Eof)? }),
-            _ => Err(StatusCode::Failure),
+            _ => Err(StatusCode::Failure.into()),
         }
     }
 
     async fn remove(&mut self, id: u32, path: SftpString) -> Reply<Status> {
+        self.may_write()?;
         if self.links.lock().unwrap().remove(&absolute(&path)).is_none() {
             fs::remove_file(self.local(&path)).map_err(code)?;
             self.modes.lock().unwrap().remove(&self.local(&path));
         }
+        self.pass(Stage::Remove).await;
         ok(id)
     }
 
     async fn mkdir(&mut self, id: u32, path: SftpString, _: FileAttributes) -> Reply<Status> {
+        self.may_write()?;
         fs::create_dir(self.local(&path)).map_err(code)?;
         ok(id)
     }
@@ -419,16 +554,19 @@ impl russh_sftp::server::Handler for Disk {
     }
 
     async fn rename(&mut self, id: u32, from: SftpString, to: SftpString) -> Reply<Status> {
+        self.may_write()?;
         let (from, to) = (self.local(&from), self.local(&to));
         // As the old protocol wants it.
         if to.exists() {
-            return Err(StatusCode::Failure);
+            return Err(StatusCode::Failure.into());
         }
+        self.pass(Stage::BeforeRename).await;
         fs::rename(&from, &to).map_err(code)?;
-        let mut modes = self.modes.lock().unwrap();
-        if let Some(mode) = modes.remove(&from) {
-            modes.insert(to, mode);
+        let mode = self.modes.lock().unwrap().remove(&from);
+        if let Some(mode) = mode {
+            self.modes.lock().unwrap().insert(to, mode);
         }
+        self.pass(Stage::AfterRename).await;
         ok(id)
     }
 

@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [features]
 # A server that is used by the tests, see src/testing.rs.
-test-server = ["tokio/process"]
+test-server = ["tokio/process", "tokio/sync"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

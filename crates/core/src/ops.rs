@@ -533,11 +533,23 @@ pub struct Ctx {
     doing: (PathBuf, PathBuf),
     /// The new file cannot be added to an old one.
     whole: bool,
+    /// The file that is written now, if it is not clear from the error.
+    target: PathBuf,
+    /// It was this new file that had the error, not the one that is read.
+    wrong: Option<PathBuf>,
 }
 
 impl Ctx {
     fn new(shared: Arc<Shared>) -> Ctx {
-        Ctx { shared, id: NEXT_ID.fetch_add(1, Ordering::Relaxed), file_done: 0, doing: Default::default(), whole: false }
+        Ctx {
+            shared,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            file_done: 0,
+            doing: Default::default(),
+            whole: false,
+            target: PathBuf::new(),
+            wrong: None,
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, Progress> {
@@ -869,11 +881,14 @@ impl Ctx {
         mut step: impl FnMut(&mut Ctx) -> Result<T, PumpError>,
     ) -> Result<Option<T>, Cancelled> {
         loop {
+            self.wrong = None;
             let e = match step(self) {
                 Ok(v) => return Ok(Some(v)),
                 Err(PumpError::Cancelled) => return Err(Cancelled),
                 Err(PumpError::Io(e)) => e,
             };
+            let wrong = self.wrong.take();
+            let path = wrong.as_deref().unwrap_or(path);
             let q = Question::Error { path: path.to_path_buf(), message: describe_fully(path, &e) };
             if self.ask_unless(q, |r| r.skip_errors)? == Some(Answer::Retry) {
                 continue;
@@ -891,19 +906,70 @@ impl Ctx {
         self.attempt(path, |_| step().map_err(PumpError::Io))
     }
 
-    /// Copies a stream with progress.
-    pub fn pump(&mut self, from: &mut dyn Read, to: &mut dyn Write) -> Result<(), PumpError> {
+    /// Copies a stream with progress. Tells how long it was.
+    pub fn pump(&mut self, from: &mut dyn Read, to: &mut dyn Write) -> Result<u64, PumpError> {
         let mut buf = vec![0u8; 256 * 1024];
+        let mut all = 0;
         loop {
             self.check().map_err(|_| PumpError::Cancelled)?;
             let n = match from.read(&mut buf) {
-                Ok(0) => return Ok(()),
+                Ok(0) => return Ok(all),
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(PumpError::Io(e)),
             };
-            to.write_all(&buf[..n]).map_err(PumpError::Io)?;
+            to.write_all(&buf[..n]).map_err(|e| self.not_written(e))?;
             self.add_bytes(n as u64);
+            all += n as u64;
+        }
+    }
+
+    /// What is written from now on.
+    pub fn writes(&mut self, file: &Path) {
+        self.target = file.to_path_buf();
+        self.wrong = None;
+    }
+
+    /// The message about this error names the new file.
+    pub fn not_written(&mut self, e: io::Error) -> PumpError {
+        self.wrong = Some(self.target.clone()).filter(|p| !p.as_os_str().is_empty());
+        PumpError::Io(e)
+    }
+
+    /// Whether the last error was one of the new file.
+    pub fn is_written(&self) -> bool {
+        self.wrong.is_some()
+    }
+
+    /// The same as [`Ctx::fail`] for what may be an error of `file` or of the new file.
+    pub fn fail_either(&mut self, file: &Path, e: &io::Error) {
+        let wrong = self.wrong.take();
+        self.fail(wrong.as_deref().unwrap_or(file), e);
+    }
+
+    /// The end of a file that was written, see [`File::close`]. `like` has the mode and the
+    /// time for a file of another computer.
+    pub fn close(&mut self, file: File, mode: Option<u32>, modified: Option<SystemTime>) -> Result<(), PumpError> {
+        let mut stopped = false;
+        let res = file.close(mode, modified, &mut || {
+            stopped = self.check().is_err();
+            !stopped
+        });
+        match res {
+            Ok(()) => Ok(()),
+            Err(_) if stopped => Err(PumpError::Cancelled),
+            Err(e) => Err(self.not_written(e)),
+        }
+    }
+
+    /// Nothing may stay of an unfinished file. If it has to, the user is told where it is.
+    pub fn discard(&mut self, file: &Path) {
+        if !fs::discard(file) {
+            let text = match fs::is_computer(file) {
+                true => "An unfinished copy may have stayed on the server, it is deleted at the next connection, if the program is not closed before",
+                false => "An unfinished copy could not be deleted",
+            };
+            self.note(format!("{}: {}", tr(text), fs::show(&file)));
         }
     }
 
@@ -1093,78 +1159,148 @@ fn compare(ctx: &mut Ctx, a: &Path, b: &Path, mut read: impl FnMut(&mut Ctx, u64
     }
 }
 
+/// What has become of a finished file that needs its name.
+enum Settled {
+    /// It is there.
+    At(PathBuf),
+    /// The user has left it out, or it was added to another file.
+    Out,
+    /// The connection was lost, so it has to be copied once more to this place. Nobody knows
+    /// whether it has got the name.
+    Again(PathBuf, Option<Stamp>),
+}
+
+/// One attempt to give the name.
+enum Naming {
+    Done(Option<(PathBuf, io::Error)>),
+    /// Something else is there now.
+    Ask,
+    Again,
+}
+
+fn incomplete() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, tr("The server has only a part of the file"))
+}
+
 impl Ctx {
     /// Lets the finished file `new` take its place, if that is still as the user has
     /// seen it; otherwise asks again. `None` means that the user has skipped it. In
-    /// any case nothing is left of `new`.
+    /// any case nothing is left of `new`. `size` is what it has to have.
     pub fn settle(
         &mut self,
         source: &FileInfo,
         new: &Path,
         to: &Path,
         seen: Option<Stamp>,
+        size: u64,
     ) -> Result<Option<PathBuf>, Cancelled> {
-        let res = self.settle_file(source, new, to, seen);
-        if fs::symlink_metadata(new).is_ok() && fsutil::remove_file(new).is_err() {
-            self.note(format!("{}: {}", tr("An unfinished copy could not be deleted"), fs::show(new)));
+        let res = self.settle_file(source, new, to, seen, size, false);
+        if !matches!(res, Ok(Settled::At(_))) {
+            self.discard(new);
         }
-        res
+        Ok(match res? {
+            Settled::At(p) => Some(p),
+            _ => None,
+        })
     }
 
+    /// `again`: the file can be copied once more. After a lost connection this is better than
+    /// to give the name to something that the server may not have got.
     fn settle_file(
         &mut self,
         source: &FileInfo,
         new: &Path,
         to: &Path,
         mut seen: Option<Stamp>,
-    ) -> Result<Option<PathBuf>, Cancelled> {
+        size: u64,
+        again: bool,
+    ) -> Result<Settled, Cancelled> {
         let mut to = to.to_path_buf();
-        let (mut _taken, mut changed) = (None, false);
+        let mut _taken = None;
         loop {
             self.check()?;
-            let there = Stamp::exact(&to);
-            if there.is_some() && (changed || there != seen) {
-                let path = match self.resolve_exists(source, to.clone())? {
-                    ExistsChoice::Write(p, s) => {
-                        seen = s;
-                        p
-                    }
-                    ExistsChoice::Append(p) => {
-                        let done = self.attempt(&source.path, |ctx| append_file(ctx, new, &p))?;
-                        return Ok(done.map(|()| p));
-                    }
-                    ExistsChoice::Skip => return Ok(None),
-                };
-                if path != to {
-                    _taken = None;
-                    // With other letters it is the name that is held already.
-                    if fs::show(&path).to_lowercase() != fs::show(&to).to_lowercase() {
-                        _taken = Some(busy::take(self, &path)?.0);
-                    }
-                    to = path;
-                }
-                changed = false;
-                continue;
-            }
+            let (mut tried, mut lost) = (false, false);
             let done = self.attempt_io(&to, || {
-                changed = Stamp::exact(&to).is_some() && !fsutil::still(&to, seen.as_ref());
-                match &seen {
-                    _ if changed => Ok(None),
-                    // Only the answer to a question lets a folder go.
-                    Some(s) if s.is_dir() => fsutil::replace_folder(new, &to),
-                    _ => fsutil::replace(new, &to).map(|()| None),
+                if std::mem::replace(&mut tried, true) {
+                    match fs::symlink_metadata(new) {
+                        _ if again && lost => return Ok(Naming::Again),
+                        Ok(m) if m.len() == size => {}
+                        Ok(_) if again => return Ok(Naming::Again),
+                        Ok(_) => return Err(incomplete()),
+                        // It has got the name, only the answer did not come.
+                        Err(e) if lost && e.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(&to).is_ok_and(|m| m.is_file() && m.len() == size) => {
+                            return Ok(Naming::Done(None));
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
+                let res = give_name(new, &to, seen.as_ref());
+                lost = res.as_ref().is_err_and(fs::is_lost);
+                res
             })?;
-            if let Some(Some((rest, e))) = &done {
-                self.fail(rest, e);
+            match done {
+                None => return Ok(Settled::Out),
+                Some(Naming::Again) => return Ok(Settled::Again(to, seen)),
+                Some(Naming::Done(rest)) => {
+                    if let Some((rest, e)) = &rest {
+                        self.fail(rest, e);
+                    }
+                    return Ok(Settled::At(to));
+                }
+                Some(Naming::Ask) => {}
             }
-            if done.is_none() {
-                return Ok(None);
-            }
-            if !changed {
-                return Ok(Some(to));
+            let path = match self.resolve_exists(source, to.clone())? {
+                ExistsChoice::Write(p, s) => {
+                    seen = s;
+                    p
+                }
+                ExistsChoice::Append(p) => {
+                    let mut dirty = None;
+                    let done = self.attempt(&source.path, |ctx| append_file(ctx, new, &p, &mut dirty));
+                    self.tell_dirty(&p, dirty);
+                    done?;
+                    return Ok(Settled::Out);
+                }
+                ExistsChoice::Skip => return Ok(Settled::Out),
+            };
+            if path != to {
+                _taken = None;
+                // With other letters it is the name that is held already.
+                if fs::show(&path).to_lowercase() != fs::show(&to).to_lowercase() {
+                    _taken = Some(busy::take(self, &path)?.0);
+                }
+                to = path;
             }
         }
+    }
+
+    /// Something was added to a file and could not be taken back.
+    pub fn tell_dirty(&mut self, file: &Path, dirty: Option<u64>) {
+        if dirty.is_some() {
+            self.note(format!("{}: {}", tr("A part of the added data may have stayed at the end of the file"), fs::show(&file)));
+        }
+    }
+}
+
+/// Only if there is still what the user has seen.
+fn give_name(new: &Path, to: &Path, seen: Option<&Stamp>) -> io::Result<Naming> {
+    let there = match fs::symlink_metadata(to) {
+        Ok(m) => Some(Stamp::new(&m).of_file(to)),
+        // It may be there, but nobody can look.
+        Err(e) if fs::is_lost(&e) => return Err(e),
+        Err(_) => None,
+    };
+    match (&there, seen) {
+        (None, _) if fs::is_computer(to) => {
+            fs::rename(new, to)?;
+            archive::written(to);
+            Ok(Naming::Done(None))
+        }
+        (Some(now), Some(s)) if !s.holds(now) => Ok(Naming::Ask),
+        (Some(_), None) => Ok(Naming::Ask),
+        // Only the answer to a question lets a folder go.
+        (_, Some(s)) if s.is_dir() => fsutil::replace_folder(new, to).map(Naming::Done),
+        _ => fsutil::replace(new, to).map(|()| Naming::Done(None)),
     }
 }
 
@@ -1247,14 +1383,32 @@ fn usual(e: &io::Error) -> Option<&'static str> {
     })
 }
 
+/// The same for a server; [`describe_fully`] adds its own words.
+fn refused(kind: io::ErrorKind) -> &'static str {
+    use io::ErrorKind as K;
+    match kind {
+        K::ReadOnlyFilesystem => "The server allows only reading",
+        K::StorageFull => "There is not enough space on the disk",
+        K::QuotaExceeded => "The limit of disk space is used up",
+        K::PermissionDenied => "Access is denied",
+        K::InvalidFilename => "Such a name is not possible here",
+        K::UnexpectedEof => "The server has only a part of the file",
+        _ => "The server has refused this",
+    }
+}
+
 /// One line in the language of the program. The code lets the user look for more.
 pub fn describe(e: &io::Error) -> String {
     if let Some(p) = commander_ssh::problem(e) {
         return fs::explain(p);
     }
     // A text of our own is more exact than the kind.
-    let text = if e.get_ref().is_some() { None } else { usual(e).map(tr) };
-    let text = text.unwrap_or_else(|| told(e));
+    let text = match commander_ssh::said(e) {
+        Some(_) => Some(refused(e.kind())),
+        None if e.get_ref().is_some() => None,
+        None => usual(e),
+    };
+    let text = text.map_or_else(|| told(e), tr);
     match e.raw_os_error() {
         Some(code) => format!("{} ({} {code})", text.trim_end_matches(['.', ' ']), tr("code")),
         None => text,
@@ -1271,6 +1425,9 @@ pub fn describe_fully(path: &Path, e: &io::Error) -> String {
     let system = told(e);
     if e.raw_os_error().is_some() && !text.contains(system.trim_end_matches('.')) {
         text = format!("{text}\n{}: {system}", tr("Message of the system"));
+    }
+    if let Some(s) = commander_ssh::said(e).filter(|s| !s.is_empty()) {
+        text = format!("{text}\n{}: {s}", tr("Answer of the server"));
     }
     if let Some(d) = archive::details(e) {
         text = format!("{text}\n\n{}: {d}", tr("Details"));
@@ -2464,13 +2621,20 @@ fn give_file(
     (crew.give)(ctx, Step { src: src.to_path_buf(), size, what, folder })
 }
 
-/// Files of this size go to another computer under another name until they are complete:
-/// a lost connection would leave a part of them that looks like the whole file.
+/// Files of this size go to a phone under another name until they are complete.
 const WHOLE: u64 = 256 * 1024;
 
 /// Nothing is left of an unfinished copy.
 fn swept(copy: &Path) -> bool {
-    fs::remove_file(copy).is_ok() || fs::symlink_metadata(copy).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    fs::remove_file(copy).is_ok() || fs::is_missing(copy)
+}
+
+/// How a copy was made.
+enum Made {
+    /// The file has its name already.
+    InPlace,
+    /// It is complete, but has another name.
+    Aside(PathBuf),
 }
 
 /// The old file stays until the new one is complete.
@@ -2478,56 +2642,105 @@ fn copy_file(
     ctx: &mut Ctx,
     src: &Path,
     to: &Path,
-    seen: Option<Stamp>,
+    mut seen: Option<Stamp>,
     moving: bool,
     meta: &fs::Metadata,
 ) -> Result<bool, Cancelled> {
     let size = ctx.work(meta.len());
     ctx.start_file(src, to, size);
     ctx.doing = (src.to_path_buf(), to.to_path_buf());
+    ctx.writes(to);
     let replaced = seen.is_some();
+    let info = FileInfo::new(src, Thing::File, meta.len(), meta.modified().ok());
+    let mut to = to.to_path_buf();
     let mut before = None;
-    let mut rest: Option<PathBuf> = None;
-    let done = ctx.attempt(src, |ctx| {
-        ctx.restart_file();
-        rest = rest.take().filter(|r| !swept(r));
-        before = Stamp::of(src);
-        if moving && fs::is_remote(src) && fsutil::still(to, seen.as_ref()) && fs::rename(src, to).is_ok() {
-            ctx.add_bytes(size);
-            return Ok(None);
-        }
-        if seen.is_none() && !(fs::is_remote(to) && size >= WHOLE) {
-            match fsutil::copy_new(ctx, src, to, meta) {
-                // Something has appeared there. It will be asked about.
-                Err(PumpError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                r => return r.and_then(|()| finish_copy(ctx, src, to, to)).map(|()| None),
+    // Unfinished copies that could not be deleted yet.
+    let mut rest: Vec<PathBuf> = Vec::new();
+    // A complete one: the connection was lost when it had to get its name.
+    let mut unsure: Option<PathBuf> = None;
+    let settled = loop {
+        let made = ctx.attempt(src, |ctx| {
+            ctx.restart_file();
+            if let Some(new) = unsure.as_deref() {
+                if has_name(ctx, src, new, &to)? {
+                    ctx.add_bytes(size);
+                    return Ok(Made::InPlace);
+                }
+                rest.extend(unsure.take());
             }
-        } else if seen.is_some() {
-            fsutil::check_replace(to).map_err(PumpError::Io)?;
+            rest.retain(|r| !swept(r));
+            // The same for a file that only had to get another name on the server.
+            let gone = moving && fs::is_remote(src) && before.is_some() && fs::is_missing(src);
+            if gone && Stamp::of(&to) == before {
+                ctx.add_bytes(size);
+                return Ok(Made::InPlace);
+            }
+            before = Stamp::of(src);
+            if moving && fs::is_remote(src) && fsutil::still(&to, seen.as_ref()) {
+                match fs::rename(src, &to) {
+                    Ok(()) => {
+                        ctx.add_bytes(size);
+                        return Ok(Made::InPlace);
+                    }
+                    Err(e) if fs::is_lost(&e) => return Err(PumpError::Io(e)),
+                    Err(_) => {}
+                }
+            }
+            // A lost connection leaves a part that looks like the whole file.
+            let first_aside = fs::is_computer(&to) || fs::is_remote(&to) && size >= WHOLE;
+            if seen.is_none() && !first_aside {
+                match fsutil::copy_new(ctx, src, &to, meta) {
+                    // Something has appeared there. It will be asked about.
+                    Err(PumpError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    r => return r.and_then(|()| finish_copy(ctx, src, &to, &to)).map(|()| Made::InPlace),
+                }
+            } else if seen.is_some() {
+                fsutil::check_replace(&to).map_err(PumpError::Io)?;
+            }
+            let new = fsutil::aside(&to);
+            let copied = fsutil::copy_new(ctx, src, &new, meta);
+            let lost = matches!(&copied, Err(PumpError::Io(e)) if fs::is_lost(e));
+            if copied.is_err() && fs::is_remote(&new) && (lost || !swept(&new)) {
+                rest.push(new.clone());
+            }
+            copied?;
+            // The files of Windows have no rights of their own for a server.
+            if seen.is_some() && meta.mode().is_none() {
+                fsutil::keep_mode(&to, &new);
+            }
+            finish_copy(ctx, src, &new, &to)?;
+            Ok(Made::Aside(new))
+        });
+        let new = match made {
+            Ok(None) => break Ok(None),
+            Ok(Some(Made::InPlace)) => break Ok(Some(to.clone())),
+            Ok(Some(Made::Aside(new))) => new,
+            Err(Cancelled) => break Err(Cancelled),
+        };
+        let length = before.as_ref().map_or(meta.len(), Stamp::size);
+        match ctx.settle_file(&info, &new, &to, seen.clone(), length, true) {
+            Ok(Settled::At(p)) => break Ok(Some(p)),
+            Ok(Settled::Again(p, s)) => {
+                ctx.writes(&p);
+                (to, seen, unsure) = (p, s, Some(new));
+            }
+            Ok(Settled::Out) => {
+                rest.push(new);
+                break Ok(None);
+            }
+            Err(Cancelled) => {
+                rest.push(new);
+                break Err(Cancelled);
+            }
         }
-        let new = fsutil::aside(to);
-        let copied = fsutil::copy_new(ctx, src, &new, meta);
-        if copied.is_err() && fs::is_remote(&new) && !swept(&new) {
-            rest = Some(new.clone());
-        }
-        copied?;
-        // The files of Windows have no rights of their own for a server.
-        if seen.is_some() && meta.mode().is_none() {
-            fsutil::keep_mode(to, &new);
-        }
-        finish_copy(ctx, src, &new, to)?;
-        Ok(Some(new))
-    });
-    if let Some(r) = rest.filter(|r| !swept(r)) {
-        ctx.note(format!("{}: {}", tr("An unfinished copy could not be deleted"), fs::show(&r)));
-    }
-    let done = done?;
-    let settled = match done {
-        None => None,
-        Some(None) => Some(to.to_path_buf()),
-        Some(Some(new)) => ctx.settle(&FileInfo::new(src, Thing::File, meta.len(), meta.modified().ok()), &new, to, seen)?,
     };
-    let Some(to) = settled else {
+    for r in rest.into_iter().chain(unsure) {
+        ctx.discard(&r);
+    }
+    if let Some(old) = fs::put_aside(&to) {
+        ctx.note(format!("{}: {}", tr("The old file may be here until the next connection, if the program is not closed before"), fs::show(&old)));
+    }
+    let Some(to) = settled? else {
         ctx.restart_file();
         ctx.skip_file(size);
         return Ok(false);
@@ -2550,9 +2763,36 @@ fn copy_file(
         ctx.fail(src, &e);
         return Ok(false);
     }
+    // The last look before the only other copy goes.
+    if fs::is_computer(&to) && !fs::is_missing(src) {
+        let there = ctx.attempt_io(&to, || fs::symlink_metadata(&to).map(|m| m.len()))?;
+        if there != before.as_ref().map(Stamp::size) {
+            if there.is_some() {
+                ctx.fail(&to, &incomplete());
+            }
+            ctx.remember(copied);
+            return Ok(false);
+        }
+    }
     let gone = remove_moved(ctx, src, &to)?;
     ctx.remember(if gone { Item { did: ctx.moves(), stamp: None, ..copied } } else { copied });
     Ok(gone)
+}
+
+/// Whether a complete copy has got its name before the connection was lost: then it is not
+/// under the other one any more, and the contents are right.
+fn has_name(ctx: &mut Ctx, src: &Path, new: &Path, to: &Path) -> Result<bool, PumpError> {
+    let size = |p: &Path| match fs::symlink_metadata(p) {
+        Ok(m) => Ok(Some(m.len()).filter(|_| m.is_file())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(PumpError::Io(e)),
+    };
+    if size(new)?.is_some() {
+        return Ok(false);
+    }
+    let there = size(to)?;
+    let here = fs::metadata(src).map_err(PumpError::Io)?.len();
+    Ok(there == Some(here) && matches!(compare(ctx, src, to, |_, _| {})?, Verdict::Same))
 }
 
 /// What the user wants to be done with a new copy before it gets its name. A copy
@@ -2577,11 +2817,14 @@ fn finish_copy(ctx: &mut Ctx, src: &Path, copy: &Path, name: &Path) -> Result<()
 fn append_copy(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool, meta: &fs::Metadata) -> Result<bool, Cancelled> {
     ctx.start_file(src, to, meta.len());
     ctx.doing = (src.to_path_buf(), to.to_path_buf());
+    ctx.writes(to);
+    let mut dirty = None;
     let done = ctx.attempt(src, |ctx| {
         ctx.restart_file();
-        append_file(ctx, src, to)
-    })?;
-    if done.is_none() {
+        append_file(ctx, src, to, &mut dirty)
+    });
+    ctx.tell_dirty(to, dirty);
+    if done?.is_none() {
         ctx.skip_file(ctx.work(meta.len()));
         return Ok(false);
     }
@@ -2592,8 +2835,21 @@ fn append_copy(ctx: &mut Ctx, src: &Path, to: &Path, moving: bool, meta: &fs::Me
     if moving { remove_moved(ctx, src, to) } else { Ok(true) }
 }
 
+/// Deletes a file. If the answer got lost, the next attempt may find nothing.
+fn remove(ctx: &mut Ctx, path: &Path) -> Result<bool, Cancelled> {
+    let mut lost = false;
+    let done = ctx.attempt_io(path, || match fsutil::remove_file(path) {
+        Err(e) if lost && e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => {
+            lost = r.as_ref().is_err_and(fs::is_lost);
+            r
+        }
+    })?;
+    Ok(done.is_some())
+}
+
 fn remove_moved(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<bool, Cancelled> {
-    let gone = fs::symlink_metadata(src).is_err() || ctx.attempt_io(src, || fsutil::remove_file(src))?.is_some();
+    let gone = fs::is_missing(src) || remove(ctx, src)?;
     if gone {
         ctx.moved(to);
     } else {
@@ -2602,15 +2858,44 @@ fn remove_moved(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<bool, Cancelled>
     Ok(gone)
 }
 
-fn append_file(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<(), PumpError> {
+/// `dirty`: the length that the file has to get back, if this was not possible before.
+pub(crate) fn append_file(ctx: &mut Ctx, src: &Path, to: &Path, dirty: &mut Option<u64>) -> Result<(), PumpError> {
     let mut from = File::open(src).map_err(PumpError::Io)?;
-    let mut out = fs::OpenOptions::new().append(true).open(to).map_err(PumpError::Io)?;
-    let before = out.metadata().map_err(PumpError::Io)?.len();
-    let res = ctx.pump(&mut from, &mut out).and_then(|()| out.flush().map_err(PumpError::Io));
-    if res.is_err() {
-        let _ = out.set_len(before);
+    let size = from.metadata().map_err(PumpError::Io)?.len();
+    append(ctx, &mut from, size, to, dirty)
+}
+
+/// At least `size` bytes have to come. After a failure the file is as it was before.
+pub(crate) fn append(ctx: &mut Ctx, from: &mut dyn Read, size: u64, to: &Path, dirty: &mut Option<u64>) -> Result<(), PumpError> {
+    let open = |ctx: &mut Ctx| fs::OpenOptions::new().append(true).open(to).map_err(|e| ctx.not_written(e));
+    if let Some(n) = *dirty {
+        let out = fs::OpenOptions::new().write(true).open(to).map_err(|e| ctx.not_written(e))?;
+        out.set_len(n).map_err(|e| ctx.not_written(e))?;
+        *dirty = None;
+    }
+    let mut out = open(ctx)?;
+    let before = out.metadata().map_err(|e| ctx.not_written(e))?.len();
+    let res = match ctx.pump(from, &mut out) {
+        Ok(n) if n < size => Err(PumpError::Io(io::ErrorKind::UnexpectedEof.into())),
+        Ok(_) => {
+            // The library closes the file whatever comes then.
+            let res = ctx.close(out, None, None);
+            if res.is_err() && back(to, before).is_err() {
+                *dirty = Some(before);
+            }
+            return res;
+        }
+        Err(e) => Err(e),
+    };
+    if out.set_len(before).is_err() {
+        *dirty = Some(before);
     }
     res
+}
+
+/// Takes back what was added.
+fn back(file: &Path, size: u64) -> io::Result<()> {
+    fs::OpenOptions::new().write(true).open(file)?.set_len(size)
 }
 
 fn fixed() -> io::Error {
@@ -2707,9 +2992,9 @@ fn delete_item(
 fn delete_file(ctx: &mut Ctx, path: &Path, size: u64, wiped: bool) -> Result<bool, Cancelled> {
     ctx.start_file(path, Path::new(""), size);
     if !wiped {
-        let done = ctx.attempt_io(path, || fsutil::remove_file(path))?;
+        let done = remove(ctx, path)?;
         ctx.finish_file();
-        return Ok(done.is_some());
+        return Ok(done);
     }
     let done = ctx.attempt(path, |ctx| {
         ctx.restart_file();
@@ -2822,19 +3107,21 @@ fn split(ctx: &mut Ctx, file: &Path, dest: &Path, part: u64) -> Result<(), Cance
             )));
         }
         ctx.set_totals(size.div_ceil(part), size);
-        fs::create_dir_all(dest).map_err(io)?;
+        ctx.writes(dest);
+        fs::create_dir_all(dest).map_err(|e| ctx.not_written(e))?;
         let mut crc = crc32fast::Hasher::new();
         for n in 1..=size.div_ceil(part) {
             let path = part_name(&base, n);
             let len = part.min(size - (n - 1) * part);
             ctx.start_file(file, &path, len);
+            ctx.writes(&path);
             // create_new: never overwrite somebody's files silently.
             let mut out =
-                fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(io)?;
+                fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| ctx.not_written(e))?;
             made.push(path);
             let mut data = HashRead { inner: (&mut src).take(len), crc: &mut crc };
             ctx.pump(&mut data, &mut out)?;
-            out.flush().map_err(io)?;
+            ctx.close(out, None, None)?;
             ctx.finish_file();
         }
         let text = format!(
@@ -2844,16 +3131,25 @@ fn split(ctx: &mut Ctx, file: &Path, dest: &Path, part: u64) -> Result<(), Cance
         );
         let mut crc_path = base.clone().into_os_string();
         crc_path.push(".crc");
-        fs::write(crc_path, text).map_err(io)
+        ctx.writes(Path::new(&crc_path));
+        fs::write(crc_path, text).map_err(|e| ctx.not_written(e))
     })();
     if let Err(e) = res {
-        for p in made {
-            let _ = fs::remove_file(p);
+        // Without a connection they stay. Their names are usual ones, so it would not be
+        // safe to delete them later.
+        for p in made.iter().rev() {
+            let Err(e) = fs::remove_file(p) else { continue };
+            if !fs::is_missing(p) {
+                ctx.note(format!("{}: {}", tr("An unfinished copy could not be deleted"), fs::show(p)));
+            }
+            if fs::is_lost(&e) {
+                break;
+            }
         }
         return match e {
             PumpError::Cancelled => Err(Cancelled),
             PumpError::Io(e) => {
-                ctx.fail(file, &e);
+                ctx.fail_either(file, &e);
                 Ok(())
             }
         };
@@ -2937,7 +3233,8 @@ fn combine(ctx: &mut Ctx, first: &Path, target: &Path) -> Result<(), Cancelled> 
             return wrong(io::ErrorKind::InvalidData, tr("The size does not match, parts are missing or damaged"));
         }
         ctx.set_totals(parts.len() as u64, total);
-        let mut out = fs::OpenOptions::new().write(true).create_new(true).open(&new).map_err(io)?;
+        ctx.writes(target);
+        let mut out = fs::OpenOptions::new().write(true).create_new(true).open(&new).map_err(|e| ctx.not_written(e))?;
         let mut crc = crc32fast::Hasher::new();
         for p in &parts {
             let f = File::open(p).map_err(io)?;
@@ -2945,7 +3242,7 @@ fn combine(ctx: &mut Ctx, first: &Path, target: &Path) -> Result<(), Cancelled> 
             ctx.pump(&mut HashRead { inner: f, crc: &mut crc }, &mut out)?;
             ctx.finish_file();
         }
-        out.flush().map_err(io)?;
+        ctx.close(out, None, None)?;
         if expected.is_some_and(|e| e != crc.finalize()) {
             return wrong(io::ErrorKind::InvalidData, tr("The checksum does not match, the parts are damaged"));
         }
@@ -2954,17 +3251,17 @@ fn combine(ctx: &mut Ctx, first: &Path, target: &Path) -> Result<(), Cancelled> 
     match res {
         Ok(verified) => {
             // Only what is complete gets the name.
-            if ctx.settle(&FileInfo::new(first, Thing::File, total, None), &new, target, None)?.is_some() && !verified {
+            if ctx.settle(&FileInfo::new(first, Thing::File, total, None), &new, target, None, total)?.is_some() && !verified {
                 ctx.note(tr("The result is not verified: there is no .crc file with a checksum. A missing last part cannot be noticed."));
             }
             Ok(())
         }
         Err(e) => {
-            let _ = fs::remove_file(&new);
+            ctx.discard(&new);
             match e {
                 PumpError::Cancelled => Err(Cancelled),
                 PumpError::Io(e) => {
-                    ctx.fail(first, &e);
+                    ctx.fail_either(first, &e);
                     Ok(())
                 }
             }
@@ -3163,18 +3460,30 @@ fn change_attrs(ctx: &mut Ctx, path: &Path, change: &AttrChange) -> Result<(), C
     Ok(())
 }
 
-/// Only the contents, into a new file. Nothing is left of it after a failure.
-pub(crate) fn copy_streams(ctx: &mut Ctx, src: &Path, to: &Path) -> Result<(), PumpError> {
+/// The contents, into a new file. Nothing is left of it after a failure, if it was not
+/// the connection that failed. For another computer `like` has the mode and the time.
+pub(crate) fn copy_streams(ctx: &mut Ctx, src: &Path, to: &Path, like: Option<&fs::Metadata>) -> Result<(), PumpError> {
     let mut from = File::open(src).map_err(PumpError::Io)?;
-    let mut out = fs::OpenOptions::new().write(true).create_new(true).open(to).map_err(PumpError::Io)?;
-    let done = out.expect(&from).map_err(PumpError::Io).and_then(|()| {
-        ctx.pump(&mut from, &mut out)?;
-        // The errors of the last parts come only now.
-        out.flush().map_err(PumpError::Io)
+    let mut out = match fs::OpenOptions::new().write(true).create_new(true).open(to) {
+        Ok(f) => f,
+        Err(e) => return Err(ctx.not_written(e)),
+    };
+    let done = match out.expect(&from) {
+        Ok(()) => ctx.pump(&mut from, &mut out),
+        Err(e) => Err(ctx.not_written(e)),
+    };
+    let done = done.and_then(|n| {
+        // The other side may end it too early.
+        if fs::is_remote(src) && like.is_some_and(|m| n < m.len()) && fs::metadata(src).map_err(PumpError::Io)?.len() > n {
+            return Err(PumpError::Io(io::ErrorKind::UnexpectedEof.into()));
+        }
+        ctx.close(out, like.and_then(|m| m.mode()), like.and_then(|m| m.modified().ok()))
     });
-    drop(out);
-    if done.is_err() {
-        let _ = fs::remove_file(to);
+    match &done {
+        // The user does not have to wait for another connection.
+        Err(PumpError::Io(e)) if fs::is_lost(e) => {}
+        Err(_) => drop(fs::remove_file(to)),
+        Ok(()) => {}
     }
     done
 }

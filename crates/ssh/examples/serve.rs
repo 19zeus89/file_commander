@@ -1,15 +1,20 @@
 //! Shows a directory as a computer, only for checks of the program by hand:
-//! `serve DIR PORT [SFTP-SERVER]`. The name is "tester", the password
-//! "only for tests". Enter breaks all connections, another Enter starts again.
+//! `serve DIR PORT [--read-only] [--lazy=MB] [SFTP-SERVER]`. The name is "tester", the
+//! password "only for tests". Enter breaks all connections, another Enter starts again.
+//! A lazy server says at once that it has written something, but writes only so many MB
+//! in a second.
 
 use commander_ssh::testing::{Options, TestServer};
 use std::path::PathBuf;
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (flags, args): (Vec<String>, Vec<String>) = std::env::args().skip(1).partition(|a| a.starts_with("--"));
     let mut options = Options::new(&PathBuf::from(&args[0]));
     options.port = args[1].parse().expect("a port");
     options.program = args.get(2).map(PathBuf::from);
+    options.read_only = flags.iter().any(|f| f == "--read-only");
+    let lazy = flags.iter().find_map(|f| f.strip_prefix("--lazy="));
+    options.lazy = lazy.map(|n| n.parse::<u64>().expect("a number") << 20);
     loop {
         let server = TestServer::start(options.clone());
         println!("127.0.0.1:{} {}", server.port, server.fingerprint);

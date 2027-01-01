@@ -1,13 +1,15 @@
 //! Files of the computers. Paths and names are bytes: the other side does not
 //! have to use UTF-8.
 
-use crate::{link, runtime, Link, Live, Problem};
+use crate::{link, lock, runtime, Chore, Link, Live, Problem};
 use russh_sftp::client::error::Error;
 use russh_sftp::client::fs::File as Inner;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use std::fmt;
 use std::future::Future;
 use std::io::{self, SeekFrom};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -54,6 +56,45 @@ pub struct Item {
     pub target: Option<Stat>,
 }
 
+/// What the server has said about a refusal, in its own words. It is inside of an
+/// [`io::Error`], see [`said`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Said(String);
+
+impl fmt::Display for Said {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Said {}
+
+pub fn said(e: &io::Error) -> Option<&str> {
+    e.get_ref()?.downcast_ref::<Said>().map(|s| s.0.as_str())
+}
+
+/// The protocol has one code for almost everything; what it is stands only in the text.
+fn refusal(text: String) -> io::Error {
+    use io::ErrorKind as K;
+    let low = text.to_lowercase();
+    // "open /a/b: read-only file system"
+    let what = low.rsplit(": ").next().unwrap_or_default();
+    let known = [
+        ("read-only", K::ReadOnlyFilesystem),
+        ("read only", K::ReadOnlyFilesystem),
+        ("write protect", K::ReadOnlyFilesystem),
+        ("no space", K::StorageFull),
+        ("not enough space", K::StorageFull),
+        ("disk full", K::StorageFull),
+        ("quota", K::QuotaExceeded),
+        ("permission denied", K::PermissionDenied),
+        ("access is denied", K::PermissionDenied),
+        ("name too long", K::InvalidFilename),
+    ];
+    let kind = known.iter().find(|k| what.contains(k.0)).map_or(K::Other, |k| k.1);
+    io::Error::new(kind, Said(text))
+}
+
 /// Runs a request. A connection that is gone is told from a refusal.
 fn call<T, F>(name: &str, request: impl FnOnce(Arc<Live>) -> F) -> io::Result<T>
 where
@@ -65,24 +106,35 @@ where
 }
 
 fn readable(link: &Arc<Link>, live: &Arc<Live>, e: Error) -> io::Error {
+    // The channel is closed, or nobody answers any more.
+    if is_lost(&e) {
+        link.lose(live);
+        return Problem::Lost.into();
+    }
     match e {
         Error::Status(s) => match s.status_code {
             StatusCode::NoSuchFile => io::ErrorKind::NotFound.into(),
             StatusCode::PermissionDenied => io::ErrorKind::PermissionDenied.into(),
             StatusCode::OpUnsupported => io::ErrorKind::Unsupported.into(),
-            StatusCode::NoConnection | StatusCode::ConnectionLost => {
-                link.lose(live);
-                Problem::Lost.into()
-            }
-            _ => io::Error::other(s.error_message),
+            _ => refusal(s.error_message),
         },
-        // The channel is closed, or nobody answers any more.
-        Error::IO(_) | Error::UnexpectedBehavior(_) | Error::Timeout => {
-            link.lose(live);
-            Problem::Lost.into()
-        }
         e => io::Error::other(e.to_string()),
     }
+}
+
+/// The same for an error of an open file.
+fn explain(link: &Arc<Link>, live: &Arc<Live>, e: io::Error) -> io::Error {
+    match e.downcast::<Error>() {
+        Ok(e) => readable(link, live, e),
+        // The library gives only the text then.
+        Err(e) if e.kind() == io::ErrorKind::Other && said(&e).is_none() => refusal(e.to_string()),
+        Err(e) => e,
+    }
+}
+
+/// What is there does not have to be what was written.
+fn is_special(path: &[u8]) -> bool {
+    [&b"/proc/"[..], b"/sys/", b"/dev/"].iter().any(|d| path.starts_with(d))
 }
 
 pub fn stat(name: &str, path: &[u8]) -> io::Result<Stat> {
@@ -146,6 +198,7 @@ pub fn remove_file(name: &str, path: &[u8]) -> io::Result<()> {
 
 /// Replaces an existing file, as everywhere else in Rust.
 pub fn rename(name: &str, from: &[u8], to: &[u8]) -> io::Result<()> {
+    let link = link(name)?;
     call(name, |l| async move {
         if l.sftp.posix_rename(from, to).await? {
             return Ok(());
@@ -156,7 +209,7 @@ pub fn rename(name: &str, from: &[u8], to: &[u8]) -> io::Result<()> {
         };
         // The old protocol refuses if there is such a file.
         match l.sftp.symlink_metadata(to).await {
-            Ok(a) if !a.is_dir() && from != to => replace(&l.sftp, from, to).await,
+            Ok(a) if !a.is_dir() && from != to => replace(&link, &l.sftp, from, to).await,
             _ => Err(first),
         }
     })
@@ -167,13 +220,48 @@ fn same_letters(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// The old file is put aside first, so that it is not lost when this fails.
-async fn replace(sftp: &SftpSession, from: &[u8], to: &[u8]) -> Result<(), Error> {
-    let aside = [to, format!(".{}.old", std::process::id()).as_bytes()].concat();
-    sftp.rename(to, &aside).await?;
+async fn replace(link: &Link, sftp: &SftpSession, from: &[u8], to: &[u8]) -> Result<(), Error> {
+    let old = [to, format!(".{}.old", std::process::id()).as_bytes()].concat();
+    let res = put_instead(sftp, from, to, &old).await;
+    // The connection has ended on the way, so the rest is done by the next one.
+    if res.as_ref().is_err_and(is_lost) {
+        link.later(Chore::Aside { old, path: to.to_vec() });
+    }
+    res
+}
+
+fn is_lost(e: &Error) -> bool {
+    match e {
+        Error::Status(s) => matches!(s.status_code, StatusCode::NoConnection | StatusCode::ConnectionLost),
+        Error::IO(_) | Error::UnexpectedBehavior(_) | Error::Timeout => true,
+        _ => false,
+    }
+}
+
+/// Whether this does not have to be tried once more.
+pub(crate) async fn tidy(sftp: &SftpSession, chore: &Chore) -> bool {
+    let gone = |r: Result<(), Error>| match r {
+        Ok(()) => true,
+        Err(Error::Status(s)) => matches!(s.status_code, StatusCode::NoSuchFile | StatusCode::PermissionDenied),
+        Err(_) => false,
+    };
+    match chore {
+        Chore::Remove(path) => gone(sftp.remove_file(path).await),
+        Chore::Aside { old, path } => match sftp.symlink_metadata(path).await {
+            // The new one has got the name, only nobody has told it.
+            Ok(_) => gone(sftp.remove_file(old).await),
+            Err(Error::Status(s)) if s.status_code == StatusCode::NoSuchFile => gone(sftp.rename(old, path).await),
+            Err(_) => false,
+        },
+    }
+}
+
+async fn put_instead(sftp: &SftpSession, from: &[u8], to: &[u8], aside: &[u8]) -> Result<(), Error> {
+    sftp.rename(to, aside).await?;
     match sftp.rename(from, to).await {
-        Ok(()) => sftp.remove_file(&aside).await,
+        Ok(()) => sftp.remove_file(aside).await,
         Err(e) => {
-            let back = sftp.rename(&aside, to).await;
+            let back = sftp.rename(aside, to).await;
             // It was gone together with the old one and is there again with it: for a
             // computer that does not tell `a` from `A` they are one file.
             let gone = matches!(&e, Error::Status(s) if s.status_code == StatusCode::NoSuchFile);
@@ -219,11 +307,39 @@ pub struct Mode {
 }
 
 /// An open file. Several parts are read and written at once, so the errors of
-/// writing may come later: [`File::flush`] tells the last ones.
+/// writing may come later. Only [`File::close`] tells that the server has all of it.
 pub struct File {
     inner: Inner,
     link: Arc<Link>,
     live: Arc<Live>,
+    path: Vec<u8>,
+    /// Where the next byte goes.
+    at: u64,
+    /// How long the file has to be after what was written, at least or exactly.
+    size: AtomicU64,
+    exact: bool,
+}
+
+/// The server gets more time as long as a file is being closed.
+struct Patience(Arc<Live>);
+
+impl Patience {
+    fn new(live: &Arc<Live>) -> Patience {
+        let mut n = lock(&live.closing);
+        *n += 1;
+        live.sftp.set_timeout(crate::ANSWER_AT_END);
+        Patience(live.clone())
+    }
+}
+
+impl Drop for Patience {
+    fn drop(&mut self) {
+        let mut n = lock(&self.0.closing);
+        *n -= 1;
+        if *n == 0 {
+            self.0.sftp.set_timeout(crate::ANSWER);
+        }
+    }
 }
 
 impl File {
@@ -241,40 +357,104 @@ impl File {
         let live = link.reach()?;
         let inner = runtime().block_on(async {
             let mut f = live.sftp.open_with_flags(path, flags).await?;
-            if mode.append {
-                // Not every server minds the flag.
-                f.seek(SeekFrom::End(0)).await?;
-            }
-            Ok(f)
+            // Not every server minds the flag.
+            let at = if mode.append { f.seek(SeekFrom::End(0)).await? } else { 0 };
+            Ok((f, at))
         });
         match inner {
-            Ok(inner) => Ok(File { inner, link, live }),
+            Ok((inner, at)) => Ok(File {
+                inner,
+                link,
+                live,
+                path: path.to_vec(),
+                at,
+                size: AtomicU64::new(at),
+                exact: mode.truncate || mode.create_new,
+            }),
             Err(e) => Err(readable(&link, &live, e)),
         }
     }
 
     fn run<T>(&mut self, f: impl AsyncFnOnce(&mut Inner) -> io::Result<T>) -> io::Result<T> {
-        runtime().block_on(f(&mut self.inner)).map_err(|e| match e.downcast::<Error>() {
-            Ok(e) => readable(&self.link, &self.live, e),
-            Err(e) => e,
-        })
+        let res = runtime().block_on(f(&mut self.inner));
+        res.map_err(|e| explain(&self.link, &self.live, e))
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.run(async |f| f.read(buf).await)
+        let n = self.run(async |f| f.read(buf).await)?;
+        self.at += n as u64;
+        Ok(n)
     }
 
     pub fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.run(async |f| f.write(buf).await)
+        let n = self.run(async |f| f.write(buf).await)?;
+        self.at += n as u64;
+        self.size.fetch_max(self.at, Ordering::Relaxed);
+        Ok(n)
     }
 
-    /// Waits until everything is written.
+    /// Waits until the server says that everything is written. It may still lose it,
+    /// see [`File::close`].
     pub fn flush(&mut self) -> io::Result<()> {
         self.run(async |f| f.flush().await)
     }
 
+    /// Waits until the server has closed the file and looks whether all of it is there.
+    /// Some servers write much later than they say, and what they have when the
+    /// connection ends looks like a whole file. `go_on` is asked again and again; the
+    /// waiting ends with an error if it does not want to. The mode and the time are set
+    /// at the end, if the server lets it do.
+    pub fn close(
+        mut self,
+        mode: Option<u32>,
+        modified: Option<SystemTime>,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> io::Result<()> {
+        let _patience = Patience::new(&self.live);
+        let (live, path) = (self.live.clone(), self.path.clone());
+        let (size, exact) = (self.size.load(Ordering::Relaxed), self.exact);
+        let inner = &mut self.inner;
+        let work = async move {
+            inner.flush().await?;
+            inner.shutdown().await?;
+            // Both at once.
+            let change = (mode.is_some() || modified.is_some()).then(|| {
+                let (live, path) = (live.clone(), path.clone());
+                tokio::spawn(async move { live.sftp.set_metadata(path, changes(mode, modified)).await })
+            });
+            let now = live.sftp.metadata(path.clone()).await;
+            if let Some(c) = change {
+                let _ = c.await;
+            }
+            let now = match now {
+                Ok(a) => a.size.filter(|_| !is_special(&path)),
+                // It takes files, but does not show them.
+                Err(Error::Status(s)) if matches!(s.status_code, StatusCode::PermissionDenied | StatusCode::OpUnsupported) => None,
+                Err(e) => return Err(e.into()),
+            };
+            match now {
+                Some(n) if n < size || exact && n != size => {
+                    Err(io::Error::new(io::ErrorKind::UnexpectedEof, Said(String::new())))
+                }
+                _ => Ok(()),
+            }
+        };
+        let res = runtime().block_on(async {
+            let mut work = std::pin::pin!(work);
+            loop {
+                match tokio::time::timeout(Duration::from_millis(100), &mut work).await {
+                    Ok(r) => return r,
+                    Err(_) if go_on() => {}
+                    Err(_) => return Err(io::ErrorKind::Interrupted.into()),
+                }
+            }
+        });
+        res.map_err(|e| explain(&self.link, &self.live, e))
+    }
+
     pub fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        self.run(async |f| f.seek(to).await)
+        self.at = self.run(async |f| f.seek(to).await)?;
+        Ok(self.at)
     }
 
     pub fn stat(&self) -> io::Result<Stat> {
@@ -283,7 +463,9 @@ impl File {
     }
 
     pub fn set_len(&self, size: u64) -> io::Result<()> {
-        self.set(FileAttributes { size: Some(size), ..FileAttributes::empty() })
+        self.set(FileAttributes { size: Some(size), ..FileAttributes::empty() })?;
+        self.size.store(size, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn set_stat(&self, mode: Option<u32>, modified: Option<SystemTime>) -> io::Result<()> {

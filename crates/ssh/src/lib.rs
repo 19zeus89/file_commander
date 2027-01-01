@@ -151,6 +151,10 @@ pub struct Given {
 }
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// Seconds for the answer to a request. A line that is dead is noticed earlier.
+const ANSWER: u64 = 30;
+/// The same for the end of a file: the server may have to write a lot before it answers.
+const ANSWER_AT_END: u64 = 3600;
 /// After a failure the files that wait for the same computer fail at once.
 const PAUSE: Duration = Duration::from_secs(4);
 
@@ -159,6 +163,17 @@ pub(crate) struct Live {
     pub sftp: SftpSession,
     /// The home directory.
     pub home: Vec<u8>,
+    /// How many files are being closed, see [`File::close`].
+    pub closing: Mutex<u32>,
+}
+
+/// What has to be put in order when the computer is reached again.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Chore {
+    /// Nobody needs this file.
+    Remove(Vec<u8>),
+    /// The old file is put aside until the new one has its name.
+    Aside { old: Vec<u8>, path: Vec<u8> },
 }
 
 #[derive(Default)]
@@ -168,6 +183,7 @@ struct State {
     /// The one that worked, until the program ends.
     secret: Option<String>,
     failed: Option<(Instant, Problem)>,
+    chores: Vec<Chore>,
 }
 
 pub(crate) struct Link {
@@ -268,6 +284,48 @@ pub fn try_again() {
     }
 }
 
+/// Deletes an unfinished file, now or when the computer is reached again. Tells
+/// whether it is gone already.
+pub fn remove_soon(name: &str, path: &[u8]) -> bool {
+    let Ok(link) = link(name) else { return false };
+    let chore = Chore::Remove(path.to_vec());
+    let first = lock(&link.state).chores.is_empty();
+    link.later(chore.clone());
+    // The computer may be there again. Nobody waits long for it, and only once for all files.
+    if !first {
+        return false;
+    }
+    lock(&link.state).failed = None;
+    let (tell, done) = std::sync::mpsc::channel();
+    let l = link.clone();
+    std::thread::spawn(move || {
+        if let Ok(live) = l.reach() {
+            l.tidy(&live);
+        }
+        let _ = tell.send(());
+    });
+    let _ = done.recv_timeout(Duration::from_secs(3));
+    let waits = lock(&link.state).chores.contains(&chore);
+    !waits
+}
+
+/// Where the old version of a file is, if the connection was lost while it was replaced.
+/// It gets its name back when the computer is reached again.
+pub fn put_aside(name: &str, file: &[u8]) -> Option<Vec<u8>> {
+    let link = link(name).ok()?;
+    let find = |state: &State| state.chores.iter().find_map(|c| match c {
+        Chore::Aside { old, path } if path == file => Some(old.clone()),
+        _ => None,
+    });
+    find(&lock(&link.state))?;
+    // Another file may have found the computer again.
+    if let Some(live) = link.live() {
+        link.tidy(&live);
+    }
+    let still = find(&lock(&link.state));
+    still
+}
+
 pub fn disconnect(name: &str) {
     if let Ok(link) = link(name) {
         link.close(Status::Offline);
@@ -318,6 +376,9 @@ impl Link {
         self.tell(Status::Connecting);
         let secret = secret.or_else(|| login::kept_secret(&self.server));
         let result = login::connect(&self.server, secret.as_deref(), given.trust.as_deref());
+        if let Ok(live) = &result {
+            self.tidy(live);
+        }
         let status = {
             let mut state = lock(&self.state);
             match &result {
@@ -347,6 +408,23 @@ impl Link {
         }
         self.tell(status);
         result
+    }
+
+    pub(crate) fn later(&self, chore: Chore) {
+        let mut state = lock(&self.state);
+        if !state.chores.contains(&chore) {
+            state.chores.push(chore);
+        }
+    }
+
+    /// Does what could not be done when the connection was lost.
+    fn tidy(&self, live: &Arc<Live>) {
+        let chores = lock(&self.state).chores.clone();
+        for c in chores {
+            if runtime().block_on(files::tidy(&live.sftp, &c)) {
+                lock(&self.state).chores.retain(|o| *o != c);
+            }
+        }
     }
 
     /// Tells when the connection ends by itself.

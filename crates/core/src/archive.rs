@@ -992,7 +992,8 @@ pub fn extract(
                 set_password(file, &pass);
             }
             Err(Fail::Io(e)) => {
-                ctx.fail(file, &in_archive(name_of(file), e));
+                let e = if ctx.is_written() { e } else { in_archive(name_of(file), e) };
+                ctx.fail_either(file, &e);
                 return Ok(());
             }
         }
@@ -1100,7 +1101,7 @@ fn extract_once(
 ) -> Result<(), Fail> {
     let (files, bytes) = index(file)?.stats(picks);
     ctx.set_totals(files, bytes);
-    fs::create_dir_all(dest)?;
+    make_folder(ctx, dest)?;
     let base = if base.is_empty() { String::new() } else { format!("{base}/") };
     let mut inside = Inside::new(dest)?;
     let names = names(file);
@@ -1155,7 +1156,7 @@ fn extract_once(
                 let size = (!is_dir).then(|| zip.by_index_raw(i).map_or(0, |f| f.size()));
                 let Some(target) = place(ctx, &path, size)? else { continue };
                 if is_dir {
-                    fs::create_dir_all(&target)?;
+                    make_folder(ctx, &target)?;
                     continue;
                 }
                 let f = if encrypted {
@@ -1179,7 +1180,7 @@ fn extract_once(
                     let size = (!e.is_directory()).then(|| e.size());
                     let Some(target) = place(ctx, &path, size)? else { return Ok(()) };
                     if e.is_directory() {
-                        fs::create_dir_all(&target)?;
+                        make_folder(ctx, &target)?;
                         return Ok(());
                     }
                     let time = e.has_last_modified_date.then(|| e.last_modified_date().into());
@@ -1207,7 +1208,7 @@ fn extract_once(
                 let size = (!ty.is_dir()).then(|| h.size().unwrap_or(0));
                 let Some(target) = place(ctx, &path, size)? else { continue };
                 if ty.is_dir() {
-                    fs::create_dir_all(&target)?;
+                    make_folder(ctx, &target)?;
                 } else if ty.is_file() {
                     let time = h.mtime().ok().map(unix_time);
                     write(ctx, &path, &target, h.size().map_err(broken)?, time, h.mode().ok(), &mut Packed(e, "TAR"))?;
@@ -1243,7 +1244,7 @@ fn extract_once(
                     ctx.check()?;
                     let Some(target) = place(ctx, &item.path, (!item.is_dir).then_some(item.size))? else { return Ok(()) };
                     if item.is_dir {
-                        fs::create_dir_all(&target)?;
+                        make_folder(ctx, &target)?;
                     } else if let Some(to) = &p.link {
                         links.push((target, PathBuf::from(to)));
                     } else {
@@ -1324,7 +1325,10 @@ fn make_link(ctx: &mut Ctx, at: &Path, to: &Path) -> Result<(), Cancelled> {
         std::os::unix::fs::symlink(to, &at)
     } else {
         let new = fsutil::aside(&at);
-        std::os::unix::fs::symlink(to, &new).and_then(|()| ctx.settle(&source, &new, &at, seen).map(|_| ()).map_err(io::Error::other))
+        std::os::unix::fs::symlink(to, &new).and_then(|()| {
+            let size = fs::symlink_metadata(&new)?.len();
+            ctx.settle(&source, &new, &at, seen, size).map(|_| ()).map_err(io::Error::other)
+        })
     };
     if let Err(e) = made {
         ctx.fail(&at, &e);
@@ -1338,6 +1342,11 @@ fn make_link(ctx: &mut Ctx, at: &Path, _: &Path) -> Result<(), Cancelled> {
     Ok(())
 }
 
+fn make_folder(ctx: &mut Ctx, dir: &Path) -> Result<(), Fail> {
+    ctx.writes(dir);
+    Ok(fs::create_dir_all(dir).map_err(|e| ctx.not_written(e))?)
+}
+
 /// Tells where the file is now, `None` if it was left out or added to another one.
 fn write_item(
     ctx: &mut Ctx,
@@ -1349,7 +1358,7 @@ fn write_item(
     data: &mut dyn Read,
 ) -> Result<Option<PathBuf>, Fail> {
     if let Some(dir) = target.parent() {
-        fs::create_dir_all(dir)?;
+        make_folder(ctx, dir)?;
     }
     ctx.start_file(Path::new(from), target, size);
     let source = FileInfo::packed(from, Thing::File, size, time);
@@ -1362,45 +1371,52 @@ fn write_item(
         }
     };
     let (_taken, _) = busy::take(ctx, &target)?;
+    ctx.writes(&target);
     if append {
-        let mut out = File::options().append(true).open(&target)?;
-        let before = out.metadata()?.len();
-        if let Err(e) = ctx.pump(data, &mut out).map_err(Fail::from).and_then(|()| Ok(out.flush()?)) {
-            let _ = out.set_len(before);
-            return Err(e);
-        }
+        let mut dirty = None;
+        let done = ops::append(ctx, data, 0, &target, &mut dirty);
+        ctx.tell_dirty(&target, dirty);
+        done?;
         ctx.finish_file();
         return Ok(None);
     }
     // An old file stays until the new one is complete.
     let create = |path: &Path| File::options().write(true).create_new(true).open(path);
-    let (mut out, new) = match seen.is_none().then(|| create(&target)) {
+    // On another computer a part of a file looks like the whole one if the connection ends.
+    let direct = seen.is_none() && !fs::is_computer(&target);
+    let (mut out, new) = match direct.then(|| create(&target)) {
         Some(Ok(f)) => (f, target.clone()),
-        Some(Err(e)) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
+        Some(Err(e)) if e.kind() != io::ErrorKind::AlreadyExists => return Err(ctx.not_written(e).into()),
         _ => {
             let new = fsutil::aside(&target);
-            (create(&new)?, new)
+            (create(&new).map_err(|e| ctx.not_written(e))?, new)
         }
     };
-    let res = (|| -> Result<(), Fail> {
-        ctx.pump(data, &mut out)?;
-        out.flush()?;
-        if let Some(t) = time {
-            let _ = out.set_modified(t);
+    let mode = plain(mode);
+    let res = (|| -> Result<u64, Fail> {
+        let n = ctx.pump(data, &mut out)?;
+        if !fs::is_computer(&new) {
+            out.flush().map_err(|e| ctx.not_written(e))?;
+            if let Some(t) = time {
+                let _ = out.set_modified(t);
+            }
         }
-        Ok(())
+        ctx.close(out, mode, time)?;
+        Ok(n)
     })();
-    drop(out);
-    if let Err(e) = res {
-        // Half of a file is worse than none.
-        let _ = fs::remove_file(&new);
-        return Err(e);
-    }
+    let written = match res {
+        Ok(n) => n,
+        Err(e) => {
+            // Half of a file is worse than none.
+            ctx.discard(&new);
+            return Err(e);
+        }
+    };
     if mode.is_none() && seen.is_some() {
         fsutil::keep_mode(&target, &new);
     }
     set_mode(&new, mode);
-    if new != target && ctx.settle(&source, &new, &target, seen)?.is_none() {
+    if new != target && ctx.settle(&source, &new, &target, seen, written)?.is_none() {
         ctx.skip_file(0);
         return Ok(None);
     }
@@ -1408,15 +1424,18 @@ fn write_item(
     Ok(Some(target))
 }
 
+/// Never restore setuid bits from an archive. Some programs write no rights at all.
+fn plain(mode: Option<u32>) -> Option<u32> {
+    mode.map(|m| m & 0o777).filter(|m| *m != 0)
+}
+
+/// Another computer has got it with the end of the file.
 fn set_mode(target: &Path, mode: Option<u32>) {
-    // Never restore setuid bits from an archive. Some programs write no rights at all.
-    let Some(mode) = mode.map(|m| m & 0o777).filter(|m| *m != 0) else { return };
-    if fs::is_remote(target) {
-        let _ = fs::set_mode(target, mode);
-        return;
-    }
     #[cfg(unix)]
-    let _ = fs::set_permissions(target, std::os::unix::fs::PermissionsExt::from_mode(mode));
+    if let Some(mode) = mode.filter(|_| !fs::is_remote(target)) {
+        let _ = fs::set_permissions(target, std::os::unix::fs::PermissionsExt::from_mode(mode));
+    }
+    let _ = (target, mode);
 }
 
 /// Which folders come into an archive with the files.
@@ -1935,7 +1954,7 @@ fn replace(
         Ok(())
     });
     if let Err(e) = res {
-        let _ = fs::remove_file(tmp);
+        ctx.discard(tmp);
         if is_cancel(&e) {
             return Err(Cancelled);
         }
@@ -1955,6 +1974,40 @@ fn create(path: &Path) -> io::Result<BufWriter<File>> {
     Ok(BufWriter::new(file))
 }
 
+/// After an error nothing is written any more: the library tries to end the archive even
+/// then, and would tell on the console that this does not work.
+struct Ended<W> {
+    out: W,
+    failed: bool,
+}
+
+impl<W> Ended<W> {
+    fn run<T>(&mut self, instead: T, f: impl FnOnce(&mut W) -> io::Result<T>) -> io::Result<T> {
+        if self.failed {
+            return Ok(instead);
+        }
+        let res = f(&mut self.out);
+        self.failed = res.as_ref().is_err_and(|e| e.kind() != io::ErrorKind::Interrupted);
+        res
+    }
+}
+
+impl<W: Write> Write for Ended<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.run(buf.len(), |w| w.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.run((), |w| w.flush())
+    }
+}
+
+impl<W: Seek> Seek for Ended<W> {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        self.run(0, |w| w.seek(to))
+    }
+}
+
 /// `check`: the new archive is read once more before it takes the place of the old
 /// one or of the files.
 fn write_zip(
@@ -1966,7 +2019,7 @@ fn write_zip(
     opt: &PackOptions,
     check: bool,
 ) -> io::Result<()> {
-    let mut w = zip::ZipWriter::new(create(out)?);
+    let mut w = zip::ZipWriter::new(Ended { out: create(out)?, failed: false });
     let mut opt = opt.clone();
     opt.password = opt.password.filter(|p| !p.is_empty());
     // The files that have to be in the new archive.
@@ -2050,9 +2103,13 @@ fn write_zip(
         added.push((item.name.clone(), data.size, data.hash.finalize()));
         ctx.finish_file();
     }
-    let mut file = w.finish().map_err(zip_err)?.into_inner().map_err(|e| e.into_error())?;
+    let out_file = w.finish().map_err(zip_err)?;
+    if out_file.failed {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    let mut file = out_file.out.into_inner().map_err(|e| e.into_error())?;
     file.sync_all()?;
-    drop(file);
+    close(ctx, file)?;
     #[cfg(test)]
     fsutil::tests::spoil(out, out);
     if check { check_zip(ctx, out, &kept, &added, opt.password.as_deref()) } else { Ok(()) }
@@ -2196,7 +2253,16 @@ fn write_7z(ctx: &mut Ctx, out: &Path, items: &[Source], opt: &PackOptions) -> i
         }
     }
     push_group(ctx, &mut w, &mut group, &mut held, &how)?;
-    w.finish()?.flush()
+    let file = w.finish()?.into_inner().map_err(|e| e.into_error())?;
+    close(ctx, file)
+}
+
+/// The archive has to be complete before it gets its name, see [`File::close`].
+fn close(ctx: &mut Ctx, file: File) -> io::Result<()> {
+    ctx.close(file, None, None).map_err(|e| match e {
+        ops::PumpError::Cancelled => io::Error::other(Cancelled),
+        ops::PumpError::Io(e) => e,
+    })
 }
 
 type SevenZip = sevenz_rust2::ArchiveWriter<BufWriter<File>>;
@@ -2347,7 +2413,8 @@ fn compress(
             w.finish()?;
         }
     }
-    out.flush()
+    let file = out.into_inner().map_err(|e| e.into_error())?;
+    close(ctx, file)
 }
 
 /// Reads everything to check the stored checksums.
@@ -2383,7 +2450,7 @@ pub fn test(ctx: &mut Ctx, file: &Path) -> Result<(), Cancelled> {
                     let res = open_7z(file)?.for_each_entries(|e, data| {
                         ctx.start_file(Path::new(e.name()), Path::new(""), e.size());
                         match ctx.pump(data, &mut sink) {
-                            Ok(()) => {
+                            Ok(_) => {
                                 if !e.is_directory() {
                                     ctx.finish_file();
                                 }
@@ -2421,7 +2488,7 @@ pub fn test(ctx: &mut Ctx, file: &Path) -> Result<(), Cancelled> {
                     let res = each_part(file, format, &|p| !p.item.is_dir && p.link.is_none(), &mut |p, data| {
                         ctx.start_file(Path::new(&p.item.path), Path::new(""), p.item.size);
                         match ctx.pump(data, &mut sink) {
-                            Ok(()) => {
+                            Ok(_) => {
                                 ctx.finish_file();
                                 Ok(true)
                             }
@@ -2447,7 +2514,8 @@ pub fn test(ctx: &mut Ctx, file: &Path) -> Result<(), Cancelled> {
                 set_password(file, &pass);
             }
             Err(Fail::Io(e)) => {
-                ctx.fail(file, &in_archive(name_of(file), e));
+                let e = if ctx.is_written() { e } else { in_archive(name_of(file), e) };
+                ctx.fail_either(file, &e);
                 return Ok(());
             }
         }

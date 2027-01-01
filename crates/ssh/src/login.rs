@@ -61,7 +61,7 @@ pub(crate) fn connect(server: &Server, secret: Option<&str>, trust: Option<&str>
             channel.request_subsystem(true, "sftp").await.map_err(lost)?;
             let config = russh_sftp::client::Config {
                 max_concurrent_writes: 64,
-                request_timeout_secs: 30,
+                request_timeout_secs: crate::ANSWER,
                 ..Default::default()
             };
             let sftp = SftpSession::new_with_config(channel.into_stream(), config).await;
@@ -73,7 +73,7 @@ pub(crate) fn connect(server: &Server, secret: Option<&str>, trust: Option<&str>
             Ok::<_, Problem>((sftp, home))
         };
         let (sftp, home) = limited(open).await??;
-        Ok(Arc::new(Live { handle, sftp, home }))
+        Ok(Arc::new(Live { handle, sftp, home, closing: Default::default() }))
     })
 }
 

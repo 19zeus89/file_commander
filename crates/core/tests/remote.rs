@@ -9,7 +9,7 @@ use commander_core::ops::*;
 use commander_core::search::{Found, Query, Search};
 use commander_core::vfs::{self, Location};
 use commander_core::{fs, fsutil, rename};
-use commander_ssh::testing::{Options, TestServer};
+use commander_ssh::testing::{Hold, Options, Stage, TestServer};
 use commander_ssh::{Given, Server};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -49,6 +49,20 @@ impl Far {
         commander_ssh::connect(name, &given).unwrap();
         drop(list);
         Far { name, server: Some(server), options, dir, here: tempfile::tempdir().unwrap() }
+    }
+
+    /// The server goes down and comes again with these options.
+    fn stop(&mut self) -> u16 {
+        let server = self.server.take().unwrap();
+        let port = server.port;
+        server.stop();
+        port
+    }
+
+    fn start(&mut self, port: u16, change: impl Fn(&mut Options)) {
+        let mut options = Options { port, ..self.options.clone() };
+        change(&mut options);
+        self.server = Some(TestServer::start(options));
     }
 
     /// Of the other computer.
@@ -374,6 +388,392 @@ fn a_connection_lost_in_the_middle() {
         assert!(std::fs::read(real.join("big")).unwrap() == text && !fs::exists(t.here("big")));
         assert_eq!(std::fs::read_dir(&real).unwrap().count(), 1);
     }
+}
+
+fn bytes(n: u32) -> Vec<u8> {
+    (0..n).map(|i| (i * 7 >> 3) as u8 ^ (i >> 11) as u8).collect()
+}
+
+/// What is in a folder of the server besides of the file `big`.
+fn rest(dir: &Path) -> Vec<String> {
+    let names = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+    names.filter(|n| n != "big").collect()
+}
+
+/// Waits for the question about an error and gives this answer until the end.
+fn answer_errors(op: &Op, answer: Answer) -> u32 {
+    let mut asked = 0;
+    while !op.is_finished() {
+        std::thread::sleep(Duration::from_millis(5));
+        if let Some(q) = op.snapshot().question {
+            assert!(matches!(q, Question::Error { .. }) && asked < 3, "{q:?}");
+            asked += 1;
+            op.answer(answer.clone());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    asked
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A server may say that everything is written and go down before it is true. What it has
+/// then must not get the name of the file, and the original must not be deleted.
+#[test]
+fn a_server_that_writes_later_than_it_says() {
+    let mut t = Far::new("lazy");
+    let text = bytes(16 << 20);
+    let real = t.dir.path().join("d");
+    std::fs::create_dir(&real).unwrap();
+    for (moving, old) in [(true, false), (true, true), (false, true)] {
+        std::fs::write(t.here("big"), &text).unwrap();
+        let _ = std::fs::remove_file(real.join("big"));
+        if old {
+            std::fs::write(real.join("big"), "ORIGINAL_VERSION_KEEP").unwrap();
+        }
+        let port = t.stop();
+        t.start(port, |o| o.lazy = Some(12 << 20));
+        commander_ssh::connect("lazy", &Given::default()).unwrap();
+        let op = Op::spawn(copy(t.here("big"), t.far("d"), moving));
+        wait_for("everything is sent", || op.snapshot().bytes_done == text.len() as u64);
+        std::thread::sleep(Duration::from_millis(200));
+        t.stop();
+        wait_for("a question", || op.snapshot().question.is_some());
+        // The server has a part of it, and it is no secret that this is a part.
+        let part = rest(&real);
+        assert_eq!(part.len(), 1, "{part:?}");
+        assert!(std::fs::metadata(real.join(&part[0])).unwrap().len() < text.len() as u64);
+        assert_eq!(std::fs::read(real.join("big")).ok(), old.then(|| b"ORIGINAL_VERSION_KEEP".to_vec()));
+        assert!(std::fs::read(t.here("big")).unwrap() == text);
+        t.start(port, |_| {});
+        assert!(answer_errors(&op, Answer::Retry) > 0);
+        let p = op.wait();
+        assert!(p.errors.is_empty() && p.notes.is_empty(), "{p:?}");
+        let now = std::fs::read(real.join("big")).unwrap();
+        assert!(now == text, "{} of {} bytes, moving: {moving}, old: {old}", now.len(), text.len());
+        assert_eq!(t.here("big").exists(), !moving);
+        assert_eq!(rest(&real), [""; 0]);
+    }
+}
+
+/// The connection ends at a step of a move, and the user tries it again or gives up.
+fn lost_at(name: &'static str, stages: &[Stage]) {
+    let mut t = Far::new(name);
+    let real = t.dir.path().join("d");
+    std::fs::create_dir(&real).unwrap();
+    for &stage in stages {
+        for (size, old, retry) in [(3_000_000, false, true), (3_000_000, true, true), (2_000, false, true), (2_000, true, false), (3_000_000, false, false)] {
+            let about = format!("{stage:?}, {size} bytes, old: {old}, retry: {retry}");
+            let text = bytes(size);
+            std::fs::write(t.here("big"), &text).unwrap();
+            let _ = std::fs::remove_file(real.join("big"));
+            if old {
+                std::fs::write(real.join("big"), "old").unwrap();
+            }
+            // Other programs have such files, too.
+            std::fs::write(real.join(".new1-1.tmp"), "of somebody").unwrap();
+            let hold = Hold::new(stage, 0);
+            let port = t.stop();
+            t.start(port, |o| o.hold = Some(hold.clone()));
+            commander_ssh::connect(name, &Given::default()).unwrap();
+            let op = Op::spawn(copy(t.here("big"), t.far("d"), true));
+            wait_for(&about, || hold.reached() || op.is_finished());
+            assert!(hold.reached(), "{about}: {:?}", op.snapshot());
+            t.stop();
+            wait_for(&about, || op.snapshot().question.is_some());
+            let Some(Question::Error { path, .. }) = op.snapshot().question else { panic!("{about}") };
+            assert_eq!(path, t.far("d/big"), "{about}");
+            assert!(std::fs::read(t.here("big")).unwrap() == text, "{about}");
+            if !retry {
+                assert!(answer_errors(&op, Answer::Cancel) > 0);
+                let p = op.wait();
+                assert!(p.cancelled, "{about}");
+                // Nobody can tell whether it is there. The user gets to know the place.
+                assert!(p.notes[0].contains("An unfinished copy may") && p.notes[0].contains("/d/.new"), "{about}: {p:?}");
+                // This server does not replace a file in one step.
+                let aside = old && matches!(stage, Stage::BeforeRename | Stage::AfterRename);
+                assert_eq!(p.notes.len(), 1 + aside as usize, "{about}: {p:?}");
+                assert!(!aside || p.notes[1].contains("The old file may be here") && p.notes[1].ends_with(".old"), "{p:?}");
+            }
+            t.start(port, |_| {});
+            if retry {
+                answer_errors(&op, Answer::Retry);
+                let p = op.wait();
+                assert!(p.errors.is_empty() && p.notes.is_empty(), "{about}: {p:?}");
+                assert!(!t.here("big").exists(), "{about}");
+                assert!(std::fs::read(real.join("big")).unwrap() == text, "{about}");
+            } else {
+                // The next connection puts everything in order.
+                commander_ssh::connect(name, &Given::default()).unwrap();
+                assert!(std::fs::read(t.here("big")).unwrap() == text, "{about}");
+                let now = std::fs::read(real.join("big")).ok();
+                assert!(now == old.then(|| b"old".to_vec()) || stage == Stage::AfterRename && now.as_ref() == Some(&text), "{about}: {now:?}");
+            }
+            assert_eq!(rest(&real), [".new1-1.tmp"], "{about}");
+        }
+    }
+}
+
+#[test]
+fn a_connection_lost_while_a_file_is_made() {
+    lost_at("steps1", &[Stage::Open, Stage::Opened]);
+}
+
+#[test]
+fn a_connection_lost_while_a_file_is_closed() {
+    lost_at("steps2", &[Stage::Close, Stage::Attributes]);
+}
+
+#[test]
+fn a_connection_lost_while_a_file_gets_its_name() {
+    lost_at("steps3", &[Stage::BeforeRename, Stage::AfterRename]);
+}
+
+/// The file is deleted, only nobody gets to know it. This is no reason for an error.
+#[test]
+fn a_lost_answer_to_a_deletion() {
+    let mut t = Far::new("removed");
+    for moving in [true, false] {
+        put(t.far("d/a"), "text");
+        let hold = Hold::new(Stage::Remove, 0);
+        let port = t.stop();
+        t.start(port, |o| o.hold = Some(hold.clone()));
+        commander_ssh::connect("removed", &Given::default()).unwrap();
+        let op = Op::spawn(match moving {
+            true => copy(t.far("d/a"), t.here(""), true),
+            false => Job::Delete { paths: vec![t.far("d/a")], mode: DeleteMode::Permanent },
+        });
+        wait_for("the deletion", || hold.reached());
+        t.stop();
+        wait_for("a question", || op.snapshot().question.is_some());
+        t.start(port, |_| {});
+        answer_errors(&op, Answer::Retry);
+        let p = op.wait();
+        assert!(p.errors.is_empty() && !p.cancelled, "{p:?}");
+        assert!(!moving || get(&t.here("a")) == "text");
+        assert_eq!(t.there("d/a"), "<NotFound>");
+    }
+}
+
+/// What was added before the connection was lost is not added once more.
+#[test]
+fn a_connection_lost_while_something_is_added() {
+    let mut t = Far::new("append");
+    let text = bytes(20_000_000);
+    std::fs::write(t.here("big"), &text).unwrap();
+    for retry in [true, false] {
+        put(t.far("d/big"), "first ");
+        let op = Op::spawn(Job::Copy {
+            sources: vec![t.here("big")],
+            dest: t.far("d"),
+            rename: None,
+            exists: Exists::Ask,
+            moving: false,
+            options: Default::default(),
+        });
+        wait_for("a question", || matches!(op.snapshot().question, Some(Question::FileExists { append: true, .. })));
+        op.answer(Answer::Append);
+        wait_for("a part", || op.snapshot().bytes_done > 3_000_000);
+        let port = t.stop();
+        wait_for("an error", || matches!(op.snapshot().question, Some(Question::Error { .. })));
+        if !retry {
+            answer_errors(&op, Answer::Cancel);
+            let p = op.wait();
+            assert!(p.notes.len() == 1 && p.notes[0].contains("/d/big"), "{p:?}");
+        }
+        t.start(port, |_| {});
+        if retry {
+            answer_errors(&op, Answer::Retry);
+            let p = op.wait();
+            assert!(p.errors.is_empty() && p.notes.is_empty(), "{p:?}");
+            let now = std::fs::read(t.dir.path().join("d/big")).unwrap();
+            assert!(now == [b"first ", &text[..]].concat(), "{}", now.len());
+        }
+        commander_ssh::connect("append", &Given::default()).unwrap();
+    }
+}
+
+/// Archives, parts of files and saved texts are complete, too, before they get their names.
+#[test]
+fn other_writers_wait_for_a_slow_server() {
+    let mut t = Far::new("writers");
+    // Nothing can make this smaller.
+    let mut n = 1u64;
+    let mut next = || {
+        n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (n >> 56) as u8
+    };
+    let text: Vec<u8> = (0..6 << 20).map(|_| next()).collect();
+    let (src, real) = (t.here("src"), t.dir.path().join("d"));
+    std::fs::create_dir(&src).unwrap();
+    std::fs::create_dir(&real).unwrap();
+    std::fs::write(src.join("big"), &text).unwrap();
+    let pack = |target: PathBuf| Job::Pack {
+        sources: vec![src.join("big")],
+        target,
+        prefix: String::new(),
+        options: PackOptions { level: 0, ..Default::default() },
+        moving: true,
+    };
+    run(Job::Pack { sources: vec![src.clone()], target: t.here("x.zip"), prefix: String::new(), options: PackOptions::default(), moving: false });
+    run(Job::Split { file: src.join("big"), dest: t.here("parts"), part: 2 << 20 });
+    let unpack = Job::Extract { file: t.here("x.zip"), base: "src".into(), picks: vec!["src/big".into()], dest: t.far("d"), exists: Exists::Overwrite, moving: true };
+    let jobs = [
+        ("big", unpack),
+        ("x.zip", pack(t.far("d/x.zip"))),
+        ("x.7z", pack(t.far("d/x.7z"))),
+        ("x.tar", pack(t.far("d/x.tar"))),
+        ("whole", Job::Combine { first: t.here("parts/big.001"), target: t.far("d/whole") }),
+    ];
+    for (name, job) in jobs {
+        std::fs::write(src.join("big"), &text).unwrap();
+        let port = t.stop();
+        t.start(port, |o| o.lazy = Some(3 << 20));
+        commander_ssh::connect("writers", &Given::default()).unwrap();
+        let op = Op::spawn(job);
+        let size = |n: &str| std::fs::metadata(real.join(n)).map_or(0, |m| m.len());
+        wait_for(name, || rest(&real).iter().any(|n| n.starts_with(".new") && size(n) > 1 << 20));
+        t.stop();
+        let p = op.wait();
+        assert!(p.question.is_none() && p.errors.len() == 1 && p.errors[0].contains("/d/"), "{name}: {p:?}");
+        assert!(!p.errors[0].contains("://writers/d/.new"), "{p:?}");
+        assert!(!real.join(name).exists(), "{name}");
+        assert!(std::fs::read(src.join("big")).unwrap() == text, "{name}");
+        assert_eq!(archive::index(&t.here("x.zip")).unwrap().stats(&[]), (1, 6 << 20));
+        t.start(port, |_| {});
+        commander_ssh::connect("writers", &Given::default()).unwrap();
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0, "{name}: {:?}", rest(&real));
+    }
+}
+
+/// The parts have usual names, so they are not deleted some time later.
+#[test]
+fn a_connection_lost_while_a_file_is_split() {
+    let mut t = Far::new("split");
+    std::fs::write(t.here("big"), bytes(40 << 20)).unwrap();
+    put(t.far("d/other"), "other");
+    let op = Op::spawn(Job::Split { file: t.here("big"), dest: t.far("d"), part: 1 << 20 });
+    wait_for("some parts", || op.snapshot().files_done > 3);
+    let port = t.stop();
+    let start = std::time::Instant::now();
+    let p = op.wait();
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert!(p.errors.len() == 1 && p.errors[0].contains("/d/big.0"), "{p:?}");
+    assert!(p.notes.len() == 1 && p.notes[0].contains("could not be deleted: ssh://split/d/big.0"), "{p:?}");
+    t.start(port, |_| {});
+    commander_ssh::connect("split", &Given::default()).unwrap();
+    assert_eq!((get(&t.far("d/other")), fs::read(t.far("d/big.001")).unwrap().len()), ("other".into(), 1 << 20));
+}
+
+/// A server that gives files but does not take any.
+#[test]
+fn a_server_that_allows_only_reading() {
+    let mut t = Far::new("closed");
+    let text = "text ".repeat(100_000);
+    put(t.here("a"), &text);
+    put(t.here("tree/sub/b"), "b");
+    put(t.far("d/old"), "old");
+    put(t.far("d/a"), "before");
+    run(Job::Pack { sources: vec![t.here("a")], target: t.here("x.zip"), prefix: String::new(), options: PackOptions::default(), moving: false });
+    let port = t.stop();
+    t.start(port, |o| o.read_only = true);
+    commander_ssh::connect("closed", &Given::default()).unwrap();
+    let jobs = [
+        ("d/a", copy(t.here("a"), t.far("d"), true)),
+        ("a", copy(t.here("a"), t.far(""), true)),
+        ("d/tree", copy(t.here("tree"), t.far("d"), true)),
+        ("d/a", Job::Extract { file: t.here("x.zip"), base: String::new(), picks: vec![], dest: t.far("d"), exists: Exists::Overwrite, moving: true }),
+        ("d/y.zip", Job::Pack { sources: vec![t.here("a")], target: t.far("d/y.zip"), prefix: String::new(), options: PackOptions::default(), moving: true }),
+        ("d/a.001", Job::Split { file: t.here("a"), dest: t.far("d"), part: 1000 }),
+        ("d/old", Job::Delete { paths: vec![t.far("d/old")], mode: DeleteMode::Permanent }),
+        ("d/old", copy(t.far("d/old"), t.here("new"), true)),
+    ];
+    for (path, job) in jobs {
+        let about = format!("{job:?}");
+        let op = Op::spawn(job);
+        let mut asked = None;
+        while !op.is_finished() {
+            if let Some(Question::Error { path, message }) = op.snapshot().question {
+                asked = Some((path, message));
+                op.answer(Answer::Skip);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let p = op.wait();
+        if let Some((file, message)) = asked {
+            assert_eq!(file, t.far(path), "{about}");
+            assert!(message.starts_with("The server allows only reading\nAnswer of the server: Read-only file system"), "{message}");
+        }
+        assert_eq!(p.errors, [format!("{}: The server allows only reading", fs::show(&t.far(path)))], "{about}");
+        assert!(p.notes.iter().all(|n| !n.contains("unfinished")), "{p:?}");
+        assert_eq!((get(&t.here("a")), t.there("d/a"), t.there("d/old")), (text.clone(), "before".into(), "old".into()), "{about}");
+        assert_eq!(archive::index(&t.here("x.zip")).unwrap().stats(&[]).0, 1);
+    }
+}
+
+/// The same with the program of OpenSSH, if there is one.
+#[test]
+fn the_server_of_openssh() {
+    let places = [r"C:\Program Files\Git\usr\lib\ssh\sftp-server.exe", "/usr/lib/openssh/sftp-server", "/usr/libexec/sftp-server"];
+    let Some(program) = places.iter().map(Path::new).find(|p| p.is_file()) else { return };
+    let mut t = Far::new("openssh");
+    let text = bytes(24 << 20);
+    let real = t.dir.path().join("d");
+    std::fs::create_dir(&real).unwrap();
+    let port = t.stop();
+    t.options.program = Some(program.to_path_buf());
+    for old in [false, true] {
+        for retry in [true, false] {
+            std::fs::write(t.here("big"), &text).unwrap();
+            let _ = std::fs::remove_file(real.join("big"));
+            if old {
+                std::fs::write(real.join("big"), "old").unwrap();
+            }
+            t.start(port, |_| {});
+            commander_ssh::connect("openssh", &Given::default()).unwrap();
+            // The home directory is a real path for this server.
+            let home = String::from_utf8(commander_ssh::start_folder("openssh").unwrap()).unwrap();
+            let far = t.far(&format!("{}/d", home.trim_start_matches('/')));
+            let op = Op::spawn(copy(t.here("big"), far, true));
+            wait_for("a part", || op.snapshot().bytes_done > 8 << 20 || op.is_finished());
+            t.stop();
+            wait_for("a question", || op.snapshot().question.is_some() || op.is_finished());
+            assert_eq!(std::fs::read(real.join("big")).ok(), old.then(|| b"old".to_vec()));
+            if !retry {
+                answer_errors(&op, Answer::Cancel);
+                assert!(op.wait().cancelled);
+            }
+            t.start(port, |_| {});
+            if retry {
+                answer_errors(&op, Answer::Retry);
+                let p = op.wait();
+                assert!(p.errors.is_empty() && p.notes.is_empty(), "{p:?}");
+                assert!(std::fs::read(real.join("big")).unwrap() == text && !t.here("big").exists());
+            } else {
+                commander_ssh::connect("openssh", &Given::default()).unwrap();
+                assert!(std::fs::read(t.here("big")).unwrap() == text);
+                assert_eq!(std::fs::read(real.join("big")).ok(), old.then(|| b"old".to_vec()));
+            }
+            assert_eq!(rest(&real), [""; 0], "old: {old}, retry: {retry}");
+            t.stop();
+        }
+    }
+    t.start(port, |o| o.read_only = true);
+    commander_ssh::connect("openssh", &Given::default()).unwrap();
+    let home = String::from_utf8(commander_ssh::start_folder("openssh").unwrap()).unwrap();
+    let op = Op::spawn(copy(t.here("big"), t.far(&format!("{}/d", home.trim_start_matches('/'))), true));
+    wait_for("a question", || op.snapshot().question.is_some());
+    let Some(Question::Error { path, message }) = op.snapshot().question else { panic!() };
+    assert!(fs::show(&path).ends_with("/d/big") && fs::is_remote(&path), "{path:?} {message}");
+    op.answer(Answer::Skip);
+    assert_eq!(op.wait().errors.len(), 1);
+    println!("{message}");
 }
 
 /// A script can be started after a new version of it has come.

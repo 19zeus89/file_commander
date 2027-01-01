@@ -1013,7 +1013,7 @@ impl App {
                 let new = path.clone();
                 let work = move || match fs::exists(&new) {
                     true => Ok(false),
-                    false => fs::File::options().write(true).create_new(true).open(&new).map(|_| true),
+                    false => fs::File::options().write(true).create_new(true).open(&new).and_then(|f| f.finish()).map(|()| true),
                 };
                 background(work, move |app, made| match made {
                     Err(e) => app.io_error(&path, &e),

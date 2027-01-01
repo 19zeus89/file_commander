@@ -354,6 +354,10 @@ impl Stamp {
         fs::symlink_metadata(path).ok().map(|m| Stamp::new(&m))
     }
 
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
     /// A folder itself, not a link to one.
     pub fn is_dir(&self) -> bool {
         self.dir && !self.link
@@ -370,13 +374,20 @@ pub fn still(path: &Path, seen: Option<&Stamp>) -> bool {
     }
 }
 
+/// The same for the whole run. Programs on several computers may write to one server.
+fn chance() -> u16 {
+    use std::hash::{BuildHasher, RandomState};
+    static ONCE: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| RandomState::new().hash_one(std::process::id()) as u16)
+}
+
 /// A name for something unfinished next to `path`.
 pub fn aside(path: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
     let dir = fs::parent(path).unwrap_or(path);
     loop {
-        let name = format!(".new{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
+        let name = format!(".new{}-{}-{:04x}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed), chance());
         let new = fs::child(dir, &name);
         // Another program with this number may have left one.
         if fs::is_remote(&new) || std::fs::symlink_metadata(&new).is_err() {
@@ -394,7 +405,8 @@ pub fn replace(new: &Path, to: &Path) -> io::Result<()> {
 }
 
 fn put_instead(new: &Path, to: &Path) -> io::Result<()> {
-    let link = is_link(to);
+    // The name belongs to the link itself there.
+    let link = !fs::is_computer(to) && is_link(to);
     let local = !fs::is_remote(new) && !fs::is_remote(to);
     if !link {
         #[cfg(windows)]
@@ -403,6 +415,8 @@ fn put_instead(new: &Path, to: &Path) -> io::Result<()> {
         }
         let first = match fs::rename(new, to) {
             Ok(()) => return Ok(()),
+            // All ways have been tried. If the connection is lost, it may be done already.
+            Err(e) if fs::is_computer(to) => return Err(e),
             Err(e) => e,
         };
         if local {
@@ -534,23 +548,23 @@ pub fn save_if(path: &Path, data: &[u8], check: impl Fn() -> io::Result<()>) -> 
     let mut res = fs::write(&spare, data);
     if res.is_err() {
         // Not everybody who may change the file may make another one.
-        let _ = fs::remove_file(&spare);
+        fs::discard(&spare);
         spare = aside(&std::env::temp_dir().join("x"));
         res = fs::write(&spare, data);
     }
     if res.is_err() {
-        let _ = fs::remove_file(&spare);
+        fs::discard(&spare);
         return res;
     }
     if let Err(e) = check() {
-        let _ = fs::remove_file(&spare);
+        fs::discard(&spare);
         return Err(e);
     }
     let before = fs::metadata(path).ok().map(|m| Stamp::new(&m));
     let done = fs::write(path, data);
     let untouched = || fs::metadata(path).ok().map(|m| Stamp::new(&m)) == before;
     if done.is_ok() || untouched() {
-        let _ = fs::remove_file(&spare);
+        fs::discard(&spare);
         return done;
     }
     done.map_err(|e| {
@@ -565,9 +579,11 @@ pub fn copy_new(ctx: &mut Ctx, src: &Path, to: &Path, meta: &Metadata) -> Result
     if let Some(m) = meta.local().filter(|_| !fs::is_remote(to)) {
         return sys::copy_new(ctx, src, to, m);
     }
-    ops::copy_streams(ctx, src, to)?;
+    ops::copy_streams(ctx, src, to, Some(meta))?;
     // The data is there, so a server that refuses the rest is no reason to fail.
-    let _ = copy_attributes(src, to, meta);
+    if !fs::is_computer(to) {
+        let _ = copy_attributes(src, to, meta);
+    }
     Ok(())
 }
 
@@ -995,7 +1011,7 @@ mod sys {
     use std::os::unix::fs::PermissionsExt;
 
     pub fn copy_new(ctx: &mut Ctx, src: &Path, to: &Path, meta: &Metadata) -> Result<(), PumpError> {
-        ops::copy_streams(ctx, src, to)?;
+        ops::copy_streams(ctx, src, to, None)?;
         let _ = copy_attributes(src, to, meta);
         Ok(())
     }

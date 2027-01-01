@@ -165,6 +165,43 @@ pub fn is_remote(path: &Path) -> bool {
     root_index(path).is_some()
 }
 
+/// Whether a computer has the file that is reached over SSH.
+pub fn is_computer(path: &Path) -> bool {
+    root_index(path) == Some(0)
+}
+
+/// Whether there is no connection to the other computer, so that nobody knows what has
+/// become of the last request.
+pub fn is_lost(e: &io::Error) -> bool {
+    ssh::problem(e).is_some()
+}
+
+/// Deletes an unfinished file of this program. If its computer cannot be reached, this
+/// is done when it is there again. Tells whether the file is gone now.
+pub fn discard(path: &Path) -> bool {
+    match remove_file(path) {
+        Ok(()) => true,
+        Err(e) if is_lost(&e) => match split(path) {
+            Some((Host::Computer(n), p)) => ssh::remove_soon(&n, &p),
+            _ => false,
+        },
+        Err(_) => is_missing(path),
+    }
+}
+
+/// Nothing is there. That it cannot be looked at is something else.
+pub fn is_missing(path: &Path) -> bool {
+    symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+/// Where the old version of a file is, if the connection was lost while it was replaced.
+pub fn put_aside(path: &Path) -> Option<PathBuf> {
+    match split(path)? {
+        (Host::Computer(n), p) => ssh::put_aside(&n, &p).map(|old| join(&Host::Computer(n), &old)),
+        _ => None,
+    }
+}
+
 /// Whether a phone has the file.
 pub fn is_phone(path: &Path) -> bool {
     matches!(split(path), Some((Host::Phone(_), _)))
@@ -797,7 +834,7 @@ impl OpenOptions {
     }
 }
 
-/// What is written to a remote file is safe only after [`Write::flush`].
+/// What is written to a remote file is safe only after [`File::close`].
 pub enum File {
     Local(std::fs::File),
     Remote(ssh::File),
@@ -851,6 +888,21 @@ impl File {
             File::Remote(f) => f.set_stat(None, Some(time)).map_err(readable),
             File::Phone(_) => Err(unsupported()),
         }
+    }
+
+    /// Waits until the other computer has the whole file, see [`ssh::File::close`]. Only
+    /// there the mode and the time are set.
+    pub fn close(self, mode: Option<u32>, modified: Option<SystemTime>, go_on: &mut dyn FnMut() -> bool) -> io::Result<()> {
+        match self {
+            File::Local(_) => Ok(()),
+            File::Remote(f) => f.close(mode, modified, go_on).map_err(readable),
+            File::Phone(mut f) => f.flush(),
+        }
+    }
+
+    /// The same without an end to the patience.
+    pub fn finish(self) -> io::Result<()> {
+        self.close(None, None, &mut || true)
     }
 
     /// Everything has to be on the disk.
@@ -914,7 +966,7 @@ pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
 pub fn write(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result<()> {
     let mut f = File::create(path)?;
     f.write_all(data.as_ref())?;
-    f.flush()
+    f.finish()
 }
 
 #[cfg(test)]
