@@ -46,6 +46,24 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Two names of one file, not two ways to one name. Only for what `same_file`
+/// has found to be the same: elsewhere than Unix it never is by hard links.
+pub fn hard_linked(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let entry = |p: &Path| Some(std::fs::canonicalize(p.parent()?).ok()?.join(p.file_name()?));
+        !fs::is_remote(a)
+            && std::fs::symlink_metadata(a).is_ok_and(|m| m.nlink() > 1)
+            && entry(a) != entry(b)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
 /// `a` and `A` may be two files there, or one. Both are found, so the list tells it.
 fn one_name(dir: &Path, a: Option<&OsStr>, b: Option<&OsStr>) -> bool {
     let (Some(a), Some(b)) = (a, b) else { return false };

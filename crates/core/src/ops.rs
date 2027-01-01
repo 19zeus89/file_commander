@@ -2177,7 +2177,11 @@ fn refuse(src: &Path, to: &Path, moving: bool) -> Option<io::Error> {
     if fsutil::same_file(src, to) {
         // Moving onto itself is allowed only to change the case of the name.
         let renames = moving && src.file_name() != to.file_name() && src.parent() == to.parent();
-        return if renames { None } else { bad("The source and the target are the same file") };
+        return match renames {
+            true => None,
+            false if fsutil::hard_linked(src, to) => bad("Both names belong to one file (hard links), there is nothing to copy"),
+            false => bad("The source and the target are the same file"),
+        };
     }
     let real_dir = fs::symlink_metadata(src).is_ok_and(|m| is_real_dir(&m));
     if real_dir && fsutil::is_inside(to, src) {

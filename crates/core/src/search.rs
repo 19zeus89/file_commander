@@ -888,7 +888,8 @@ impl Worker {
             format!("{} {}", crate::format::grouped(l.files as u64), tr("files"))
         } else if bytes > l.bytes {
             crate::format::human(l.bytes)
-        } else if time > l.time.as_millis() as u64 {
+        // Counted in whole milliseconds, so no time at all is over at once.
+        } else if time >= l.time.as_millis() as u64 {
             crate::format::duration(l.time)
         } else {
             return None;
@@ -1035,10 +1036,9 @@ impl Worker {
     fn duplicates(&self, same: Same) {
         let mut seen = HashSet::new();
         let mut all = std::mem::take(&mut *self.all.lock().unwrap());
-        if self.params.content.is_some() {
-            // The threads have added them as they came.
-            all.sort_by(|a, b| a.path.cmp(&b.path));
-        }
+        // The threads add them as they come, and not every system lists a folder
+        // in order. Which name of a file stays must not depend on that.
+        all.sort_by(|a, b| a.path.cmp(&b.path));
         // The folders of the user may overlap.
         all.retain(|f| seen.insert(f.path.clone()));
         let mut groups: Vec<Vec<Found>> = split(vec![all], |f| {
