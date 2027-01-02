@@ -100,6 +100,7 @@ jobs:
           path: Commander-macos.zip
 
       # After the upload: a failing test still leaves a program to try.
-      # commander-ui has no tests, but takes minutes to compile for them.
+      # commander-ui has no tests, but takes minutes to compile for them. Every run has to
+      # tell about all tests that fail, not only about those of the first crate.
       - name: Test
-        run: cargo test --release --locked --workspace --exclude commander-ui --target aarch64-apple-darwin
+        run: cargo test --release --locked --no-fail-fast --workspace --exclude commander-ui --target aarch64-apple-darwin

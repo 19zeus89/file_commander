@@ -2769,6 +2769,7 @@ mod tests {
             let options = PackOptions { level: 0, ..Default::default() };
             let job = Job::Pack { sources: vec![from.clone()], target: to.clone(), prefix: String::new(), options, moving: false };
             assert!(Op::spawn(job).wait().errors.is_empty());
+            crate::witness::settle();
         };
         std::fs::write(&one, "1").unwrap();
         pack(&one, &inner);

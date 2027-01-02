@@ -3701,6 +3701,7 @@ mod tests {
                     let (from, to) = (dir.parent().unwrap().join(name), dir.join(name));
                     std::fs::write(&from, "NEW1").unwrap();
                     std::fs::write(&to, "OLD1").unwrap();
+                    crate::witness::settle();
                     let op = Op::spawn(if how == "pack" { pack(&from, &to) } else { copy(&from, &to, how == "move") });
                     let mut asked = 0;
                     let p = loop {

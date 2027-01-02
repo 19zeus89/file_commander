@@ -173,6 +173,15 @@ fn watch_many(files: &[(PathBuf, u64)], told: HashMap<String, Arc<AtomicBool>>) 
     Ok(w)
 }
 
+/// macOS may tell a watcher also what has happened just before it began, like the making
+/// of the file. The tests make their files a moment before.
+#[cfg(test)]
+pub fn settle() {
+    if cfg!(target_os = "macos") {
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
 type Seen = Arc<Mutex<Vec<(u64, u64)>>>;
 
 /// Notes what is at these places, until somebody wants it to stop.
@@ -294,6 +303,7 @@ mod tests {
             std::fs::write(&file, vec![1; 600_000]).unwrap();
             std::fs::write(dir.join("other"), "1").unwrap();
             let start = || {
+                settle();
                 let w = Witness::new(&file, 600_000).unwrap();
                 assert_eq!(w.read.is_some(), kind == "like-far");
                 // The reader needs its time.
