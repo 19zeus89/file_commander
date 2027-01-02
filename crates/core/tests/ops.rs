@@ -638,8 +638,10 @@ fn images_of_discs() {
         let file = d.p(&format!("{kind}.iso"));
         let mut expected = all.map(String::from);
         expected.sort();
-        // The older system has room for 64 letters.
-        assert_eq!(listed(&file), expected, "{kind}");
+        // The older system has room for 64 letters. The library of macOS takes some of
+        // them apart, which is the same name for its file system.
+        let names: Vec<String> = listed(&file).iter().map(|n| n.replace("и\u{306}", "й")).collect();
+        assert_eq!(names, expected, "{kind}");
         ok(Op::spawn(unpack(&file, &[], "", d.p("out"))).wait());
         assert_eq!((d.get("out/readme.txt"), d.get("out/папка/copy.txt")), ("hello".into(), "hello".into()), "{kind}");
         assert_eq!((d.get(&format!("out/{long}")), d.get("out/empty.txt")), ("text".into(), String::new()), "{kind}");

@@ -910,7 +910,10 @@ impl Viewer {
             // A document with a password only says so.
             let known = |t: Option<Trouble>| t.filter(|t| *t != Trouble::Password).map(pages::describe);
             let (new, busy, trouble) = match v.preview.borrow_mut().as_mut() {
-                Some(Preview::Pages(p)) => (p.refresh(), p.is_busy(), known(p.trouble())),
+                Some(Preview::Pages(p)) => {
+                    let busy = p.is_busy();
+                    (p.refresh(), busy, known(p.trouble()))
+                }
                 Some(Preview::Table(t)) => {
                     let busy = t.is_busy();
                     (t.refresh(&v.fonts), busy, known(t.trouble()))

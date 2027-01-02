@@ -103,4 +103,10 @@ jobs:
       # commander-ui has no tests, but takes minutes to compile for them. Every run has to
       # tell about all tests that fail, not only about those of the first crate.
       - name: Test
-        run: cargo test --release --locked --no-fail-fast --workspace --exclude commander-ui --target aarch64-apple-darwin
+        shell: bash
+        run: |
+          cargo test --release --locked --no-fail-fast --workspace --exclude commander-ui --target aarch64-apple-darwin 2>&1 | tee tests.txt || {
+            # The names are seen on the page of the run without its whole log.
+            sed -n 's/^test \(.*\) \.\.\. FAILED$/::error::\1/p' tests.txt
+            exit 1
+          }

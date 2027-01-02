@@ -267,7 +267,9 @@ mod tests {
         assert_eq!(copy("shift+c"), Some(4));
         assert_eq!(copy("path"), Some(5));
         assert_eq!(copy("удалить"), None);
-        assert_eq!(rank("Назад", "Back", &keys(&["Alt+Left"]), "Alt+←"), Some(if cfg!(target_os = "macos") { 9 } else { 0 }));
+        // As the key is shown, too.
+        let sign = if cfg!(target_os = "macos") { "⌥←" } else { "Alt+←" };
+        assert_eq!(rank("Назад", "Back", &keys(&["Alt+Left"]), sign), Some(0));
     }
 
     #[test]

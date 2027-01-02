@@ -186,8 +186,12 @@ fn a_new_name_keeps_the_bytes_that_are_no_text() {
     let at = |name: &[u8]| t.path().join(OsStr::from_bytes(name));
     let as_typed = |name: &[u8], before: &str| t.path().join(format!("{before}{}", String::from_utf8_lossy(name)));
     let old = b"b\xe9ta.txt";
-    fs::write(at(old), "1").unwrap();
-    // The file system of a Mac has no such names.
+    // The file system of a Mac has no such names: it refuses them or writes others.
+    let made = fs::write(at(old), "1");
+    if cfg!(target_os = "macos") && made.is_err() {
+        return;
+    }
+    made.unwrap();
     if fs::read_dir(t.path()).unwrap().next().unwrap().unwrap().file_name().as_bytes() != old {
         return;
     }

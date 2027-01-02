@@ -542,9 +542,11 @@ mod tests {
     fn settle(p: &mut Pages) -> Scene {
         let start = Instant::now();
         loop {
+            // Asked before, so that nothing is missed that becomes ready now.
+            let busy = p.is_busy();
             p.refresh();
             let scene = paint(p, (Pos::default(), Pos::default()), None);
-            if !p.is_busy() {
+            if !busy && !p.is_busy() {
                 return scene;
             }
             assert!(start.elapsed() < Duration::from_secs(30));
