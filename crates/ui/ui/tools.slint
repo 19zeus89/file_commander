@@ -164,7 +164,6 @@ export component SettingsWindow inherits Window {
     // How a date looks with the chosen format.
     in property <string> date-sample;
     // The program can have its own title bar here.
-    in property <bool> has-title;
     in property <string> title-key;
     in property <[ProgramInfo]> programs;
     in property <bool> programs-ready;
@@ -236,7 +235,7 @@ export component SettingsWindow inherits Window {
                                 title: @tr("Size of the icons in the panels");
                                 ComboBox { width: 200px; model: root.icon-sizes; current-index <=> root.form.icon-size; selected => { root.changed(); } }
                             }
-                            if root.has-title: SettingRow {
+                            SettingRow {
                                 title: @tr("Search for commands in the title bar");
                                 description: root.title-key == "" ? @tr("Otherwise it appears over the window when it is called")
                                     : @tr("Otherwise it appears over the window when it is called") + " (" + root.title-key + ")";

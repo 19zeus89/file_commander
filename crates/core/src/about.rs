@@ -18,10 +18,11 @@ pub fn is_known(path: &Path) -> bool {
     is_in(PROGRAMS, path) || is_in(MEDIA, path)
 }
 
-/// This may take a moment, as the system looks into the file.
-pub fn read(path: &Path) -> Vec<Fact> {
-    let mut facts = if is_in(PROGRAMS, path) { machine(path).into_iter().collect() } else { Vec::new() };
-    facts.extend(system::read(path));
+/// This may take a moment, as the system looks into the file. `typed`: the same with the
+/// extension that fits to the contents.
+pub fn read(path: &Path, typed: &Path) -> Vec<Fact> {
+    let mut facts = if is_in(PROGRAMS, typed) { machine(path).into_iter().collect() } else { Vec::new() };
+    facts.extend(system::read(path, typed));
     facts
 }
 
@@ -78,8 +79,14 @@ mod system {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::System::Com::StructuredStorage::*;
-    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::System::Com::{
+        CLSIDFromString, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
+        STGM_SHARE_DENY_NONE,
+    };
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
     use windows::Win32::UI::Shell::PropertiesSystem::*;
+    use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 
     struct Store(IPropertyStore);
 
@@ -102,11 +109,33 @@ mod system {
         }
     }
 
-    pub fn read(path: &Path) -> Vec<Fact> {
+    /// The system goes by the name of a file only. So the part of it that knows the real
+    /// type is asked.
+    fn of_type(path: &HSTRING, ext: &str) -> windows::core::Result<IPropertyStore> {
+        let key = HSTRING::from(format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\PropertySystem\PropertyHandlers\.{ext}"));
+        let mut id = [0u16; 64];
+        let mut size = std::mem::size_of_val(&id) as u32;
+        unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, &key, None, RRF_RT_REG_SZ, None, Some(id.as_mut_ptr().cast()), Some(&mut size)).ok()?;
+            let store: IPropertyStore = CoCreateInstance(&CLSIDFromString(PCWSTR(id.as_ptr()))?, None, CLSCTX_INPROC_SERVER)?;
+            match store.cast::<IInitializeWithStream>() {
+                Ok(new) => new.Initialize(&SHCreateStreamOnFileEx(path, (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, false, None)?, STGM_READ.0)?,
+                Err(_) => store.cast::<IInitializeWithFile>()?.Initialize(path, STGM_READ.0)?,
+            }
+            Ok(store)
+        }
+    }
+
+    pub fn read(path: &Path, typed: &Path) -> Vec<Fact> {
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
         // The system wants its own kind of slashes.
         let name = HSTRING::from(path.to_string_lossy().replace('/', "\\"));
-        let store = unsafe { SHGetPropertyStoreFromParsingName(&name, None, GPS_BESTEFFORT) };
+        let ext = |p: &Path| p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let store = match ext(typed) {
+            e if e != ext(path) => of_type(&name, &e),
+            _ => unsafe { SHGetPropertyStoreFromParsingName(&name, None, GPS_BESTEFFORT) },
+        };
+        // It has to be closed before the end of COM.
         let facts = store.map(|s| facts(&Store(s))).unwrap_or_default();
         if com {
             unsafe { CoUninitialize() };
@@ -168,7 +197,7 @@ mod system {
     use super::*;
 
     /// Only Windows tells what is written in such files.
-    pub fn read(_: &Path) -> Vec<Fact> {
+    pub fn read(_: &Path, _: &Path) -> Vec<Fact> {
         Vec::new()
     }
 
@@ -246,7 +275,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_program_of_the_system() {
-        let facts = read(Path::new(r"C:\Windows\explorer.exe"));
+        let file = Path::new(r"C:\Windows\explorer.exe");
+        let facts = read(file, file);
         let value = |name: &str| facts.iter().find(|f| f.0 == name).map(|f| f.1.clone()).unwrap_or_default();
         assert!(["x64", "ARM64"].contains(&value("Processor").as_str()), "{facts:?}");
         assert!(value("File version").contains('.') && value("Company").contains("Microsoft"), "{facts:?}");
@@ -263,9 +293,16 @@ mod tests {
         wav.extend(176_400u32.to_le_bytes());
         wav.resize(wav.len() + 176_400, 0);
         std::fs::write(&file, wav).unwrap();
-        let facts = read(&file);
+        let facts = read(&file, &file);
         println!("{facts:?}");
         assert!(facts.contains(&("Duration", "0:01".into())));
+        // The same under a name that says something else.
+        for name in ["a.log", "b.bak", "c"] {
+            let wrong = dir.path().join(name);
+            std::fs::copy(&file, &wrong).unwrap();
+            let typed = crate::view::FileView::open(&wrong).unwrap().typed();
+            assert_eq!(read(&wrong, &typed), facts, "{name}");
+        }
         assert!(facts.contains(&("Channels", "2".into())) && facts.contains(&("Sample rate, kHz", "44.1".into())));
     }
 }

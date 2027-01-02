@@ -53,12 +53,17 @@ component WindowButton inherits Rectangle {
 // window and its buttons know the layouts of Windows 11. That is why the mouse
 // does not reach the buttons here and `over` and `down` come from outside.
 // On Linux nobody is told (`drawn`): the bar and its buttons look after the mouse.
+// On macOS the three buttons at the left are those of the system (`native`), and the
+// bar is as high as its own one, so that they are in the middle of it.
 export component TitleBar inherits Rectangle {
     in property <string> caption;
     in property <string> hint;
     in property <bool> active: true;
     in property <bool> maximized;
     in property <bool> drawn;
+    in property <bool> native;
+    // In full screen macOS hides its buttons.
+    in property <bool> full;
     // The font with the signs of the buttons.
     in property <string> symbols;
     // 1: minimize, 2: maximize, 3: close
@@ -70,12 +75,12 @@ export component TitleBar inherits Rectangle {
     callback press(int);
 
     WindowMoveArea {
-        enabled: root.drawn;
-        TouchArea { enabled: root.drawn; double-clicked => { root.press(2); } }
+        enabled: root.drawn || root.native;
+        TouchArea { enabled: root.drawn || root.native; double-clicked => { root.press(2); } }
     }
-    Image { x: 12px; width: 16px; height: 16px; source: Icons.app; }
+    Image { visible: !root.native; x: 12px; width: 16px; height: 16px; source: Icons.app; }
     Text {
-        x: 36px;
+        x: !root.native ? 36px : root.full ? 12px : 80px;
         width: max(0px, field.x - self.x - 8px);
         height: parent.height;
         text: root.caption;
@@ -87,7 +92,7 @@ export component TitleBar inherits Rectangle {
     field := Rectangle {
         // The buttons take 138px, and the field stays in the middle.
         width: min(root.width - 296px, max(300px, min(600px, root.width * 0.4)));
-        height: 24px;
+        height: min(24px, root.height - 6px);
         border-radius: 6px;
         border-width: 1px;
         border-color: Theme.control-border;
@@ -114,7 +119,7 @@ export component TitleBar inherits Rectangle {
         }
         touch := TouchArea { clicked => { root.search(); } }
     }
-    HorizontalLayout {
+    if !root.native: HorizontalLayout {
         x: parent.width - self.width;
         width: 138px;
         WindowButton {

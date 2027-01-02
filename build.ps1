@@ -86,7 +86,8 @@ try {
         $built = $programs | ForEach-Object { Join-Path $Out $_ }
     }
 
-    Write-Host ('Готово за {0:0} мин {1:00} с' -f [Math]::Floor($watch.Elapsed.TotalMinutes), $watch.Elapsed.Seconds) -ForegroundColor Green
+    $version = (Get-Item -LiteralPath $built[0]).VersionInfo.ProductVersion
+    Write-Host ('Готово: версия {0}, за {1:0} мин {2:00} с' -f $version, [Math]::Floor($watch.Elapsed.TotalMinutes), $watch.Elapsed.Seconds) -ForegroundColor Green
     Get-Item -LiteralPath $built | ForEach-Object { '{0,7:0.0} МБ  {1}' -f ($_.Length / 1MB), $_.FullName }
 }
 finally {

@@ -92,7 +92,7 @@
     "Just start typing the name of the file": "Просто почніть набирати ім’я файлу",
     "Copied": "Скопійовано",
     "Version": "Версія",
-    "A two-panel file manager in Rust, modelled after Double Commander.": "Двопанельний файловий менеджер на Rust за зразком Double Commander.",
+    "A two-panel file manager in Rust.": "Двопанельний файловий менеджер на Rust.",
     "Exit": "Вихід",
     "Operations are still running. Stop them and exit?": "Операції ще виконуються. Зупинити їх і вийти?",
     "Add": "Додати",

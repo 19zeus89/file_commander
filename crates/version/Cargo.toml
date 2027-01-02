@@ -1,0 +1,9 @@
+[package]
+name = "commander-version"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+# The build scripts of the programs get the number as DEP_COMMANDER_VERSION_BUILD.
+links = "commander_version"

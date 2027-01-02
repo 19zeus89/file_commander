@@ -92,7 +92,7 @@
     "Just start typing the name of the file": "そのままファイル名を入力してください",
     "Copied": "コピーしました",
     "Version": "バージョン",
-    "A two-panel file manager in Rust, modelled after Double Commander.": "Double Commander を手本に Rust で作られた 2 画面ファイルマネージャーです。",
+    "A two-panel file manager in Rust.": "Rust で作られた 2 画面ファイルマネージャーです。",
     "Exit": "終了",
     "Operations are still running. Stop them and exit?": "操作がまだ実行中です。中止して終了しますか？",
     "Add": "追加",

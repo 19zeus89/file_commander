@@ -493,10 +493,16 @@ impl Copy {
             return Look::Left(CHANGED);
         }
         match self.changed {
-            _ if meta.len() == 0 => Look::Same,
             Some(old) if fsutil::change_time(&self.path) == Some(old) => Look::Same,
+            // There is nothing in it that could get lost.
+            _ if meta.len() == 0 && !self.has_more() => Look::Same,
             _ => Look::Unsure(meta.len()),
         }
+    }
+
+    /// Whether something has been added beside the contents, or this cannot be told.
+    pub fn has_more(&self) -> bool {
+        fsutil::has_more(&self.path, &self.from).unwrap_or(true)
     }
 
     /// The reason if the copy is not the same as the original: one of both is not as
@@ -516,7 +522,7 @@ impl Copy {
         }
         *budget -= size;
         match (fs::read(&self.from), fs::read(&self.path)) {
-            (Ok(a), Ok(b)) if a == b => Look::Same,
+            (Ok(a), Ok(b)) if a == b && !self.has_more() => Look::Same,
             _ => Look::Left(self.why_not()),
         }
     }

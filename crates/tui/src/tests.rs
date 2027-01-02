@@ -199,13 +199,21 @@ fn masks_and_the_history() {
     r.wait_file(&b);
     assert!(r.right().join("a.txt").exists() && !r.right().join("c.md").exists());
 
-    // Other tests write into the same history, but not at the top of it by name.
     let right = r.right();
     let at = || commander_core::journal::list().iter().position(|o| o.to == right);
     r.wait("the history", |_| at().is_some());
-    r.app.command("History");
-    r.wait_for("History of operations");
-    for _ in 0..at().unwrap() {
+    // Other tests write into the same history, and what is new comes first. The window
+    // has the list of the moment in which it was opened.
+    let row = loop {
+        let before = at();
+        r.app.command("History");
+        r.wait_for("History of operations");
+        if at() == before {
+            break before.unwrap();
+        }
+        r.keys("Esc");
+    };
+    for _ in 0..row {
         r.keys("Down");
     }
     r.keys("Tab Tab Tab Enter");

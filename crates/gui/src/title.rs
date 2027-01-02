@@ -3,9 +3,8 @@
 //! system is told where the bar, its buttons and the upper edge are. So moving,
 //! the menu of the window and the layouts of Windows 11 work as everywhere.
 //! On Linux the window has no frame, and the library asks the system to move it.
-
-/// macOS keeps its title bar.
-pub const POSSIBLE: bool = cfg!(not(target_os = "macos"));
+//! On macOS the window goes up to its upper edge, under a title bar that cannot be
+//! seen, and only the three buttons of the system are left there.
 
 /// What is at a place of the title bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -582,20 +581,89 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use crate::app::App;
+    use crate::app::{later, App};
+    use objc2_app_kit::{NSView, NSWindowStyleMask, NSWindowTitleVisibility};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use slint::winit_030::winit::{event::WindowEvent, window::Window};
+    use slint::winit_030::{EventResult, WinitWindowAccessor};
+    use slint::ComponentHandle;
+    use std::cell::Cell;
     use std::rc::Rc;
 
-    pub fn apply(_: &Rc<App>, _: bool) {}
+    /// The usual title bar of the system; its real height is asked for.
+    const HEIGHT: f64 = 28.0;
 
-    pub fn extra(_: &App) -> u32 {
-        0
+    thread_local! {
+        /// What the window of the system has been told.
+        static DONE: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
+    /// Gives the place of the title bar to the program or takes it back. Returns the
+    /// height of the bar. The size of the whole window does not change by that.
+    fn dress(window: &Window, on: bool) -> Option<f64> {
+        let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else { return None };
+        // SAFETY: the view is there as long as its window, and this is the main thread.
+        let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+        let own = view.window()?;
+        let (now, whole) = (own.styleMask(), NSWindowStyleMask::FullSizeContentView);
+        if now.contains(whole) != on {
+            own.setTitlebarAppearsTransparent(on);
+            own.setTitleVisibility(if on { NSWindowTitleVisibility::NSWindowTitleHidden } else { NSWindowTitleVisibility::NSWindowTitleVisible });
+            own.setStyleMask(if on { now | whole } else { now & !whole });
+            // Otherwise the keys would not come any more.
+            own.makeFirstResponder(Some(view));
+        }
+        // In full screen there is no title bar.
+        let free = unsafe { own.contentLayoutRect() }.size.height;
+        Some((own.frame().size.height - free).clamp(HEIGHT, 52.0))
+    }
+
+    pub fn apply(app: &Rc<App>, on: bool) {
+        app.win.set_title_native(true);
+        // The window may not be there yet, then this is done with its first event.
+        let height = app.win.window().with_winit_window(|w| dress(w, on)).flatten();
+        DONE.set(height.map(|_| on));
+        app.win.set_title_size(height.unwrap_or(HEIGHT) as f32);
+        app.win.set_own_title(on);
+    }
+
+    pub fn extra(app: &App) -> u32 {
+        (app.win.get_title_height() * app.win.window().scale_factor()) as u32
+    }
+
+    /// A new window has the title bar of the system, and the program gets its place later.
     pub fn height(_: bool) -> u32 {
         0
     }
 
-    pub fn connect(_: &Rc<App>) {}
+    pub fn connect(app: &Rc<App>) {
+        let a = Rc::downgrade(app);
+        // The system looks after its buttons, so this is a double click.
+        app.win.on_title_button(move |_| {
+            if let Some(app) = a.upgrade() {
+                let window = app.win.window();
+                window.set_maximized(!window.is_maximized());
+            }
+        });
+        let a = Rc::downgrade(app);
+        app.win.window().on_winit_window_event(move |window, event| {
+            let Some(app) = a.upgrade() else { return EventResult::Propagate };
+            match event {
+                WindowEvent::Focused(on) => app.win.set_title_active(*on),
+                WindowEvent::Resized(_) => {
+                    let full = window.with_winit_window(|w| w.fullscreen().is_some());
+                    app.win.set_title_full(full == Some(true));
+                }
+                _ => {}
+            }
+            if DONE.get() != Some(app.win.get_own_title()) {
+                // Once for every try, and not in the middle of an event.
+                DONE.set(Some(app.win.get_own_title()));
+                later(&app, |app| app.sync_title());
+            }
+            EventResult::Propagate
+        });
+    }
 }
 
 pub use imp::{apply, connect, extra, height};

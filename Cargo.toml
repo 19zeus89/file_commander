@@ -1,10 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/icons", "crates/model", "crates/office", "crates/pdf", "crates/ssh", "crates/ui", "crates/gui", "crates/tui"]
+members = ["crates/core", "crates/icons", "crates/model", "crates/office", "crates/pdf", "crates/ssh", "crates/ui", "crates/version", "crates/gui", "crates/tui"]
 exclude = ["original", "vendor"]
 
 [workspace.package]
-version = "0.1.0"
+# The fourth number is added by crates/version, see build-number.txt.
+version = "0.8.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 rust-version = "1.93"
@@ -17,6 +18,7 @@ commander-office = { path = "crates/office" }
 commander-pdf = { path = "crates/pdf" }
 commander-ssh = { path = "crates/ssh" }
 commander-ui = { path = "crates/ui" }
+commander-version = { path = "crates/version" }
 slint = { version = "1.13", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "accessibility", "raw-window-handle-06", "image-default-formats"] }
 
 # See vendor/README.md

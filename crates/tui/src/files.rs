@@ -338,8 +338,8 @@ impl App {
                 format!(
                     "{} {}\n\n{}",
                     tr("Version"),
-                    env!("CARGO_PKG_VERSION"),
-                    tr("A two-panel file manager in Rust, modelled after Double Commander.")
+                    commander_version::VERSION,
+                    tr("A two-panel file manager in Rust.")
                 ),
             ),
             _ => {}

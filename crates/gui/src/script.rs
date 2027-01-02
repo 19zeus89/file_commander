@@ -12,7 +12,8 @@
 //! the middle button), `pull X Y X2 Y2` (the same with the right one),
 //! `wheel X Y DELTA`, `zoom X Y DELTA` (the wheel with Ctrl), `cmd Name`, `wait MS`,
 //! `size W H`, `shot FILE.bmp`, `quit`. They go to the window opened last.
-//! `expect NAME` ends the program if the cursor is on another file.
+//! `expect NAME` ends the program if the cursor is on another file. `mac` shows the
+//! title bar as it is on macOS, without the three buttons.
 //!
 //! A wrong click must not reach real files: the program ends at once if a panel
 //! shows a folder outside of `COMMANDER_SCRIPT_ROOT` (without it, outside of the
@@ -72,6 +73,10 @@ pub fn start(app: &Rc<App>) {
         }
         let Some(line) = steps.borrow_mut().pop_front() else { return };
         let (word, rest) = line.split_once(' ').unwrap_or((&line, ""));
+        if word == "mac" {
+            app.win.set_title_native(true);
+            return app.win.set_title_size(28.0);
+        }
         if word == "wait" {
             *until.borrow_mut() = Instant::now() + Duration::from_millis(rest.parse().unwrap());
             return;

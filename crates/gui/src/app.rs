@@ -349,7 +349,7 @@ impl App {
             }
             app.rows.borrow_mut()[side] = Some(rows);
         }
-        app.win.set_caption(concat!("Commander ", env!("CARGO_PKG_VERSION")).into());
+        app.win.set_caption(format!("Commander {}", commander_version::VERSION).into());
         app.win.set_operations(ModelRc::from(app.cards.clone()));
         app.win.set_searches(ModelRc::from(app.search_cards.clone()));
         app
@@ -402,7 +402,7 @@ impl App {
 
     /// Whether the window has its own title bar. In full screen there is none.
     pub fn sync_title(self: &Rc<Self>) {
-        let on = crate::title::POSSIBLE && self.cfg.borrow().settings.title_commands;
+        let on = self.cfg.borrow().settings.title_commands;
         crate::title::apply(self, on);
     }
 

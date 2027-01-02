@@ -246,10 +246,14 @@ export component MainWindow inherits Window {
     in property <bool> own-title;
     // The program draws the whole window, and the system only moves it (Linux).
     in property <bool> title-drawn;
+    // The system draws its buttons over the bar (macOS).
+    in property <bool> title-native;
+    in property <bool> title-full;
+    in property <length> title-size: 36px;
     private property <bool> bare: root.own-title && root.title-drawn;
     no-frame: root.bare;
     resize-border-width: root.bare && !root.title-maximized ? 5px : 0px;
-    out property <length> title-height: root.own-title ? 36px : 0px;
+    out property <length> title-height: root.own-title ? root.title-size : 0px;
     in property <string> title-hint;
     in property <string> title-symbols;
     in property <bool> title-active: true;
@@ -386,6 +390,8 @@ export component MainWindow inherits Window {
                 active: root.title-active;
                 maximized: root.title-maximized;
                 drawn: root.title-drawn;
+                native: root.title-native;
+                full: root.title-full;
                 over: root.title-over;
                 down: root.title-down;
                 search => { root.command("Palette"); }

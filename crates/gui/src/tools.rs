@@ -286,7 +286,6 @@ impl SettingsTool {
         self.win.set_icon_sizes(model(sizes.to_vec()));
         self.win.set_thumb_sizes(model(SIZES.map(|n| SharedString::from(format!("{n} × {n}"))).to_vec()));
         self.show_date();
-        self.win.set_has_title(crate::title::POSSIBLE);
         self.win.set_title_key(app.key_of("Palette").into());
         let most = format!("{} ({})", tr("As many as possible"), threads::available());
         let kinds = [tr("Only one thread"), tr("A given number"), most];

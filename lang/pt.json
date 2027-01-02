@@ -92,7 +92,7 @@
     "Just start typing the name of the file": "Basta começar a escrever o nome do ficheiro",
     "Copied": "Copiado",
     "Version": "Versão",
-    "A two-panel file manager in Rust, modelled after Double Commander.": "Um gestor de ficheiros de dois painéis em Rust, inspirado no Double Commander.",
+    "A two-panel file manager in Rust.": "Um gestor de ficheiros de dois painéis em Rust.",
     "Exit": "Sair",
     "Operations are still running. Stop them and exit?": "Ainda há operações em curso. Interrompê-las e sair?",
     "Add": "Adicionar",

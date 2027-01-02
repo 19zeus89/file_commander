@@ -813,7 +813,8 @@ impl Viewer {
                 }
             });
         }
-        background(move || commander_core::about::read(&path), move |_, facts| {
+        let typed = self.typed.clone();
+        background(move || commander_core::about::read(&path, &typed), move |_, facts| {
             let Some(v) = v.upgrade() else { return };
             if facts.is_empty() {
                 v.ui().set_preview(NO_PREVIEW);
@@ -2086,6 +2087,8 @@ struct Editor {
     doc: RefCell<TextDoc>,
     tabs: Cell<Tabs>,
     dirty: Cell<bool>,
+    /// The text that is in the file, as it is shown, and how it is written there.
+    kept: RefCell<(SharedString, &'static str, bool)>,
     hunt: RefCell<Hunt>,
     marks: Rc<VecModel<PageBox>>,
     swaps: RefCell<Vec<Swap>>,
@@ -2198,6 +2201,7 @@ impl Editor {
             doc: RefCell::new(doc),
             tabs: Cell::new(tabs),
             dirty: Cell::new(false),
+            kept: Default::default(),
             hunt: Default::default(),
             marks: Default::default(),
             swaps: Default::default(),
@@ -2209,6 +2213,7 @@ impl Editor {
             numbers: Default::default(),
             painting: Timer::default(),
         });
+        e.keep();
         e.now.set((0, e.win.get_text().len()));
         e.win.set_marks(e.marks.clone().into());
         e.win.set_runs(e.runs.clone().into());
@@ -2379,6 +2384,19 @@ impl Editor {
         self.paint();
     }
 
+    /// Everything that is shown is in the file now.
+    fn keep(&self) {
+        let d = self.doc.borrow();
+        self.kept.replace((self.win.get_text(), d.encoding, d.bom));
+        self.dirty.set(false);
+    }
+
+    /// What has been undone need not be saved.
+    fn judge(&self) {
+        let (kept, d) = (self.kept.borrow(), self.doc.borrow());
+        self.dirty.set((d.encoding, d.bom) != (kept.1, kept.2) || self.win.get_text() != kept.0);
+    }
+
     fn title(&self) {
         let mark = if self.dirty.get() { "● " } else { "" };
         self.win.set_caption(format!("{mark}{} — {}", crate::packed::shown(&self.path.borrow()), tr("Edit")).into());
@@ -2400,6 +2418,7 @@ impl Editor {
                 }
                 self.win.set_encoding(encoding_index(d.encoding));
                 *self.doc.borrow_mut() = d;
+                self.keep();
                 self.title();
                 self.swaps.borrow_mut().clear();
                 self.now.set((0, self.win.get_text().len()));
@@ -2451,6 +2470,7 @@ impl Editor {
     }
 
     fn written(&self, shown: SharedString, to: PathBuf, mut doc: TextDoc, res: std::io::Result<()>, then: Then) {
+        let written = (shown, doc.encoding, doc.bom);
         // Another one may have been chosen meanwhile.
         (doc.encoding, doc.bom) = (self.doc.borrow().encoding, self.doc.borrow().bom);
         *self.doc.borrow_mut() = doc;
@@ -2472,7 +2492,8 @@ impl Editor {
             return;
         }
         // Somebody may have typed meanwhile.
-        self.dirty.set(self.win.get_text() != shown);
+        self.kept.replace(written);
+        self.judge();
         self.win.set_message(SharedString::new());
         let name = fs::show_name(to.file_name().unwrap_or_default());
         let moved = self.path.replace(to.clone()) != to;
@@ -2832,7 +2853,7 @@ impl Editor {
                 e.win.set_text(text.into());
                 e.win.invoke_select_range(at as i32, at as i32);
             }
-            e.dirty.set(true);
+            e.judge();
             e.title();
             e.changed(&a);
         });
@@ -2859,6 +2880,7 @@ impl Editor {
             if e.dirty.get() {
                 // The text stays; it will be saved in the new encoding.
                 e.doc.borrow_mut().recode(name);
+                e.judge();
                 e.title();
                 return;
             }

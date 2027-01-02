@@ -307,6 +307,26 @@ pub fn change_time(path: &Path) -> Option<i64> {
     std::fs::symlink_metadata(path).ok().map(|m| sys::times(&m).0)
 }
 
+/// Whether there is something beside the contents of a copy that the original does not
+/// have: named streams of NTFS. What only the original has was perhaps never copied.
+pub fn has_more(copy: &Path, from: &Path) -> io::Result<bool> {
+    #[cfg(windows)]
+    if !fs::is_remote(copy) {
+        let theirs = sys::streams(copy)?;
+        if theirs.is_empty() {
+            return Ok(false);
+        }
+        let ours = if fs::is_remote(from) { Vec::new() } else { sys::streams(from).unwrap_or_default() };
+        for s in theirs {
+            if !ours.contains(&s) || !sys::same_stream(copy, from, &s.0)? {
+                return Ok(true);
+            }
+        }
+    }
+    let _ = (copy, from);
+    Ok(false)
+}
+
 /// The same for remembering it. Some file systems only repeat the date of the file,
 /// which tells nothing.
 pub fn own_change_time(path: &Path) -> Option<i64> {
@@ -903,6 +923,61 @@ mod sys {
             let size = std::mem::size_of::<FILE_BASIC_INFO>() as u32;
             let done = GetFileInformationByHandleEx(f.as_raw_handle() as HANDLE, FileBasicInfo, (&raw mut i).cast(), size);
             (done != 0 && i.ChangeTime != 0).then_some(i.ChangeTime)
+        }
+    }
+
+    /// The named streams of a file or a folder with their sizes, without the contents
+    /// themselves.
+    pub fn streams(path: &Path) -> io::Result<Vec<(String, i64)>> {
+        use windows_sys::Win32::Foundation::{
+            ERROR_CALL_NOT_IMPLEMENTED, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, WIN32_FIND_STREAM_DATA};
+        let name = wide(path);
+        let mut data = WIN32_FIND_STREAM_DATA::default();
+        let mut out = Vec::new();
+        // SAFETY: the name ends with a zero, the data has the size for this level, and
+        // the handle is closed once.
+        unsafe {
+            let all = FindFirstStreamW(name.as_ptr(), FindStreamInfoStandard, (&raw mut data).cast(), 0);
+            if all == INVALID_HANDLE_VALUE {
+                let e = io::Error::last_os_error();
+                // A folder without them, or a file system that has none.
+                let none = [ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_INVALID_FUNCTION, ERROR_CALL_NOT_IMPLEMENTED];
+                return if none.iter().any(|n| e.raw_os_error() == Some(*n as i32)) { Ok(out) } else { Err(e) };
+            }
+            let end = loop {
+                let len = data.cStreamName.iter().position(|c| *c == 0).unwrap_or(data.cStreamName.len());
+                let name = String::from_utf16_lossy(&data.cStreamName[..len]);
+                if name != "::$DATA" {
+                    out.push((name, data.StreamSize));
+                }
+                if FindNextStreamW(all, (&raw mut data).cast()) == 0 {
+                    break io::Error::last_os_error();
+                }
+            };
+            FindClose(all);
+            if end.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) { Ok(out) } else { Err(end) }
+        }
+    }
+
+    /// Whether a named stream is the same in both files.
+    pub fn same_stream(a: &Path, b: &Path, name: &str) -> io::Result<bool> {
+        let open = |p: &Path| {
+            let mut p = p.as_os_str().to_os_string();
+            p.push(name);
+            std::fs::File::open(p).map(|f| io::BufReader::with_capacity(64 * 1024, f))
+        };
+        let (mut a, mut b) = (open(a)?, open(b)?);
+        loop {
+            use std::io::BufRead;
+            let (x, y) = (a.fill_buf()?, b.fill_buf()?);
+            let n = x.len().min(y.len());
+            if x[..n] != y[..n] || n == 0 {
+                return Ok(x.len() == y.len() && n == 0);
+            }
+            a.consume(n);
+            b.consume(n);
         }
     }
 

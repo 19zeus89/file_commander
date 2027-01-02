@@ -406,3 +406,56 @@ fn what_was_edited_comes_back_with_the_new_contents() {
     d.undo().unwrap();
     assert_eq!((d.get("s/x/a"), d.names("s/x")), ("longer than before".into(), vec!["a".to_string()]));
 }
+
+/// Something may be written beside the contents, and nobody sees it there.
+#[cfg(windows)]
+#[test]
+fn a_copy_with_another_stream_stays() {
+    let d = Dir::new();
+    for f in ["dated", "soon", "other", "same", "plain"] {
+        d.put(&format!("s/x/{f}"), "BASE");
+    }
+    d.put("s/x/empty", "");
+    d.put("s/x/in/file", "BASE");
+    let stream = |rel: &str, text: &str| fs::write(d.p(&format!("{rel}:note")), text).unwrap();
+    stream("s/x/other", "one");
+    stream("s/x/same", "one");
+    clean(&talk(copy(d.p("s/x"), d.p("t"), false, Default::default()), &[]).0);
+    assert_eq!(d.get("t/x/same:note"), "one");
+    // Under the old date, a moment after the copying, and another text of the same size.
+    let keep = |rel: &str, text: &str| {
+        let time = fs::metadata(d.p(rel)).unwrap().modified().unwrap();
+        stream(rel, text);
+        commander_core::fs::set_modified(&d.p(rel), time).unwrap();
+    };
+    keep("t/x/dated", "added");
+    stream("t/x/soon", "added");
+    keep("t/x/other", "two");
+    keep("t/x/same", "one");
+    keep("t/x/empty", "added");
+    stream("t/x/in", "added");
+    let (r, items) = d.last();
+    let undo = journal::undo(&r, &items, false).unwrap();
+    let mut left: Vec<String> = undo.left.iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, ["dated", "empty", "other", "soon"], "{undo:?}");
+    assert!(undo.left.iter().all(|l| l.1.contains("changed since then")), "{undo:?}");
+    d.undo().unwrap();
+    assert_eq!(d.names("t/x"), ["dated", "empty", "in", "other", "soon"]);
+    assert_eq!((d.get("t/x/dated:note"), d.get("t/x/in:note"), d.names("t/x/in").len()), ("added".into(), "added".into(), 0));
+}
+
+/// The question was answered a moment ago.
+#[cfg(windows)]
+#[test]
+fn a_stream_during_the_question_is_seen() {
+    let d = Dir::new();
+    d.put("s/a", "BASE");
+    clean(&talk(copy(d.p("s/a"), d.p("t"), false, Default::default()), &[]).0);
+    let (r, items) = d.last();
+    let undo = journal::undo(&r, &items, false).unwrap();
+    fs::write(d.p("t/a:note"), "added").unwrap();
+    let p = Op::spawn(Job::Undo(undo)).wait();
+    assert!(p.errors.is_empty(), "{p:?}");
+    assert_eq!((d.get("t/a"), d.get("t/a:note")), ("BASE".into(), "added".into()));
+}

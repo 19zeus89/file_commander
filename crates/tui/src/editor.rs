@@ -44,6 +44,8 @@ pub struct Editor {
     /// Consecutive typing is undone at once.
     typing: bool,
     dirty: bool,
+    /// The text of `doc` could not be written, so it is not the one of the file.
+    unsaved: bool,
     needle: String,
     status: String,
     insert: bool,
@@ -68,6 +70,7 @@ impl Editor {
             redo: Vec::new(),
             typing: false,
             dirty: false,
+            unsaved: false,
             needle: String::new(),
             status: String::new(),
             insert: true,
@@ -118,8 +121,15 @@ impl Editor {
         let now = State { lines: std::mem::replace(&mut self.lines, s.lines), at: self.at };
         self.at = s.at;
         self.mark = None;
-        self.dirty = true;
         if forward { self.undo.push(now) } else { self.redo.push(now) }
+        self.dirty = !self.is_as_saved();
+    }
+
+    /// What has been undone or typed back need not be saved.
+    fn is_as_saved(&self) -> bool {
+        let mut file = self.doc.text.split('\n');
+        let same = |l: &Vec<char>| file.next().is_some_and(|f| f.chars().eq(l.iter().copied()));
+        !self.unsaved && self.lines.iter().all(same) && file.next().is_none()
     }
 
     fn range(&self) -> Option<(Pos, Pos)> {
@@ -199,6 +209,7 @@ impl Editor {
             return false;
         }
         self.doc.text = self.text();
+        self.unsaved = true;
         let res = self.doc.save(&self.path);
         if let Some(c) = res.as_ref().err().and_then(changed) {
             self.ask_about_versions(app, &c.to_string(), c.gone, closing);
@@ -216,6 +227,7 @@ impl Editor {
             Ok(()) => tr("Saved"),
             Err(e) => ops::describe(e),
         };
+        self.unsaved = res.is_err();
         self.dirty &= res.is_err();
         res.is_ok()
     }
@@ -248,6 +260,7 @@ impl Editor {
             .buttons(names);
         Self::ask(app, d, move |e, r| {
             e.doc.text = e.text();
+            e.unsaved = true;
             match names[r.button.min(names.len() - 1)] {
                 "Overwrite" | "Create the file again" => {
                     let res = e.doc.overwrite(&e.path);
@@ -289,7 +302,7 @@ impl Editor {
         self.at.0 = self.at.0.min(self.lines.len() - 1);
         self.at.1 = self.at.1.min(self.lines[self.at.0].len());
         self.keep_goal();
-        self.dirty = false;
+        (self.dirty, self.unsaved) = (false, false);
         self.status = tr("Read again, Ctrl+Z brings your version back");
     }
 
@@ -375,7 +388,7 @@ impl Editor {
         }
         match name {
             "Esc" | "F10" => {
-                if !self.dirty {
+                if !self.dirty || self.is_as_saved() {
                     app.refresh(0);
                     app.refresh(1);
                     return false;
@@ -746,6 +759,31 @@ mod tests {
         assert_eq!(e.text(), "abc");
         e.restore(false);
         assert_eq!(e.text(), "");
+    }
+
+    #[test]
+    fn undone_changes_need_no_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "original").unwrap();
+        let mut e = Editor::open(&path).unwrap();
+        assert!(!e.dirty && e.is_as_saved());
+        e.type_text("x");
+        assert!(e.dirty && !e.is_as_saved());
+        e.restore(false);
+        assert!(!e.dirty);
+        e.restore(true);
+        assert!(e.dirty);
+        // From now on the other text is the one of the file.
+        e.doc.text = e.text();
+        let res = e.doc.save(&path);
+        assert!(e.saved(res) && !e.dirty && e.is_as_saved());
+        e.restore(false);
+        assert!(e.dirty && e.text() == "original");
+        // A text that could not be written is not the one of the file.
+        e.doc.text = e.text();
+        e.saved(Err(io::Error::other("no")));
+        assert!(e.dirty && !e.is_as_saved());
     }
 
     #[test]

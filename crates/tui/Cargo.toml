@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 commander-core = { workspace = true }
+commander-version = { workspace = true }
 crossterm = "0.29"
 ctrlc = "3"
 ratatui = "0.30"

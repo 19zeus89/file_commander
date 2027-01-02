@@ -41,6 +41,8 @@ struct Side {
     encoding: Option<&'static str>,
     doc: Option<TextDoc>,
     text: Arc<Text>,
+    /// As it is in the file.
+    kept: Arc<Text>,
     dirty: bool,
 }
 
@@ -391,7 +393,7 @@ impl DiffTool {
         self.undo.borrow_mut().clear();
         self.hit.take();
         for s in self.sides.borrow_mut().iter_mut() {
-            (s.doc, s.dirty, s.text) = (None, false, Default::default());
+            (s.doc, s.dirty, s.text, s.kept) = (None, false, Default::default(), Default::default());
         }
         self.heads();
         self.win.set_message(SharedString::new());
@@ -468,7 +470,7 @@ impl DiffTool {
                     let most = texts[0].1.count().max(texts[1].1.count());
                     me.win.set_number_width(24.0 + most.to_string().len().max(4) as f32 * 7.5);
                     for (side, (doc, text)) in me.sides.borrow_mut().iter_mut().zip(texts) {
-                        (side.doc, side.text) = (doc, text);
+                        (side.doc, side.text, side.kept) = (doc, text.clone(), text);
                     }
                     me.win.set_binary(false);
                     me.win.set_can_edit(ok);
@@ -949,8 +951,10 @@ impl DiffTool {
         let back = {
             let mut sides = self.sides.borrow_mut();
             let s = &mut sides[side];
-            s.dirty = true;
-            Arc::make_mut(&mut s.text).patch(p)
+            let back = Arc::make_mut(&mut s.text).patch(p);
+            // What has been undone need not be saved.
+            s.dirty = s.text.raw() != s.kept.raw();
+            back
         };
         self.heads();
         back
@@ -1107,7 +1111,9 @@ impl DiffTool {
                 match res {
                     Ok(()) => {
                         let mut sides = me.sides.borrow_mut();
-                        (sides[side].doc, sides[side].dirty) = (Some(doc), false);
+                        let s = &mut sides[side];
+                        // Nothing can be changed during the writing.
+                        (s.doc, s.dirty, s.kept) = (Some(doc), false, s.text.clone());
                     }
                     Err(e) => failed = Some((side, e)),
                 }

@@ -1824,7 +1824,9 @@ fn take_back(ctx: &mut Ctx, undo: journal::Undo) -> Result<(), Cancelled> {
     // The last made ones come first. What is not empty stays.
     for (dir, old) in &undo.folders {
         let empty = fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
-        if empty {
+        if empty && fsutil::has_more(dir, old).unwrap_or(false) {
+            ctx.omit(journal::CHANGED, dir);
+        } else if empty {
             if let Some(m) = fs::symlink_metadata(dir).ok().filter(|_| undo.needs_folders()) {
                 let _ = fsutil::copy_attributes(dir, old, &m);
             }
@@ -1852,8 +1854,10 @@ fn take_copies(ctx: &mut Ctx, undo: &journal::Undo) -> Result<usize, Cancelled> 
     // A folder with nothing but copies goes to the recycle bin as a whole.
     let ours: HashSet<&Path> = undo.copies.iter().map(|c| &*c.path).chain(undo.folders.iter().map(|f| &*f.0)).collect();
     let mut whole: Vec<&Path> = Vec::new();
+    // Something has been added to these themselves.
+    let more: Vec<&Path> = undo.folders.iter().filter(|(dir, old)| fsutil::has_more(dir, old).unwrap_or(false)).map(|f| &*f.0).collect();
     for (dir, _) in undo.folders.iter().rev().filter(|f| undo.trash && has_trash(&f.0)) {
-        if !whole.iter().any(|w| dir.starts_with(w)) && only_these(dir, &ours) {
+        if !whole.iter().any(|w| dir.starts_with(w)) && !more.iter().any(|m| m.starts_with(dir)) && only_these(dir, &ours) {
             whole.push(dir);
         }
     }
@@ -1902,7 +1906,7 @@ fn still_ours(ctx: &mut Ctx, copy: &journal::Copy) -> Result<Option<Stamp>, Canc
                 ctx.add_totals(0, size);
             }
             match compare(ctx, &copy.from, &copy.path, |ctx, n| ctx.add_bytes(n)) {
-                Ok(Verdict::Same) => None,
+                Ok(Verdict::Same) if !copy.has_more() => None,
                 Err(PumpError::Cancelled) => return Err(Cancelled),
                 _ => Some(copy.why_not()),
             }

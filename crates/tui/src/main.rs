@@ -62,7 +62,7 @@ fn main() -> io::Result<()> {
                 return Ok(());
             }
             "-V" | "--version" => {
-                println!("commander-tui {}", env!("CARGO_PKG_VERSION"));
+                println!("commander-tui {}", commander_version::VERSION);
                 return Ok(());
             }
             mode @ ("-v" | "--view" | "-e" | "--edit") => {
