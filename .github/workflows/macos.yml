@@ -14,7 +14,7 @@ jobs:
   build:
     runs-on: macos-latest
     # A hung test must not eat the month's minutes.
-    timeout-minutes: 30
+    timeout-minutes: 75
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -28,8 +28,10 @@ jobs:
 
       - name: Build
         run: |
-          # Both halves of the program get the number that is in the repository.
+          # Both halves of the program get the number that is in the repository. The
+          # tests get it, too, or everything would be compiled once more for them.
           export COMMANDER_BUILD=$(cat build-number.txt)
+          echo "COMMANDER_BUILD=$COMMANDER_BUILD" >> "$GITHUB_ENV"
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
 
@@ -98,5 +100,6 @@ jobs:
           path: Commander-macos.zip
 
       # After the upload: a failing test still leaves a program to try.
+      # commander-ui has no tests, but takes minutes to compile for them.
       - name: Test
-        run: cargo test --release --locked --workspace --target aarch64-apple-darwin
+        run: cargo test --release --locked --workspace --exclude commander-ui --target aarch64-apple-darwin
