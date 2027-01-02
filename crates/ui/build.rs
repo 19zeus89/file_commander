@@ -20,6 +20,9 @@ const MENU_BAR: &str = r#"
 fn main() {
     let config = slint_build::CompilerConfiguration::new()
         .with_style("fluent".into())
+        // The next one counts elements of `if` and `for` in the size of what is around them,
+        // and all windows are laid out without that.
+        .with_edition((1, 18))
         // The same English text always has the same translation.
         .with_default_translation_context(slint_build::DefaultTranslationContext::None);
     // COMMANDER_UI=macos shows the version of macOS on other systems, for checks.

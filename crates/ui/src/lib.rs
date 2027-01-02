@@ -33,7 +33,7 @@ pub fn translate_with(find: Find) {
 /// all of them, and many look different in each language, so the one for the
 /// language of the program comes first and the others fill its gaps.
 pub fn east_asian_fonts(language: &str) {
-    use slint::fontique_011::{fontique, shared_collection};
+    use slint::fontique_012::{fontique, shared_collection};
     const CHINESE: [&str; 3] = ["Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC"];
     const JAPANESE: [&str; 3] = ["Yu Gothic UI", "Hiragino Sans", "Noto Sans CJK JP"];
     const KOREAN: [&str; 3] = ["Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans CJK KR"];

@@ -8,7 +8,7 @@ exclude = ["original", "vendor"]
 version = "0.8.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-rust-version = "1.93"
+rust-version = "1.95"
 
 [workspace.dependencies]
 commander-core = { path = "crates/core" }
@@ -19,7 +19,7 @@ commander-pdf = { path = "crates/pdf" }
 commander-ssh = { path = "crates/ssh" }
 commander-ui = { path = "crates/ui" }
 commander-version = { path = "crates/version" }
-slint = { version = "1.13", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "accessibility", "raw-window-handle-06", "image-default-formats"] }
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "accessibility", "raw-window-handle-06", "image-default-formats"] }
 
 # See vendor/README.md
 [patch.crates-io]

@@ -53,6 +53,10 @@ sysinfo = { version = ">=0.37, <0.41", default-features = false, features = ["di
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Wayland has a clipboard of its own, without this the one of X11 is used.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+arboard = { version = "3", features = ["wayland-data-control"] }
+
 [dev-dependencies]
 commander-ssh = { workspace = true, features = ["test-server"] }
 tempfile = "3"
