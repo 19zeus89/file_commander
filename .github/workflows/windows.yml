@@ -43,6 +43,11 @@ jobs:
       # After the upload: a failing test still leaves a program to try.
       - name: Test
         shell: bash
+        env:
+          # The machine gives the short name (RUNNER~1), Windows answers with the
+          # long one, and the tests take them for two folders.
+          TMP: C:\Users\runneradmin\AppData\Local\Temp
+          TEMP: C:\Users\runneradmin\AppData\Local\Temp
         run: |
           cargo test --release --locked --no-fail-fast --workspace --exclude commander-ui 2>&1 | tee tests.txt || {
             sed -n 's/^test \(.*\) \.\.\. FAILED$/::error::\1/p' tests.txt
