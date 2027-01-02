@@ -464,9 +464,10 @@ mod imp {
 #[cfg(all(unix, not(target_os = "macos")))]
 mod imp {
     use crate::app::App;
+    use crate::modifiers::Modifiers;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use slint::winit_030::winit::{dpi::PhysicalPosition, event::WindowEvent, window::Window};
-    use slint::winit_030::{EventResult, WinitWindowAccessor};
+    use slint::winit_030::WinitWindowAccessor;
     use slint::ComponentHandle;
     use std::cell::Cell;
     use std::rc::Rc;
@@ -559,6 +560,7 @@ mod imp {
         });
         // The system tells it only in this way.
         let a = Rc::downgrade(app);
+        let modifiers = Modifiers::default();
         app.win.window().on_winit_window_event(move |window, event| {
             if let Some(app) = a.upgrade() {
                 let free = is_free(window);
@@ -574,7 +576,7 @@ mod imp {
                     _ => {}
                 }
             }
-            EventResult::Propagate
+            modifiers.filter(window, event)
         });
     }
 }

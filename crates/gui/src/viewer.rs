@@ -593,6 +593,8 @@ impl Viewer {
         v.join(series);
         crate::dress!(app, win);
         crate::place::place(win.window(), Some(app.win.window()), (920, 680));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        crate::modifiers::watch(win.window());
         let _ = win.show();
         crate::dress!(app, win);
         v.resize();
@@ -2227,6 +2229,8 @@ impl Editor {
         e.title();
         crate::dress!(app, e.win);
         crate::place::place(e.win.window(), Some(app.win.window()), (920, 680));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        crate::modifiers::watch(e.win.window());
         let _ = e.win.show();
         crate::dress!(app, e.win);
         e.paint();

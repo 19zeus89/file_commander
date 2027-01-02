@@ -20,6 +20,8 @@ mod icons;
 mod keys;
 mod marked;
 mod marks;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod modifiers;
 mod office;
 mod page;
 mod packed;

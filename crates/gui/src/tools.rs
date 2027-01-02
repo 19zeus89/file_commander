@@ -50,6 +50,8 @@ macro_rules! window {
                 });
                 crate::dress!(app, self.win);
                 crate::place::place(self.win.window(), Some(app.win.window()), $size);
+                #[cfg(all(unix, not(target_os = "macos")))]
+                crate::modifiers::watch(self.win.window());
                 if let Err(e) = self.win.show() {
                     return app.error(e.to_string());
                 }
