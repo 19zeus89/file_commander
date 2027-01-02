@@ -969,7 +969,8 @@ impl App {
         std::thread::spawn(move || {
             let list = commander_core::drives::list();
             let _ = tx.send(Box::new(move |app: &mut App| {
-                let list = commander_core::drives::with_computers(list, &app.cfg.servers);
+                let list = drives::with_computers(list, &app.cfg.servers);
+                let list = drives::with_home(list, app.cfg.settings.show_home);
                 for side in 0..2 {
                     let dir = app.tab(side).location.work_dir();
                     if app.drives.iter().any(|d| d.has(&dir) && d.is_gone(&list)) {

@@ -1,6 +1,6 @@
 import { ListView, ScrollView, LineEdit, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Icons } from "icons.slint";
+import { DriveIcons, Icons } from "icons.slint";
 import { Icon, ToolButton, VLine } from "widgets.slint";
 
 export struct FileRow {
@@ -27,11 +27,9 @@ export struct FileRow {
 
 export struct FileIcon { image: image, side: length }
 export struct TabInfo { title: string, locked: bool, tree: bool }
-/// `computer` is 0 for a drive of this computer; for another one it tells about
-/// the connection: 1 none, 2 is being made, 3 works, 4 lost. 5 is a phone, 6 the
-/// network, 7 a phone whose cable has to be connected again, 8 a network drive,
-/// 9 a disc or an image of one.
-export struct DriveInfo { label: string, tip: string, removable: bool, active: bool, computer: int }
+/// `sign` is the name of an icon, see `DriveIcons`. That of another computer tells
+/// about the connection, too.
+export struct DriveInfo { label: string, tip: string, active: bool, sign: string }
 /// A column of the brief view or a line of thumbnails.
 export struct BriefColumn { first: int, rows: [FileRow] }
 
@@ -149,8 +147,9 @@ global Metrics {
     out property <length> icon: ceil(Panels.icon-size * 1.125 / 1px) * 1px;
     out property <length> row: max(round((Theme.font-size + 13px) / 1px) * 1px, icon + 6px);
     property <float> scale: max(1, Theme.font-size / 13px);
-    out property <length> ext: 54px * scale;
-    out property <length> attr: 82px * scale;
+    // Whole pixels, or everything beside these columns stands between two of them.
+    out property <length> ext: round(54 * scale) * 1px;
+    out property <length> attr: round(82 * scale) * 1px;
     // A thumbnail with two lines for the name.
     out property <length> cell: Panels.thumb-size + ceil(Theme.font-size * 2.7 / 1px) * 1px + 20px;
 }
@@ -321,6 +320,9 @@ component Crumb inherits Rectangle {
 }
 
 export component FilePanel inherits Rectangle {
+    // Here and not in the card below: what is cut by round corners is drawn as a picture
+    // first, and that makes all letters soft if it does not stand on a whole pixel.
+    clip: true;
     in property <int> side;
     in property <PanelState> state;
     in property <[TabInfo]> tabs;
@@ -457,7 +459,6 @@ export component FilePanel inherits Rectangle {
             border-radius: 8px;
             border-width: 1px;
             border-color: root.state.active ? Theme.control-border : Theme.card-border;
-            clip: true;
 
             VerticalLayout {
                 padding: 1px;
@@ -589,17 +590,15 @@ export component FilePanel inherits Rectangle {
                             padding-left: drive-row.tight ? 5px : 8px;
                             padding-right: self.padding-left;
                             spacing: drive-row.tight ? 3px : 5px;
-                            if !drive-row.tight || d.removable || d.computer > 0: VerticalLayout {
+                            if !drive-row.tight || d.sign != "drive": VerticalLayout {
                                 alignment: center;
                                 Icon {
-                                    size: d.computer == 4 ? 16px : 14px;
-                                    source: d.computer == 9 ? Icons.disc : d.computer == 8 ? Icons.netdrive : d.computer == 4 ? Icons.computerlost : d.computer == 5 || d.computer == 7 ? Icons.phone
-                                        : d.computer == 6 ? Icons.network : d.computer > 0 ? Icons.computer
-                                        : d.removable ? Icons.usb : Icons.drive;
-                                    tint: d.computer == 4 || d.computer == 7 ? Theme.danger : d.computer == 3 ? Theme.success
+                                    size: d.sign == "computer-lost" ? 16px : 14px;
+                                    source: DriveIcons.icon(d.sign);
+                                    tint: DriveIcons.is-lost(d.sign) ? Theme.danger : d.sign == "connected" ? Theme.success
                                         : d.active ? Theme.text : Theme.text-secondary;
                                     // Breathes while the connection is being made.
-                                    opacity: d.computer == 2 ? 0.6 + 0.4 * sin(360deg * mod(animation-tick(), 1.2s) / 1.2s) : 1.0;
+                                    opacity: d.sign == "connecting" ? 0.6 + 0.4 * sin(360deg * mod(animation-tick(), 1.2s) / 1.2s) : 1.0;
                                 }
                             }
                             Text {

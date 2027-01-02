@@ -80,3 +80,21 @@ export global Icons {
     out property <image> app: @image-url("icons/app.svg");
     out property <image> folder: @image-url("../../icons/svg/folder.svg");
 }
+
+/// The signs of the drives in the bar over the files and in the list of them.
+export global DriveIcons {
+    pure public function icon(sign: string) -> image {
+        return sign == "home" ? Icons.home
+            : sign == "usb" ? Icons.usb
+            : sign == "disc" ? Icons.disc
+            : sign == "share" ? Icons.netdrive
+            : sign == "network" ? Icons.network
+            : sign == "phone" || sign == "phone-lost" ? Icons.phone
+            : sign == "computer-lost" ? Icons.computerlost
+            : sign == "computer" || sign == "connecting" || sign == "connected" ? Icons.computer
+            : Icons.drive;
+    }
+    pure public function is-lost(sign: string) -> bool {
+        return sign == "computer-lost" || sign == "phone-lost";
+    }
+}

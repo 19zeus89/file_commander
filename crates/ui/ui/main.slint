@@ -467,7 +467,8 @@ export component MainWindow inherits Window {
                 vertical-stretch: 1;
                 property <length> gap: 8px;
                 property <length> total: root.stacked ? self.height : self.width;
-                property <length> first: max(160px, min(total - 160px - gap, (total - gap) * root.split));
+                // On a whole pixel of the screen.
+                property <length> first: round(max(160px, min(total - 160px - gap, (total - gap) * root.split)) / 1phx) * 1phx;
 
                 left-panel := FilePanel {
                     x: 6px;

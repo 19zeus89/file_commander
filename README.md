@@ -162,7 +162,7 @@ cargo build --release
 
 ## Настройки
 
-Обе программы хранят их в одном файле `config.json`: в Windows это `%APPDATA%\commander`, в Linux `~/.config/commander`, в macOS `~/Library/Application Support/commander`.
+Обе программы хранят их в одном файле `config.json`: в Windows это `%APPDATA%\commander`, в Linux `~/.config/commander`, в macOS `~/Library/Application Support/commander`. Путь виден внизу слева в окне настроек и в «О программе», там же кнопка, которая открывает эту папку в активной вкладке.
 
 | Переменная | Зачем |
 |---|---|

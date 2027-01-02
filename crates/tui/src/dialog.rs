@@ -4,6 +4,7 @@ use crate::app::App;
 use crate::draw::{clip, width, Canvas};
 use crate::keys;
 use crate::theme::*;
+use commander_core::drives::has_letter;
 use commander_core::keyboard::starts_with;
 use commander_core::tr;
 use crossterm::event::KeyEvent;
@@ -332,8 +333,12 @@ impl Dialog {
                             let Some(c) = keys::typed(e).filter(|c| c.is_alphanumeric()) else {
                                 return Outcome::Open;
                             };
-                            let hits: Vec<usize> =
+                            let mut hits: Vec<usize> =
                                 (0..items.len()).filter(|&i| starts_with(&items[i], c)).collect();
+                            let drive = |i: &usize| self.letters && has_letter(&items[*i]);
+                            if hits.iter().any(drive) {
+                                hits.retain(drive);
+                            }
                             let next = hits.iter().find(|i| **i > *at).or(hits.first());
                             *at = next.copied().unwrap_or(*at);
                             if self.letters && hits.len() == 1 {

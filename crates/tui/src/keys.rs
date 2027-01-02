@@ -1,6 +1,6 @@
 //! Names of keys, the same as in the GUI: "Ctrl+Shift+F5".
 
-use commander_core::keyboard::latin;
+use commander_core::keyboard::{is_tilde, latin};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::HashSet;
 
@@ -46,6 +46,10 @@ pub fn name(e: &KeyEvent) -> String {
     let mut shift = e.modifiers.contains(KeyModifiers::SHIFT);
     let base = match e.code {
         KeyCode::Char(' ') => "Space".to_string(),
+        KeyCode::Char(c) if (ctrl || alt) && is_tilde(c) => {
+            shift = false;
+            "~".into()
+        }
         KeyCode::Char(c) => {
             let l = latin(c.to_lowercase().next().unwrap_or(c));
             shift &= l.is_ascii_alphanumeric();

@@ -89,13 +89,13 @@ fn computer(location: &Location) -> Option<String> {
     fs::computer(&location.work_dir())
 }
 
-/// How the panel shows a drive: see `DriveInfo` in Slint.
-pub fn status_number(name: &str) -> i32 {
+/// See `DriveIcons` in Slint.
+pub fn status_sign(name: &str) -> &'static str {
     match ssh::status(name) {
-        Status::Offline => 1,
-        Status::Connecting => 2,
-        Status::Online => 3,
-        Status::Lost => 4,
+        Status::Offline => "computer",
+        Status::Connecting => "connecting",
+        Status::Online => "connected",
+        Status::Lost => "computer-lost",
     }
 }
 

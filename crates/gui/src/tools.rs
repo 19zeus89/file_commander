@@ -120,6 +120,7 @@ fn form(s: &Settings) -> SettingsForm {
         command_line: s.show_command_line,
         function_keys: s.show_function_keys,
         drive_bar: s.show_drive_bar,
+        home: s.show_home,
         attributes: s.show_attributes,
         whole_names: s.brief_whole_names.min(255) as i32,
         // A length written into the file by hand is shown as the nearest one.
@@ -170,11 +171,21 @@ pub fn open_settings(app: &Rc<App>, page: i32) {
     win.set_form(form(&app.cfg.borrow().settings));
     win.set_page(page);
     win.set_max_threads(threads::available() as i32);
-    win.set_config_path(commander_core::config::Config::dir().display().to_string().into());
+    // There is little room for it: a new line begins after a whole name.
+    let place = commander_core::config::Config::dir().display().to_string();
+    let parts: Vec<_> = place.split_inclusive(std::path::MAIN_SEPARATOR).collect();
+    win.set_config_path(parts.join("\u{200b}").into());
     let t = Rc::new(SettingsTool { win, setup: Default::default(), programs: Default::default(), filter: Default::default() });
     t.show_quick(app, &app.cfg.borrow().settings.quick_actions);
     t.texts(app);
     t.connect_setup(app);
+    let (me, a) = (Rc::downgrade(&t), Rc::downgrade(app));
+    t.win.on_open_config(move || {
+        let (Some(me), Some(app)) = (me.upgrade(), a.upgrade()) else { return };
+        // The window would stand before what it has opened.
+        forget(&app, &me);
+        app.open_settings_folder();
+    });
     let (me, a) = (Rc::downgrade(&t), Rc::downgrade(app));
     let change = move |f: Box<dyn FnOnce(&mut Vec<String>)>| {
         let me = me.clone();
@@ -287,6 +298,7 @@ impl SettingsTool {
         self.win.set_thumb_sizes(model(SIZES.map(|n| SharedString::from(format!("{n} × {n}"))).to_vec()));
         self.show_date();
         self.win.set_title_key(app.key_of("Palette").into());
+        self.win.set_home_sign(if cfg!(windows) { "" } else { "~" }.into());
         let most = format!("{} ({})", tr("As many as possible"), threads::available());
         let kinds = [tr("Only one thread"), tr("A given number"), most];
         self.win.set_thread_kinds(model(kinds.map(SharedString::from).to_vec()));
@@ -347,6 +359,7 @@ impl SettingsTool {
             s.show_command_line = f.command_line;
             s.show_function_keys = f.function_keys;
             s.show_drive_bar = f.drive_bar;
+            s.show_home = f.home;
             s.show_attributes = f.attributes;
             s.brief_whole_names = f.whole_names.clamp(8, 255) as usize;
             s.brief_name_length = NAME_LENGTHS.get(f.name_length as usize).copied().unwrap_or(0);

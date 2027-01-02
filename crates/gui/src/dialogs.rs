@@ -1,6 +1,7 @@
 //! Dialogs inside the main window and short menus.
 
 use crate::app::App;
+use commander_core::drives::has_letter;
 use commander_core::keyboard::starts_with;
 use commander_core::ops::Side;
 use commander_core::tr;
@@ -315,11 +316,15 @@ impl App {
             let current = app.win.get_flyout_current();
             let (next, only) = {
                 let menu = app.menu.borrow();
-                let hits: Vec<i32> = (0i32..)
+                let mut hits: Vec<i32> = (0i32..)
                     .zip(&menu.items)
                     .filter(|(_, m)| m.enabled && m.action.is_some() && starts_with(&m.title, c))
                     .map(|(i, _)| i)
                     .collect();
+                let drive = |i: &i32| menu.letters && has_letter(&menu.items[*i as usize].title);
+                if hits.iter().any(drive) {
+                    hits.retain(drive);
+                }
                 let next = hits.iter().find(|i| **i > current).or(hits.first()).copied();
                 (next, menu.letters && hits.len() == 1)
             };
@@ -348,6 +353,8 @@ pub struct MenuItem {
     pub detail: String,
     pub enabled: bool,
     pub checked: bool,
+    /// The icon of a drive, see `DriveIcons` in Slint.
+    pub sign: &'static str,
     /// `None` is a separator, or a heading if there is a title.
     pub action: Option<Action>,
 }
@@ -359,6 +366,7 @@ impl MenuItem {
             detail: String::new(),
             enabled: true,
             checked: false,
+            sign: "",
             action: Some(Rc::new(action)),
         }
     }
@@ -373,6 +381,11 @@ impl MenuItem {
         self
     }
 
+    pub fn sign(mut self, sign: &'static str) -> Self {
+        self.sign = sign;
+        self
+    }
+
     pub fn separator() -> MenuItem {
         MenuItem::heading("")
     }
@@ -383,6 +396,7 @@ impl MenuItem {
             detail: String::new(),
             enabled: false,
             checked: false,
+            sign: "",
             action: None,
         }
     }
@@ -413,6 +427,7 @@ impl App {
                 separator: m.action.is_none(),
                 enabled: m.enabled,
                 checked: m.checked,
+                sign: m.sign.into(),
             })
             .collect();
         self.generation.set(self.generation.get() + 1);

@@ -3,19 +3,22 @@
 #[cfg(windows)]
 mod imp {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::rc::Rc;
     use std::sync::OnceLock;
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{
         DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
         DWMWA_USE_IMMERSIVE_DARK_MODE,
     };
     use windows_sys::Win32::UI::Controls::MARGINS;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetFocus};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, GetWindowPlacement, SetWindowPlacement, GWL_STYLE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
-        WS_CAPTION,
+        DefWindowProcW, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, SetWindowPlacement, GWL_STYLE,
+        SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WM_NCACTIVATE, WM_NCDESTROY, WM_SETTINGCHANGE, WS_CAPTION, WS_SYSMENU,
     };
 
     /// First build that has DWMWA_SYSTEMBACKDROP_TYPE (Windows 11 22H2).
@@ -137,7 +140,7 @@ mod imp {
     /// happens if the user has gone to another program meanwhile.
     pub fn return_after(mut child: std::process::Child, window: &slint::Window) {
         use std::time::{Duration, Instant};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, IsWindow, SetForegroundWindow};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, SetForegroundWindow};
         let ours = handle(window);
         if ours == 0 {
             return;
@@ -184,6 +187,65 @@ mod imp {
         });
     }
 
+    /// Before Windows 11 only the background of the title bar changes at once. The
+    /// name and the buttons keep their colour until the window becomes active or
+    /// not: white ones cannot be seen on white.
+    fn colour_title(hwnd: HWND, dark: bool) {
+        /// The number before Windows 10 2004.
+        const OLDER: i32 = 19;
+        if !set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32) {
+            set(hwnd, OLDER, dark as u32);
+        }
+        // SAFETY: a window that is gone only makes the functions fail.
+        unsafe {
+            // The own title bar of the main window has no menu.
+            if !has_mica() && GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_SYSMENU != 0 {
+                let active = GetForegroundWindow() == hwnd;
+                // Not sent to the window: it would believe that it has lost the focus.
+                for on in [!active, active] {
+                    DefWindowProcW(hwnd, WM_NCACTIVATE, on as WPARAM, 0);
+                }
+            }
+        }
+    }
+
+    type IsDark = Rc<dyn Fn() -> Option<bool>>;
+
+    thread_local! {
+        static TITLES: RefCell<HashMap<isize, IsDark>> = RefCell::default();
+    }
+
+    /// The window library gives the title bar the colour of the system at every
+    /// message about the settings of it, whatever has been chosen in the program.
+    pub fn keep_title(window: &slint::Window, dark: impl Fn() -> Option<bool> + 'static) {
+        let window = handle(window);
+        TITLES.with(|t| t.borrow_mut().insert(window, Rc::new(dark)));
+        // SAFETY: the window belongs to this thread, the function lives as long as the
+        // program. It is installed once, however often this is called.
+        unsafe { SetWindowSubclass(window as HWND, Some(settings), 2, 0) };
+    }
+
+    unsafe extern "system" fn settings(window: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+        let number = window as isize;
+        match msg {
+            WM_SETTINGCHANGE => {
+                // Another theme of the system is known to the window only then.
+                let _ = slint::invoke_from_event_loop(move || {
+                    let dark = TITLES.with(|t| t.borrow().get(&number).cloned());
+                    if let Some(dark) = dark.and_then(|d| d()) {
+                        colour_title(number as HWND, dark);
+                    }
+                });
+            }
+            WM_NCDESTROY => {
+                let _ = TITLES.try_with(|t| t.borrow_mut().remove(&number));
+            }
+            _ => {}
+        }
+        // SAFETY: the arguments go on as they have come.
+        unsafe { DefSubclassProc(window, msg, w, l) }
+    }
+
     /// `None` when the window does not exist yet, false when it has to draw its
     /// own background.
     pub fn style_window(window: &slint::Window, dark: bool) -> Option<bool> {
@@ -192,7 +254,7 @@ mod imp {
             return Some(false);
         };
         let hwnd = h.hwnd.get() as HWND;
-        set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
+        colour_title(hwnd, dark);
         if has_mica() {
             // The backdrop is drawn only behind the frame, so the frame covers
             // the whole window.
@@ -233,6 +295,8 @@ mod imp {
     }
 
     pub fn take_keys(_: &slint::Window) {}
+
+    pub fn keep_title(_: &slint::Window, _: impl Fn() -> Option<bool> + 'static) {}
 
     pub fn full_screen(window: &slint::Window, on: bool) {
         window.set_fullscreen(on);

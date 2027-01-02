@@ -13,7 +13,7 @@ use commander_core::journal;
 use commander_core::packing::{Plan, FOLDERS};
 use commander_core::ops::{self, AttrChange, DeleteMode, Exists, Job, Op};
 use commander_core::sort::SortKey;
-use commander_core::drives::{has_trash, DriveKind};
+use commander_core::drives::{self, has_trash, Drive, DriveKind};
 use commander_core::{format, fs, i18n, listing, ssh, tr, vfs, Entry, Location};
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::time::{Duration, Instant};
@@ -333,17 +333,29 @@ impl App {
                 self.load(load);
             }
             "Options" => self.options(),
-            "About" => self.info(
-                "Commander",
-                format!(
-                    "{} {}\n\n{}",
+            "SettingsFolder" => self.open_settings_folder(),
+            "About" => {
+                let text = format!(
+                    "{} {}\n\n{}\n\n{}",
                     tr("Version"),
                     commander_version::VERSION,
-                    tr("A two-panel file manager in Rust.")
-                ),
-            ),
+                    tr("A two-panel file manager in Rust."),
+                    settings_place()
+                );
+                Dialog::new("Commander")
+                    .message(text)
+                    .buttons(&["Open the folder", "OK"])
+                    .accept(self, |app, _| app.open_settings_folder());
+            }
             _ => {}
         }
+    }
+
+    /// In the active tab, with the cursor on the file.
+    fn open_settings_folder(&mut self) {
+        // A new installation has no file yet.
+        self.save();
+        self.go(self.active, Location::Local(Config::dir()), Some("config.json".into()));
     }
 
     pub fn rearrange(&mut self) {
@@ -398,6 +410,7 @@ impl App {
         text.extend(
             COMMANDS.iter().filter(|c| !c.keys.is_empty()).map(|c| line(&c.keys.join(", "), c.title)),
         );
+        text.extend([String::new(), settings_place()]);
         self.info(&tr("Keyboard shortcuts"), text.join("\n"));
     }
 
@@ -413,7 +426,7 @@ impl App {
 
     pub fn drives_dialog(&mut self, side: usize) {
         let list = self.drives.clone();
-        let label = |d: &commander_core::drives::Drive| match d.total {
+        let label = |d: &Drive| match d.total {
             _ if d.kind == DriveKind::Remote => {
                 let state = tr(match ssh::status(&d.label) {
                     ssh::Status::Offline => "Not connected",
@@ -424,6 +437,7 @@ impl App {
                 format!("{:<6} {:<20} {state}", d.label, d.volume)
             }
             _ if d.kind == DriveKind::Network => d.label.clone(),
+            _ if d.kind == DriveKind::Home && d.label != "~" => format!("⌂ {}  {}", d.label, fs::show(&d.path)),
             _ if d.kind == DriveKind::Phone && commander_core::phone::is_lost(&d.label) => {
                 format!("{}  {}", d.label, tr("Connect the cable again"))
             }
@@ -441,7 +455,8 @@ impl App {
             app.active = side;
             // Return to the last directory used on the drive.
             let here = d.has(&app.work_dir());
-            let last = app.cfg.dir_history.iter().find(|p| d.has(p) && d.kind != DriveKind::Network).cloned();
+            let always_root = matches!(d.kind, DriveKind::Home | DriveKind::Network);
+            let last = app.cfg.dir_history.iter().find(|p| d.has(p) && !always_root).cloned();
             if d.kind == DriveKind::Remote {
                 let to = if here { Some(app.tab(side).location.clone()) } else { last.map(Location::Local) };
                 return app.visit(side, d.label, to, Default::default());
@@ -451,7 +466,9 @@ impl App {
         });
         // The current drive is chosen from the beginning.
         let here = self.tab(side).location.work_dir();
-        let at = self.drives.iter().position(|d| d.has(&here));
+        let on = |d: &&Drive| d.kind != DriveKind::Home && d.has(&here);
+        let drive = self.drives.iter().filter(on).max_by_key(|d| d.path.as_os_str().len());
+        let at = drive.and_then(|drive| self.drives.iter().position(|d| d == drive));
         let Some(d) = self.dialogs.back_mut() else { return };
         d.letters = true;
         if let (Some(at), Some((_, crate::dialog::Control::List { at: a, .. }))) =
@@ -1203,6 +1220,7 @@ impl App {
         let mut threads = vec![format!("{} ({most})", tr("As many as possible")), tr("Only one thread")];
         threads.extend((2..=most).map(|n| n.to_string()));
         Dialog::new(tr("Settings"))
+            .message(settings_place())
             .choice(&tr("Language"), languages, language)
             .choice(&tr("Size format"), vec![tr("Short (1.5 M)"), tr("Bytes")], bytes)
             .check(&tr("Show hidden files"), s.show_hidden)
@@ -1226,6 +1244,7 @@ impl App {
                 vec![tr("Like hidden files"), tr("Always shown"), tr("Never shown")],
                 s.show_dots.map_or(0, |on| if on { 1 } else { 2 }),
             )
+            .check(&tr("Home folder with the name of the user"), s.show_home)
             .buttons(&["Save", "Cancel"])
             .accept(self, |app, r| {
                 let s = &mut app.cfg.settings;
@@ -1248,6 +1267,8 @@ impl App {
                 s.date_format = if r.index(9) == 1 { DateFormat::Regional } else { DateFormat::Fixed };
                 format::set_dates(s.date_format);
                 s.show_dots = [None, Some(true), Some(false)][r.index(10)];
+                s.show_home = r.checked(11);
+                app.drives = drives::with_home(std::mem::take(&mut app.drives), s.show_home);
                 app.rearrange();
                 app.save();
             });
@@ -1269,4 +1290,8 @@ fn attribute_bits(unix: bool) -> &'static [(&'static str, u32)] {
         ("Others: write", 0o002),
         ("Others: execute", 0o001),
     ]
+}
+
+fn settings_place() -> String {
+    format!("{}: {}", tr("The settings are kept here"), Config::dir().display())
 }

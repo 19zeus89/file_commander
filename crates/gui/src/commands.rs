@@ -4,9 +4,9 @@
 use crate::app::{later, App, Look};
 use crate::dialogs::{Dialog, Menu, MenuItem};
 use crate::keys;
-use commander_core::config::{After, Program, ViewMode, LINE, SPACE};
+use commander_core::config::{After, Config, Program, ViewMode, LINE, SPACE};
 use commander_core::launch;
-use commander_core::keyboard::latin;
+use commander_core::keyboard::{is_tilde, latin};
 use commander_core::sort::SortKey;
 use commander_core::drives::DriveKind;
 use commander_core::{archive, clip, fs, tr, Location};
@@ -137,7 +137,7 @@ commands! {
     "ViewHistoryNext", "Forward", "Alt+Right";
     "ChangeDirToParent", "Parent directory", "Ctrl+PgUp", "Backspace";
     "ChangeDirToRoot", "Root of the drive", "Ctrl+\\";
-    "ChangeDirToHome", "Home folder", "Ctrl+Shift+Home";
+    "ChangeDirToHome", "Home folder", "Ctrl+~", "Ctrl+Shift+Home";
     "EditPath", "Edit the path", "Ctrl+G", "Alt+D";
     "ChooseFolder", "Choose another folder";
     "LeftOpenDrives", "Drives of the left panel", "Alt+F1";
@@ -169,6 +169,7 @@ commands! {
     "HorizontalFilePanels", "Panels one above the other";
     "FullScreen", "Full screen", "F11", "Alt+F11";
     "Options", "Settings", "Ctrl+,";
+    "SettingsFolder", "Folder with the settings";
     "Palette", "All commands", "Ctrl+Shift+P";
     "Help", "Keyboard shortcuts", "F1";
     "About", "About the program";
@@ -239,8 +240,8 @@ pub const MENUS: &[(&str, &[&str])] = &[
         "SortByAttr", "ReverseOrder", "-", "ShowSysFiles", "FlatView", "QuickView",
         "HorizontalFilePanels", "FullScreen", "-", "Refresh",
     ]),
-    ("Configuration", &["Options"]),
-    ("Help", &["Help", "About"]),
+    ("Configuration", &["Options", "SettingsFolder"]),
+    ("Help", &["Help", "SettingsFolder", "About"]),
 ];
 
 /// Those that have a mark in the menu.
@@ -279,6 +280,11 @@ pub fn key_name(text: &str, ctrl: bool, alt: bool, shift: bool) -> Option<String
         // Shift, Ctrl and so on; the rest of the private area.
         '\u{10}'..='\u{18}' | '\u{f700}'..='\u{f8ff}' => return None,
         c if c.is_control() => return None,
+        // With Shift or without, as it is called on the key.
+        c if (ctrl || alt) && is_tilde(c) => {
+            shift_matters = false;
+            "~".into()
+        }
         c => {
             let l = latin(c.to_lowercase().next().unwrap_or(c));
             // "+" needs Shift on the main keyboard and none on the numeric one.
@@ -417,7 +423,7 @@ impl App {
                 if let Some(n) = digit(&key, "Alt+") {
                     self.tab_by_index(n);
                 } else if let Some(n) = digit(&key, "Ctrl+") {
-                    self.go_drive(side, n);
+                    self.go_drive_number(side, n);
                 } else if !ctrl && !alt || altgr {
                     return self.typed(text);
                 } else {
@@ -838,6 +844,7 @@ impl App {
                 })
                 .detail(match d.total {
                     _ if d.kind == DriveKind::Remote => crate::computers::status_text(&d.label),
+                    _ if d.kind == DriveKind::Home => fs::show(&d.path),
                     0 => String::new(),
                     t => format!(
                         "{} / {}",
@@ -846,13 +853,14 @@ impl App {
                     ),
                 })
                 .checked(i == current)
+                .sign(crate::app::drive_sign(d))
             });
         let mut items: Vec<MenuItem> = items.collect();
         items.push(MenuItem::separator());
         items.push(MenuItem::new(tr("Connect a computer over SSH"), move |app| {
             app.activate(side);
             app.add_computer();
-        }));
+        }).sign("computer"));
         let (x, y) = self.menu_place(side);
         let menu = Menu { title: tr("Drives"), items, width: 320.0, letters: true, ..Default::default() };
         self.show_menu(menu, x, y, current);
@@ -1183,17 +1191,30 @@ impl App {
                 crate::platform::full_screen(w, !w.is_fullscreen());
                 self.sync_title();
             }
-            "About" => self.info(
-                "Commander",
-                format!(
-                    "{} {}\n\n{}",
+            "SettingsFolder" => self.open_settings_folder(),
+            "About" => {
+                let text = format!(
+                    "{} {}\n\n{}\n\n{}:\n{}",
                     tr("Version"),
                     commander_version::VERSION,
-                    tr("A two-panel file manager in Rust.")
-                ),
-            ),
+                    tr("A two-panel file manager in Rust."),
+                    tr("The settings are kept here"),
+                    Config::dir().display()
+                );
+                Dialog::new("Commander")
+                    .message(text)
+                    .buttons(&["Open the folder", "OK"])
+                    .accept(self, |app, _| app.open_settings_folder());
+            }
             _ => eprintln!("unknown command {name}"),
         }
+    }
+
+    /// In the active tab, with the cursor on the file.
+    pub fn open_settings_folder(self: &Rc<Self>) {
+        // A new installation has no file yet.
+        self.save();
+        self.go(self.active.get(), Location::Local(Config::dir()), Some("config.json".into()));
     }
 
     fn exit(self: &Rc<Self>) {
@@ -1260,6 +1281,10 @@ mod tests {
         assert_eq!(key_name("с", true, false, false).as_deref(), Some("Ctrl+C"));
         assert_eq!(key_name("С", true, false, true).as_deref(), Some("Ctrl+Shift+C"));
         assert_eq!(key_name("і", true, false, false).as_deref(), Some("Ctrl+S"));
+        for (text, shift) in [("`", false), ("~", true), ("ё", false), ("Ё", true)] {
+            assert_eq!(key_name(text, true, false, shift).as_deref(), Some("Ctrl+~"), "{text}");
+        }
+        assert_eq!(key_name("`", false, false, false).as_deref(), Some("`"));
         // The fields for text get what they know, and only once.
         let field = |text| field_key(text, true, false, false);
         assert_eq!(["с", "м", "ч", "ф", "я", "C"].map(field), ["c", "v", "x", "a", "z", "c"].map(|c| c.chars().next()));

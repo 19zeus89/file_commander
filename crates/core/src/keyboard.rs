@@ -16,6 +16,42 @@ pub fn latin(c: char) -> char {
     }
 }
 
+/// Whether `c` comes from the key under Esc, which is called "~" in all layouts: it
+/// types "`" in the English one, "ё" in the Russian and an apostrophe in the
+/// Ukrainian one.
+pub fn is_tilde(c: char) -> bool {
+    matches!(c, '`' | '~' | 'ё' | 'Ё') || under_esc(c)
+}
+
+/// Asks the layout that is switched on now where the key is.
+#[cfg(windows)]
+fn under_esc(c: char) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, MapVirtualKeyExW, VkKeyScanExW, MAPVK_VK_TO_VSC,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    const PLACE: u32 = 0x29;
+    let mut unit = [0u16; 2];
+    if c.is_ascii_alphanumeric() || c.encode_utf16(&mut unit).len() != 1 {
+        return false;
+    }
+    // SAFETY: only numbers are asked for. In a console the window belongs to another
+    // process, and its layout counts.
+    unsafe {
+        let layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut()));
+        let key = VkKeyScanExW(unit[0], layout);
+        // With AltGr the key means something else.
+        key != -1 && (key >> 8) & 0xff <= 1 && MapVirtualKeyExW(key as u32 & 0xff, MAPVK_VK_TO_VSC, layout) == PLACE
+    }
+}
+
+/// Nobody tells the layout here. The apostrophe is under Esc in the Ukrainian one; in
+/// the others it has nothing to do together with Ctrl.
+#[cfg(not(windows))]
+fn under_esc(c: char) -> bool {
+    matches!(c, '\'' | '\u{2bc}' | '\u{2019}')
+}
+
 /// Whether the key that types `typed` stands for the first letter of `title`.
 pub fn starts_with(title: &str, typed: char) -> bool {
     let low = |c: char| c.to_lowercase().next().unwrap_or(c);
@@ -68,6 +104,12 @@ fn system(c: char) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_key_under_esc() {
+        assert!(['`', '~', 'ё', 'Ё'].into_iter().all(is_tilde));
+        assert!(!['1', 'q', 'й', '\\', '+', '-'].into_iter().any(is_tilde));
+    }
 
     #[test]
     fn letters_of_other_layouts() {

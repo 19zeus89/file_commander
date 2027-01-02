@@ -806,6 +806,46 @@ fn a_letter_opens_a_drive_on_any_layout() {
 }
 
 #[test]
+fn the_folder_of_the_user_is_among_the_drives() {
+    use commander_core::drives::{with_home, Drive, DriveKind};
+    let mut r = Run::new();
+    r.wait("drives", |r| !r.app.drives.is_empty());
+    let home = r.app.drives.iter().find(|d| d.kind == DriveKind::Home).expect("on at first").clone();
+    r.keys("Alt+F1");
+    assert!(r.screen().contains(&format!("⌂ {}", home.label)));
+    r.keys("Esc");
+    // A drive keeps its letter even if the name begins with the same one.
+    let drive = Drive { path: r.left().join("sub"), label: "Q:".into(), kind: DriveKind::Fixed, ..home.clone() };
+    r.app.drives = vec![Drive { label: "quentin".into(), ..home.clone() }, drive];
+    r.keys("Alt+F1 q");
+    r.wait("deep.txt", |r| r.app.tab(0).location.work_dir().ends_with("sub"));
+    // Another name needs only its letter, and leads to the folder itself.
+    r.app.drives[0].label = "zoe".into();
+    r.app.drives[0].path = r.right();
+    r.app.cfg.dir_history.insert(0, r.right().join("deeper"));
+    r.keys("Alt+F1 z");
+    let to = r.right();
+    r.wait("home", |r| r.app.tab(0).location.work_dir() == to);
+    // Without the name it is as it was before.
+    let bare = with_home(std::mem::take(&mut r.app.drives), false);
+    assert_eq!(bare.iter().filter(|d| d.label == "~").count(), !cfg!(windows) as usize);
+    assert!(bare.iter().all(|d| d.kind != DriveKind::Home || d.label == "~"));
+}
+
+#[test]
+fn the_folder_with_the_settings_is_one_step_away() {
+    use commander_core::config::Config;
+    let mut r = Run::new();
+    r.app.command("About");
+    let shown = r.screen();
+    let name = Config::dir().file_name().unwrap().to_string_lossy().into_owned();
+    assert!(shown.contains(&commander_core::tr("The settings are kept here")) && shown.contains(&name), "{shown}");
+    r.keys("Enter");
+    r.wait("settings", |r| r.app.tab(0).location.work_dir() == Config::dir());
+    r.wait("config.json", |r| r.app.tab(0).current().is_some_and(|e| e.name == "config.json"));
+}
+
+#[test]
 fn every_command_can_be_drawn() {
     // Nothing here may start a program or leave the test folder.
     let skip = ["Quit", "Screen", "Home", "Root"];

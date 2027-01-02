@@ -44,6 +44,7 @@ export struct SettingsForm {
     command-line: bool,
     function-keys: bool,
     drive-bar: bool,
+    home: bool,
     attributes: bool,
     name-length: int,
     whole-names: int,
@@ -94,7 +95,8 @@ export component SettingsWindow inherits Window {
     title: @tr("Settings");
     icon: Icons.app;
     min-width: 680px;
-    min-height: 420px;
+    // All pages and the place of the settings below them.
+    min-height: 480px;
     background: Theme.window;
     default-font-size: 13px;
     default-font-family: Theme.font;
@@ -156,6 +158,7 @@ export component SettingsWindow inherits Window {
     in property <string> delete-hint;
     in property <string> menu-hint;
     in property <string> config-path;
+    callback open-config();
     // The name of the program of the system for texts.
     in property <string> system-editor;
     // The installed programs that match the filter.
@@ -165,6 +168,8 @@ export component SettingsWindow inherits Window {
     in property <string> date-sample;
     // The program can have its own title bar here.
     in property <string> title-key;
+    // What the home folder is called without the name of the user; Windows shows none.
+    in property <string> home-sign;
     in property <[ProgramInfo]> programs;
     in property <bool> programs-ready;
     in property <[QuickChoice]> quick;
@@ -194,16 +199,32 @@ export component SettingsWindow inherits Window {
             VerticalLayout {
                 width: 220px;
                 padding: 8px;
-                spacing: 4px;
-                alignment: start;
-                NavItem { icon: Icons.eye; text: @tr("Appearance"); active: root.page == 0; clicked => { root.page = 0; } }
-                NavItem { icon: Icons.columns; text: @tr("Toolbar"); active: root.page == 5; clicked => { root.page = 5; } }
-                NavItem { icon: Icons.brief; text: @tr("Panels"); active: root.page == 1; clicked => { root.page = 1; } }
-                NavItem { icon: Icons.copy; text: @tr("Operations"); active: root.page == 2; clicked => { root.page = 2; } }
-                NavItem { icon: Icons.more; text: @tr("Mouse and menu"); active: root.page == 4; clicked => { root.page = 4; } }
-                NavItem { icon: Icons.terminal; text: @tr("Keyboard"); active: root.page == 3; clicked => { root.page = 3; } }
-                NavItem { icon: Icons.play; text: @tr("Own commands"); active: root.page == 6; clicked => { root.page = 6; } }
-                NavItem { icon: Icons.swap; text: @tr("Transfer"); active: root.page == 7; clicked => { root.page = 7; } }
+                // The place of the settings stays at the bottom.
+                alignment: space-between;
+                VerticalLayout {
+                    spacing: 4px;
+                    NavItem { icon: Icons.eye; text: @tr("Appearance"); active: root.page == 0; clicked => { root.page = 0; } }
+                    NavItem { icon: Icons.columns; text: @tr("Toolbar"); active: root.page == 5; clicked => { root.page = 5; } }
+                    NavItem { icon: Icons.brief; text: @tr("Panels"); active: root.page == 1; clicked => { root.page = 1; } }
+                    NavItem { icon: Icons.copy; text: @tr("Operations"); active: root.page == 2; clicked => { root.page = 2; } }
+                    NavItem { icon: Icons.more; text: @tr("Mouse and menu"); active: root.page == 4; clicked => { root.page = 4; } }
+                    NavItem { icon: Icons.terminal; text: @tr("Keyboard"); active: root.page == 3; clicked => { root.page = 3; } }
+                    NavItem { icon: Icons.play; text: @tr("Own commands"); active: root.page == 6; clicked => { root.page = 6; } }
+                    NavItem { icon: Icons.swap; text: @tr("Transfer"); active: root.page == 7; clicked => { root.page = 7; } }
+                }
+                VerticalLayout {
+                    padding-left: 14px;
+                    padding-right: 6px;
+                    padding-bottom: 8px;
+                    spacing: 4px;
+                    Text { text: @tr("The settings are kept here"); font-size: 12px; color: Theme.text-tertiary; wrap: word-wrap; }
+                    Text { text: root.config-path; max-height: 160px; font-size: 12px; color: Theme.text-secondary; wrap: word-wrap; overflow: elide; }
+                    Rectangle { height: 4px; }
+                    HorizontalLayout {
+                        alignment: start;
+                        Button { text: @tr("Open the folder"); clicked => { root.open-config(); } }
+                    }
+                }
             }
             Rectangle {
                 background: Theme.layer;
@@ -244,6 +265,12 @@ export component SettingsWindow inherits Window {
                             SettingRow {
                                 title: @tr("Drive bar");
                                 Switch { checked <=> root.form.drive-bar; toggled => { root.changed(); } }
+                            }
+                            SettingRow {
+                                title: @tr("Home folder with the name of the user");
+                                description: root.home-sign == "" ? @tr("In the drive bar and in the list of drives")
+                                    : @tr("Otherwise it is shown as “{}”", root.home-sign);
+                                Switch { checked <=> root.form.home; toggled => { root.changed(); } }
                             }
                             SettingRow {
                                 title: @tr("Command line");
@@ -471,7 +498,6 @@ export component SettingsWindow inherits Window {
                                 description: @tr("Empty: the built-in one");
                                 LineEdit { width: 300px; text <=> root.form.viewer; edited => { root.changed(); } }
                             }
-                            Text { text: @tr("Settings file") + ": " + root.config-path; font-size: 12px; color: Theme.text-tertiary; overflow: elide; }
                         }
                     }
                 }

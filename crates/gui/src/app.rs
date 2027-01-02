@@ -251,6 +251,8 @@ pub fn style<W: ComponentHandle + 'static>(win: &W, dark: fn(&W) -> bool, tries:
     let styled = crate::platform::style_window(win.window(), dark(win));
     if styled.is_some() {
         crate::platform::take_keys(win.window());
+        let weak = win.as_weak();
+        crate::platform::keep_title(win.window(), move || weak.upgrade().map(|w| dark(&w)));
     }
     match styled {
         Some(true) => {}
@@ -433,6 +435,7 @@ impl App {
             panels.set_size_sample(if set.size_format == SizeFormat::Bytes { "888 888 888 888" } else { "1023.9 M" }.into());
             self.win.set_show_hidden(set.show_hidden);
         }
+        self.sync_home();
         dress!(self, self.win);
         self.sync_title();
         let menus = crate::commands::MENUS.iter().map(|m| tr(m.0).into()).collect::<Vec<SharedString>>();
@@ -688,22 +691,30 @@ impl App {
             .iter()
             .map(|d| DriveInfo {
                 label: d.label.as_str().into(),
-                tip: drive_tip(d).into(),
-                removable: d.kind == DriveKind::Removable,
+                tip: match self.key_of("ChangeDirToHome") {
+                    key if d.kind == DriveKind::Home && !key.is_empty() => format!("{} ({key})", drive_tip(d)),
+                    _ => drive_tip(d),
+                }.into(),
                 active: here.as_ref() == Some(&d.path),
-                computer: match d.kind {
-                    DriveKind::Remote => crate::computers::status_number(&d.label),
-                    DriveKind::Phone if phone::is_lost(&d.label) => 7,
-                    DriveKind::Phone => 5,
-                    DriveKind::Network => 6,
-                    DriveKind::Share => 8,
-                    DriveKind::Disc => 9,
-                    _ => 0,
-                },
+                sign: drive_sign(d).into(),
             })
             .collect();
         let model = ModelRc::new(VecModel::from(list));
         if side == 0 { self.win.set_left_drives(model) } else { self.win.set_right_drives(model) }
+    }
+
+    /// Shows the folder of the user among the drives as the settings want it.
+    fn sync_home(&self) {
+        let old = self.drives.borrow().clone();
+        // Nothing is known yet.
+        if old.is_empty() {
+            return;
+        }
+        let new = drives::with_home(old.clone(), self.cfg.borrow().settings.show_home);
+        if new != old {
+            *self.drives.borrow_mut() = new;
+            (0..2).for_each(|side| self.sync_drives(side));
+        }
     }
 
     /// Asks the system for the drives; a sleeping network drive may take long.
@@ -711,7 +722,8 @@ impl App {
         std::thread::spawn(|| {
             let list = commander_core::drives::list();
             post(move |app| {
-                let list = commander_core::drives::with_computers(list, &app.cfg.borrow().servers);
+                let list = drives::with_computers(list, &app.cfg.borrow().servers);
+                let list = drives::with_home(list, app.cfg.borrow().settings.show_home);
                 if *app.drives.borrow() == list {
                     return;
                 }
@@ -1527,6 +1539,16 @@ impl App {
         }
     }
 
+    /// The folder of the user has a key of its own and no number.
+    pub fn go_drive_number(self: &Rc<Self>, side: usize, n: usize) {
+        let drives = self.drives.borrow();
+        let i = drives.iter().enumerate().filter(|(_, d)| d.kind != DriveKind::Home).nth(n).map(|(i, _)| i);
+        drop(drives);
+        if let Some(i) = i {
+            self.go_drive(side, i);
+        }
+    }
+
     pub fn go_drive(self: &Rc<Self>, side: usize, i: usize) {
         let Some(drive) = self.drives.borrow().get(i).cloned() else { return };
         if drive.kind == DriveKind::Remote {
@@ -1562,6 +1584,23 @@ impl App {
         } else {
             self.error(format!("{}\n{}", fs::show(&path), tr("The path does not exist")));
         }
+    }
+}
+
+/// The name of its icon, see `DriveIcons` in Slint.
+pub fn drive_sign(d: &Drive) -> &'static str {
+    match d.kind {
+        // As it was before there were names.
+        DriveKind::Home if d.label == "~" => "drive",
+        DriveKind::Home => "home",
+        DriveKind::Remote => crate::computers::status_sign(&d.label),
+        DriveKind::Phone if phone::is_lost(&d.label) => "phone-lost",
+        DriveKind::Phone => "phone",
+        DriveKind::Network => "network",
+        DriveKind::Share => "share",
+        DriveKind::Disc => "disc",
+        DriveKind::Removable => "usb",
+        DriveKind::Fixed => "drive",
     }
 }
 

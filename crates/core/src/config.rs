@@ -138,6 +138,8 @@ pub struct Settings {
     pub show_command_line: bool,
     pub show_function_keys: bool,
     pub show_drive_bar: bool,
+    /// The folder of the user is among the drives under their name.
+    pub show_home: bool,
     /// The column of the file lists.
     pub show_attributes: bool,
     /// How many characters of a name the brief view shows at most; 0 means the
@@ -203,6 +205,7 @@ impl Default for Settings {
             show_command_line: true,
             show_function_keys: true,
             show_drive_bar: true,
+            show_home: true,
             show_attributes: true,
             brief_name_length: 0,
             brief_whole_names: 64,
@@ -354,7 +357,8 @@ impl Config {
     /// `COMMANDER_CONFIG_DIR` overrides the place, e.g. for a portable copy.
     pub fn dir() -> PathBuf {
         if let Some(d) = std::env::var_os("COMMANDER_CONFIG_DIR") {
-            return d.into();
+            // The user sees it and opens it from any folder.
+            return std::path::absolute(&d).unwrap_or(d.into());
         }
         dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("commander")
     }

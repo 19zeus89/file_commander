@@ -128,7 +128,9 @@ export component ContentDialog inherits Rectangle {
 
         box := Rectangle {
             width: min(root.width - 32px, max(root.state.width, 360px));
-            y: root.above + (root.height - root.above - self.height) / 2;
+            // On whole pixels of the screen, or the letters are soft.
+            x: round((root.width - self.width) / 2 / 1phx) * 1phx;
+            y: round((root.above + (root.height - root.above - self.height) / 2) / 1phx) * 1phx;
             height: min(root.height - root.above - 32px, content.preferred-height);
             border-radius: 8px;
             background: Theme.flyout;

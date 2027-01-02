@@ -247,6 +247,8 @@ impl App {
             hotlist: self.tip("DirHotList").into(),
             history: self.tip("DirHistory").into(),
         });
+        // One of them has a key, too.
+        (0..2).for_each(|side| self.sync_drives(side));
         self.sync_tools();
     }
 }

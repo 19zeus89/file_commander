@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Icons } from "icons.slint";
+import { DriveIcons, Icons } from "icons.slint";
 import { Icon } from "widgets.slint";
 
 export struct MenuItemInfo {
@@ -10,6 +10,8 @@ export struct MenuItemInfo {
     separator: bool,
     enabled: bool,
     checked: bool,
+    // That of a drive, see `DriveIcons`; most items have none.
+    sign: string,
 }
 
 // A button at the top of the context menu; `name` is the command.
@@ -264,6 +266,15 @@ export component Flyout inherits Rectangle {
                                         size: 14px;
                                         source: Icons.check;
                                         visible: item.checked;
+                                    }
+                                }
+                                if item.sign != "": VerticalLayout {
+                                    alignment: center;
+                                    Icon {
+                                        size: 14px;
+                                        source: DriveIcons.icon(item.sign);
+                                        tint: DriveIcons.is-lost(item.sign) ? Theme.danger
+                                            : item.sign == "connected" ? Theme.success : Theme.text-secondary;
                                     }
                                 }
                                 name := Text {

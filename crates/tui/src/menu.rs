@@ -83,7 +83,7 @@ commands! {
     "Parent", "Parent directory", "Ctrl+PgUp";
     "Enter", "Open as an archive", "Ctrl+PgDn";
     "Root", "Root of the drive", "Ctrl+Home";
-    "Home", "Home folder", "Alt+Home";
+    "Home", "Home folder", "Alt+Home", "Ctrl+~";
 
     "NewTab", "New tab", "Ctrl+T";
     "CloseTab", "Close the tab", "Ctrl+W";
@@ -98,6 +98,7 @@ commands! {
     "Hidden", "Hidden files", "Ctrl+H", "Alt+.";
     "Flat", "Flat view", "Ctrl+B";
     "Options", "Settings";
+    "SettingsFolder", "Folder with the settings";
     "About", "About the program";
 }
 
@@ -129,7 +130,7 @@ pub const MENUS: &[(&str, &[&str])] = &[
         "QuickView", "Screen", "-", "NewTab", "CloseTab", "NextTab",
     ]),
     ("Tools", TOOLS),
-    ("Options", &["Options", "Help", "About"]),
+    ("Options", &["Options", "SettingsFolder", "Help", "About"]),
     ("Right", PANEL_MENU),
 ];
 

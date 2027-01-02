@@ -10,6 +10,7 @@ pub enum DriveKind {
     Disc,
     /// A letter or a folder that leads to another computer.
     Share,
+    /// The folder of the user.
     Home,
     /// Another computer, see [`crate::fs`].
     Remote,
@@ -63,6 +64,30 @@ pub fn with_computers(mut list: Vec<Drive>, servers: &[commander_ssh::Server]) -
     list
 }
 
+/// Puts the folder of the user before the drives, under the name of the user if
+/// that is wanted. Without the name it is "~", and Windows has none.
+pub fn with_home(mut list: Vec<Drive>, named: bool) -> Vec<Drive> {
+    list.retain(|d| d.kind != DriveKind::Home);
+    if let Some(home) = dirs::home_dir().filter(|_| named || !cfg!(windows)) {
+        let label = if named { user(&home) } else { "~".into() };
+        list.insert(0, Drive::place(home, label, DriveKind::Home));
+    }
+    list
+}
+
+/// The name that the user signs in with, or that of the folder.
+fn user(home: &Path) -> String {
+    let names: &[&str] = if cfg!(windows) { &["USERNAME"] } else { &["USER", "LOGNAME"] };
+    let known = names.iter().filter_map(|n| std::env::var(n).ok()).find(|n| !n.trim().is_empty());
+    known.or_else(|| Some(home.file_name()?.to_string_lossy().into_owned())).unwrap_or_else(|| "~".into())
+}
+
+/// Whether a line in the list of drives begins with a letter like "C:". A key opens
+/// such a drive even if the name of the user begins with the same one.
+pub fn has_letter(line: &str) -> bool {
+    matches!(line.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
+}
+
 /// The drive of another computer. Does not connect to it.
 pub fn remote(s: &commander_ssh::Server) -> Drive {
     Drive {
@@ -84,11 +109,6 @@ pub fn list() -> Vec<Drive> {
     out.extend(crate::phone::list().into_iter().map(phone));
     if cfg!(windows) {
         out.push(Drive::place(crate::network::ROOT.into(), crate::tr("Network"), DriveKind::Network));
-    }
-    if !cfg!(windows) {
-        if let Some(home) = dirs::home_dir() {
-            out.insert(0, Drive::place(home, "~".into(), DriveKind::Home));
-        }
     }
     out
 }
@@ -260,6 +280,17 @@ mod tests {
         let dir = crate::fs::typed("phone://phone/Internal/DCIM").unwrap();
         assert!(list[1].has(&dir) && !list[3].has(&dir) && !list[2].has(&dir));
         assert_eq!(list[3].has(Path::new(r"\\nas\music")), cfg!(windows));
+        // The folder of the user is the first one, and only once.
+        let named = with_home(with_home(list.clone(), true), true);
+        assert_eq!((named.len(), named[0].kind, &named[1..]), (5, DriveKind::Home, &list[..]));
+        assert!(!named[0].label.is_empty() && named[0].label != "~" && named[0].path.is_dir());
+        let bare = with_home(named, false);
+        if cfg!(windows) {
+            assert_eq!(bare, list);
+        } else {
+            assert_eq!((bare.len(), &*bare[0].label), (5, "~"));
+        }
+        assert!(has_letter("C:  Windows") && has_letter("d:") && !has_letter("Carl") && !has_letter("") && !has_letter("~"));
         assert!(!list[1].is_gone(&list) && list[1].is_gone(&list[2..]) && !list[3].is_gone(&[]));
     }
 }
