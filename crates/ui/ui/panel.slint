@@ -367,14 +367,8 @@ export component FilePanel inherits Rectangle {
             list.content-y = place(cursor * row-height, row-height, list.content-y, list.visible-height, list.content-height);
             root.aim = list.content-y;
         } else if (brief-view.per-column > 0) {
-            let x = floor(cursor / brief-view.per-column) * brief-view.column;
-            if (x < -brief-view.content-x) {
-                brief-view.content-x = -x;
-            } else if (x + brief-view.column > -brief-view.content-x + brief-view.visible-width) {
-                brief-view.content-x = min(0px, -(x + brief-view.column - brief-view.visible-width));
-            }
-            // Nothing empty after the last column.
-            brief-view.content-x = min(0px, max(brief-view.content-x, brief-view.visible-width - brief-view.content-width));
+            let at = floor(cursor / brief-view.per-column);
+            brief-view.show(at < brief-view.first ? at : max(brief-view.first, at - brief-view.whole + 1));
         }
     }
     function arrived(at: length, line: length) {
@@ -384,10 +378,15 @@ export component FilePanel inherits Rectangle {
             root.aim = 1px;
         }
     }
-    // The brief view goes to the side: a notch of the wheel is one column.
+    // The brief view goes to the side: a notch of the wheel is one column. The small
+    // steps of a touchpad add up to one.
+    property <float> turned;
     function wheel(x: length, y: length) {
-        let by = abs(x / 1px) > abs(y / 1px) ? x : y / 60px * brief-view.column;
-        brief-view.content-x = min(0px, max(brief-view.content-x + by, brief-view.visible-width - brief-view.content-width));
+        let by = abs(x / 1px) > abs(y / 1px) ? x / brief-view.column : y / 60px;
+        let sum = (root.turned * by < 0 ? 0 : root.turned) + by;
+        let columns = sum > 0 ? floor(sum + 0.01) : ceil(sum - 0.01);
+        root.turned = sum - columns;
+        brief-view.show(brief-view.first - columns);
     }
     // What is at the place of `Panels.drag-x` and `drag-y`: whether it is the list
     // of this panel and which row, -1 is the empty place.
@@ -879,9 +878,26 @@ export component FilePanel inherits Rectangle {
                         // The margins of a row take 27px.
                         property <length> column: max(90px, min(self.visible-width, ceil((measure.preferred-width + Metrics.icon + 29px) / 1px) * 1px));
                         property <int> per-column: max(1, floor((self.visible-height - 16px) / root.row-height));
-                        content-width: max(self.visible-width, root.brief.length * self.column);
+                        // Only whole columns go past the left edge, so there may be an empty place
+                        // after the last one.
+                        property <int> whole: max(1, floor(self.visible-width / self.column));
+                        property <int> last: max(0, root.brief.length - self.whole);
+                        content-width: self.visible-width + self.last * self.column;
                         content-height: self.visible-height;
                         vertical-scrollbar-policy: always-off;
+                        property <int> first;
+                        function show(column: int) {
+                            self.first = max(0, min(column, self.last));
+                            self.content-x = -self.first * self.column;
+                        }
+                        // The bar stops anywhere, and its arrows go by 10px: that is a column here.
+                        changed content-x => {
+                            let by = -self.content-x - self.first * self.column;
+                            if (root.state.brief && abs(by) > 0.1px) {
+                                self.show(abs(abs(by) - 10px) > 0.1px ? round(-self.content-x / self.column)
+                                    : by > 0px ? self.first + 1 : self.first - 1);
+                            }
+                        }
                         changed column => { if (root.state.brief) { root.reveal(); } }
                         changed per-column => {
                             if (root.state.brief) { root.reveal(); }
