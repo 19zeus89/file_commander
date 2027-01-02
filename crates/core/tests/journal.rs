@@ -307,6 +307,9 @@ fn what_cannot_be_taken_back() {
 fn swap(file: &Path, text: &str) {
     let time = fs::metadata(file).unwrap().modified().unwrap();
     assert_eq!(fs::read(file).unwrap().len(), text.len());
+    // The system notes the time of a change in steps of some milliseconds; nobody
+    // edits a file within the step in which it was copied, but a test does.
+    std::thread::sleep(std::time::Duration::from_millis(50));
     fs::write(file, text).unwrap();
     commander_core::fs::set_modified(file, time).unwrap();
     assert_eq!(fs::metadata(file).unwrap().modified().unwrap(), time);
