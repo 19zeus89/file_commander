@@ -1,0 +1,53 @@
+name: Linux
+
+# Run by hand from the Actions tab; a change of this file runs it too.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/linux.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # The older system: the programs run on it and on every newer one.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig-dev libxkbcommon-dev libxcb1-dev
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build
+        run: |
+          # The number that is in the repository, for the tests too.
+          export COMMANDER_BUILD=$(cat build-number.txt)
+          echo "COMMANDER_BUILD=$COMMANDER_BUILD" >> "$GITHUB_ENV"
+          ./build.sh --out dist/Commander
+          cp LICENSE* dist/Commander/
+          # tar keeps the executable bits, which the artifact upload would lose.
+          tar -C dist -czf Commander-linux-x86_64.tar.gz Commander
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Commander-linux
+          path: Commander-linux-x86_64.tar.gz
+
+      # After the upload: a failing test still leaves a program to try.
+      - name: Test
+        shell: bash
+        run: |
+          cargo test --release --locked --no-fail-fast --workspace --exclude commander-ui 2>&1 | tee tests.txt || {
+            sed -n 's/^test \(.*\) \.\.\. FAILED$/::error::\1/p' tests.txt
+            exit 1
+          }

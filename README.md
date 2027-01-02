@@ -25,7 +25,7 @@ cargo build --release
 
 Версия состоит из четырёх чисел, например `0.8.0.17`. Первые три задаются в `Cargo.toml`, последнее — номер сборки: он растёт сам при каждой компиляции и хранится в `build-number.txt`. Если с прошлого раза ничего не изменилось, то и компиляции нет, номер остаётся. Переменная `COMMANDER_BUILD` задаёт номер вручную, файл при этом не меняется. Версия видна в заголовке окна, в «О программе», в свойствах файла в Windows и по `commander-tui --version`.
 
-Проверяется на Windows 11 и на Ubuntu 24.04 (GNOME, Wayland и X11). Версию для macOS собирает GitHub Actions (`.github/workflows/macos.yml`), переводы уже лежат внутри `Commander.app` и рядом с `commander-tui`. Для сборки на Linux нужны пакеты (названия из Debian и Ubuntu) `libfontconfig-dev libxkbcommon-dev libxcb1-dev`.
+Проверяется на Windows 11 и на Ubuntu 24.04 (GNOME, Wayland и X11). GitHub Actions собирает версии для Windows, Linux и macOS (`.github/workflows`), переводы в каждой уже на месте. Для сборки на Linux нужны пакеты (названия из Debian и Ubuntu) `libfontconfig-dev libxkbcommon-dev libxcb1-dev`.
 
 ## Что умеет
 

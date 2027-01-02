@@ -1,0 +1,50 @@
+name: Windows
+
+# Run by hand from the Actions tab; a change of this file runs it too.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/windows.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      # The files stay as they are in the repository.
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      # The same script as at home; it also looks that no VCRUNTIME140.dll is needed.
+      - name: Build
+        shell: pwsh
+        run: |
+          # The number that is in the repository, for the tests too.
+          $env:COMMANDER_BUILD = (Get-Content build-number.txt).Trim()
+          "COMMANDER_BUILD=$env:COMMANDER_BUILD" >> $env:GITHUB_ENV
+          .\build.ps1 -Jobs ([Environment]::ProcessorCount) -Out dist
+          Copy-Item LICENSE* dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Commander-windows
+          path: dist
+
+      # After the upload: a failing test still leaves a program to try.
+      - name: Test
+        shell: bash
+        run: |
+          cargo test --release --locked --no-fail-fast --workspace --exclude commander-ui 2>&1 | tee tests.txt || {
+            sed -n 's/^test \(.*\) \.\.\. FAILED$/::error::\1/p' tests.txt
+            exit 1
+          }
